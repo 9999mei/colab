@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<!--
+模板 A：单列清单式（三个模板中最简单的一个）
+  一列从上到下按使用顺序排：账号 → 部署 → 状态 → API 与测试 → 日志。全部用原生单选、按钮和折叠块。
+
+显示的数据（全部为假数据）：
+  - 账号列表：邮箱（打码，如 sp***@gmail.com）、计算单元余额、当前每小时消耗、预计可用小时数、哪个是当前账号；
+    添加账号：Google 授权网址（打开 / 复制）、授权码输入框、确认
+  - 当前账号可用的显卡（来自 Colab 账号信息）：G4 96 GB、A100 40 GB、L4 24 GB、T4 16 GB 可选；H100 无资格（禁用）
+  - 模型目录（来自可编辑的配置文件，页面只读）：名称、仓库、权重大小、所需显存；所选显卡放不下的模型显示「显存不足」
+  - 上下文选项：1M / 512K
+  - 部署状态：未启动 / 申请 GPU（没货每 3 分钟重试，第几次、下次倒计时）/ 部署中（安装、下载模型、加载）/ 运行中 / 释放中
+  - 运行中：模型、显卡、上下文、已运行时长、运行中与排队请求数、KV 缓存占用、前缀缓存命中率、本次花费
+  - 固定 API 地址 http://127.0.0.1:8000/v1 与模型名 qwen3.8-27b
+  - 空闲自动释放设置（关闭 / 15 / 30 / 60 分钟）与空闲倒计时
+  - 一键测试结果：回复文本、首字延迟、生成速度
+  - 实时日志：本机步骤行、部署进度行（serve.py）、vLLM 日志行，可滚动
+
+触发的操作（只有按钮，没有真实行为）：
+  添加账号、切换账号、选择 GPU、选择模型、选择上下文、启动、停止并释放、一键测试、复制 API 地址、设置空闲自动释放
+
+基于什么：
+  - 替换同目录的命令行工具 qwen.sh（up / check / logs / down）和 serve.py（在 Colab 机器上运行）；
+    页面将通过 Google 官方 colab CLI 驱动同样的步骤（usage 登录与余额、new 申请、exec 部署、ssh 转发、stop 释放）。
+  - 状态与日志文案取自 qwen.sh 的提示和 serve.py 的 say() / status_line() 输出格式。
+  - 没有可复用的现有界面；颜色、字体、间距全部用下面的 CSS 变量。
+  - 「显存放不放得下」「能否切换」等判定由后端给出，页面只显示；模板里用静态假数据表示。
+  - 顶部虚线条是模板预览开关（切换部署状态看各阶段画面），不是产品功能；纯 CSS，无脚本、无网络请求。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qwen3.8 Colab 控制台 · 模板 A 单列清单</title>
+<style>
+  :root {
+    --c-bg: #f5f6f8;
+    --c-surface: #ffffff;
+    --c-border: #e1e4e8;
+    --c-text: #1f2328;
+    --c-muted: #69717b;
+    --c-primary: #2563eb;
+    --c-primary-weak: #e9f0ff;
+    --c-ok: #15803d;
+    --c-ok-weak: #e6f5eb;
+    --c-warn: #b45309;
+    --c-warn-weak: #fdf2e1;
+    --c-danger: #c62828;
+    --c-danger-weak: #fdecec;
+    --c-disabled: #a9b0b8;
+    --c-log-bg: #f0f2f5;
+    --font-sans: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", "Noto Sans Mono CJK SC", ui-monospace, "Cascadia Mono", monospace;
+    --fs-xs: 12px;
+    --fs-sm: 13px;
+    --fs-md: 14px;
+    --fs-lg: 17px;
+    --fs-xl: 22px;
+    --sp-1: 4px;
+    --sp-2: 8px;
+    --sp-3: 12px;
+    --sp-4: 16px;
+    --sp-5: 24px;
+    --radius: 8px;
+    --radius-sm: 5px;
+    --page-width: 880px;
+    --log-height: 260px;
+    --dim: 0.5;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--c-bg);
+    color: var(--c-text);
+    font: var(--fs-md)/1.6 var(--font-sans);
+  }
+  code, pre { font-family: var(--font-mono); font-size: var(--fs-sm); }
+  h1 { margin: 0; font-size: var(--fs-xl); }
+  h2 { margin: 0 0 var(--sp-3); font-size: var(--fs-lg); }
+  .muted { color: var(--c-muted); }
+
+  /* 模板预览条（非产品功能） */
+  .preview {
+    display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: center;
+    padding: var(--sp-2) var(--sp-4);
+    border-bottom: 1px dashed var(--c-warn);
+    background: var(--c-warn-weak);
+    font-size: var(--fs-sm);
+  }
+  .preview label { cursor: pointer; }
+
+  .page { max-width: var(--page-width); margin: 0 auto; padding: var(--sp-5) var(--sp-4); }
+  .head { margin-bottom: var(--sp-4); }
+  .head p { margin: var(--sp-1) 0 0; }
+
+  .card {
+    background: var(--c-surface);
+    border: 1px solid var(--c-border);
+    border-radius: var(--radius);
+    padding: var(--sp-4) var(--sp-5);
+    margin-bottom: var(--sp-4);
+  }
+
+  .btn {
+    font: inherit; cursor: pointer;
+    padding: var(--sp-1) var(--sp-4);
+    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
+    background: var(--c-surface); color: var(--c-text);
+  }
+  .btn-sm { padding: 0 var(--sp-3); font-size: var(--fs-sm); }
+  .btn-primary { background: var(--c-primary); border-color: var(--c-primary); color: var(--c-surface); }
+  .btn-danger { background: var(--c-danger); border-color: var(--c-danger); color: var(--c-surface); }
+  .btn:disabled { cursor: not-allowed; color: var(--c-disabled); background: var(--c-bg); border-color: var(--c-border); }
+
+  .tag {
+    display: inline-block; padding: 0 var(--sp-2); margin-left: var(--sp-2);
+    border-radius: var(--radius-sm); font-size: var(--fs-xs);
+    background: var(--c-primary-weak); color: var(--c-primary);
+  }
+  .hint { margin: var(--sp-2) 0 var(--sp-3); font-size: var(--fs-sm); color: var(--c-warn); }
+
+  /* 账号 */
+  .accounts { width: 100%; border-collapse: collapse; }
+  .accounts th { text-align: left; font-weight: normal; color: var(--c-muted); font-size: var(--fs-sm); }
+  .accounts th, .accounts td { padding: var(--sp-2) var(--sp-2); border-bottom: 1px solid var(--c-border); }
+  .accounts .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .accounts .act { text-align: right; width: 1%; white-space: nowrap; }
+  .accounts tr.is-active td { background: var(--c-primary-weak); }
+
+  details.add { margin-top: var(--sp-3); }
+  details.add summary { cursor: pointer; color: var(--c-primary); }
+  .steps { margin: var(--sp-3) 0 0; padding-left: var(--sp-5); }
+  .steps li { margin-bottom: var(--sp-3); }
+  .copyline { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; margin-top: var(--sp-1); }
+  .copyline code {
+    flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere;
+    padding: var(--sp-1) var(--sp-2); border-radius: var(--radius-sm); background: var(--c-bg);
+  }
+  textarea {
+    display: block; width: 100%; margin-top: var(--sp-1); padding: var(--sp-2);
+    font: var(--fs-sm) var(--font-mono);
+    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
+  }
+
+  /* 部署选项 */
+  .field { margin-bottom: var(--sp-4); }
+  .label { margin-bottom: var(--sp-1); font-weight: 600; }
+  .label .muted { font-weight: normal; font-size: var(--fs-sm); }
+  .choices { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+  .choice {
+    display: inline-flex; gap: var(--sp-1); align-items: center; cursor: pointer;
+    padding: var(--sp-1) var(--sp-3);
+    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
+  }
+  .choice:has(input:checked) { border-color: var(--c-primary); background: var(--c-primary-weak); }
+  .choice.is-disabled { cursor: not-allowed; color: var(--c-disabled); background: var(--c-bg); }
+  .model {
+    display: flex; gap: var(--sp-3); align-items: flex-start; cursor: pointer;
+    padding: var(--sp-2) var(--sp-3); margin-bottom: var(--sp-2);
+    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
+  }
+  .model:has(input:checked) { border-color: var(--c-primary); }
+  .model-body { flex: 1; }
+  .fit { font-size: var(--fs-xs); padding: 0 var(--sp-2); border-radius: var(--radius-sm); white-space: nowrap; }
+  .fit-ok { background: var(--c-ok-weak); color: var(--c-ok); }
+  .fit-no { display: none; background: var(--c-danger-weak); color: var(--c-danger); }
+  .nofit-hint { display: none; }
+  .actions { display: flex; gap: var(--sp-3); align-items: center; flex-wrap: wrap; }
+
+  /* 状态 */
+  .stages { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin: 0 0 var(--sp-3); padding: 0; list-style: none; }
+  .stages li { color: var(--c-muted); }
+  .stages li + li::before { content: "→"; margin-right: var(--sp-2); color: var(--c-disabled); }
+  .substeps { margin: var(--sp-1) 0 0; padding-left: var(--sp-5); }
+  .substeps .done { color: var(--c-ok); }
+  .substeps .cur { font-weight: 600; }
+  .kv { display: grid; grid-template-columns: max-content 1fr max-content 1fr; gap: var(--sp-1) var(--sp-4); margin: 0; }
+  .kv dt { color: var(--c-muted); }
+  .kv dd { margin: 0; font-variant-numeric: tabular-nums; }
+  .idle-line { margin: var(--sp-3) 0 0; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); background: var(--c-warn-weak); }
+
+  .test-result { margin-top: var(--sp-3); padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); background: var(--c-ok-weak); }
+
+  /* 日志 */
+  /* column-reverse 让滚动条默认停在最新一行 */
+  .log {
+    display: flex; flex-direction: column-reverse;
+    height: var(--log-height); overflow: auto;
+    border-radius: var(--radius-sm); background: var(--c-log-bg);
+  }
+  .log pre {
+    margin: 0; padding: var(--sp-2) var(--sp-3);
+    line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .log span { display: block; }
+  .src { color: var(--c-muted); font-style: normal; }
+
+  /* ===== 模板预览：按所选状态显示对应内容（产品里由后端状态决定） ===== */
+  body:has(#st-idle:checked)    [data-st]:not([data-st~="idle"]),
+  body:has(#st-apply:checked)   [data-st]:not([data-st~="apply"]),
+  body:has(#st-deploy:checked)  [data-st]:not([data-st~="deploy"]),
+  body:has(#st-run:checked)     [data-st]:not([data-st~="run"]),
+  body:has(#st-release:checked) [data-st]:not([data-st~="release"]) { display: none; }
+
+  body:has(#st-idle:checked)    .stages [data-step="idle"],
+  body:has(#st-apply:checked)   .stages [data-step="apply"],
+  body:has(#st-deploy:checked)  .stages [data-step="deploy"],
+  body:has(#st-run:checked)     .stages [data-step="run"],
+  body:has(#st-release:checked) .stages [data-step="release"] { color: var(--c-primary); font-weight: 600; }
+
+  /* 部署进行中：显卡、模型、上下文和账号切换不可改 */
+  body:not(:has(#st-idle:checked)) .lockable { opacity: var(--dim); pointer-events: none; }
+
+  /* 所选显卡放不下目录中的模型（产品里由后端按目录所需显存与显卡显存给出） */
+  body:has(#gpu-a100:checked, #gpu-l4:checked, #gpu-t4:checked) .model { color: var(--c-disabled); cursor: not-allowed; }
+  body:has(#gpu-a100:checked, #gpu-l4:checked, #gpu-t4:checked) .fit-ok { display: none; }
+  body:has(#gpu-a100:checked, #gpu-l4:checked, #gpu-t4:checked) .fit-no { display: inline; }
+  body:has(#gpu-a100:checked, #gpu-l4:checked, #gpu-t4:checked) .nofit-hint { display: inline; }
+  body:has(#gpu-a100:checked, #gpu-l4:checked, #gpu-t4:checked) .btn-start { opacity: var(--dim); pointer-events: none; }
+</style>
+</head>
+<body>
+
+<div class="preview">
+  <b>模板预览（非产品功能）</b>
+  <span>部署状态：</span>
+  <label><input type="radio" name="pv" id="st-idle"> 未启动</label>
+  <label><input type="radio" name="pv" id="st-apply"> 申请 GPU</label>
+  <label><input type="radio" name="pv" id="st-deploy"> 部署中</label>
+  <label><input type="radio" name="pv" id="st-run" checked> 运行中</label>
+  <label><input type="radio" name="pv" id="st-release"> 释放中</label>
+  <span class="muted">· 选「未启动」后点 A100 / L4 / T4 可看「显存不足」样式</span>
+</div>
+
+<main class="page">
+  <header class="head">
+    <h1>Qwen3.8 Colab 控制台</h1>
+    <p class="muted">只在本机 127.0.0.1 访问 · 同一时间只运行一个部署</p>
+  </header>
+
+  <!-- 账号 -->
+  <section class="card">
+    <h2>账号</h2>
+    <table class="accounts">
+      <thead>
+        <tr><th>账号</th><th class="num">余额（计算单元）</th><th class="num">当前消耗</th><th class="num">预计可用</th><th></th></tr>
+      </thead>
+      <tbody>
+        <tr class="is-active">
+          <td>sp***@gmail.com<span class="tag">当前</span></td>
+          <td class="num">167.46</td>
+          <td class="num" data-st="apply deploy run release">10.05 / 小时</td>
+          <td class="num muted" data-st="idle">未运行</td>
+          <td class="num" data-st="apply deploy run release">约 16.7 小时</td>
+          <td class="num muted" data-st="idle">—</td>
+          <td class="act"></td>
+        </tr>
+        <tr>
+          <td>qw***@gmail.com</td>
+          <td class="num">52.10</td>
+          <td class="num muted">未运行</td>
+          <td class="num muted">—</td>
+          <td class="act lockable"><button type="button" class="btn btn-sm">切换</button></td>
+        </tr>
+        <tr>
+          <td>la***@gmail.com</td>
+          <td class="num">8.30</td>
+          <td class="num muted">未运行</td>
+          <td class="num muted">—</td>
+          <td class="act lockable"><button type="button" class="btn btn-sm">切换</button></td>
+        </tr>
+      </tbody>
+    </table>
+    <p class="hint" data-st="apply deploy run release">部署进行中不能切换账号，先「停止并释放」。</p>
+
+    <details class="add">
+      <summary>+ 添加账号</summary>
+      <ol class="steps">
+        <li>在浏览器打开 Google 授权网址，选择开通了 Colab 付费套餐的账号：
+          <div class="copyline">
+            <code>https://accounts.google.com/o/oauth2/auth?response_type=code&amp;client_id=…&amp;scope=…&amp;state=…</code>
+            <button type="button" class="btn btn-sm">打开</button>
+            <button type="button" class="btn btn-sm">复制</button>
+          </div>
+        </li>
+        <li>授权后页面会显示授权码，粘贴到这里：
+          <textarea rows="2" placeholder="粘贴授权码"></textarea>
+        </li>
+        <li>
+          <button type="button" class="btn btn-primary">确认添加</button>
+          <button type="button" class="btn">取消</button>
+        </li>
+      </ol>
+    </details>
+  </section>
+
+  <!-- 部署 -->
+  <section class="card">
+    <h2>部署</h2>
+    <div class="lockable">
+      <div class="field">
+        <div class="label">显卡 <span class="muted">（当前账号可用的型号，来自 Colab 账号信息）</span></div>
+        <div class="choices">
+          <label class="choice"><input type="radio" name="gpu" id="gpu-g4" checked> G4 · 96 GB</label>
+          <label class="choice"><input type="radio" name="gpu" id="gpu-a100"> A100 · 40 GB</label>
+          <label class="choice"><input type="radio" name="gpu" id="gpu-l4"> L4 · 24 GB</label>
+          <label class="choice"><input type="radio" name="gpu" id="gpu-t4"> T4 · 16 GB</label>
+          <label class="choice is-disabled"><input type="radio" name="gpu" disabled> H100 · 此账号无资格</label>
+        </div>
+      </div>
+
+      <div class="field">
+        <div class="label">模型 <span class="muted">（目录来自配置文件，此处只读）</span></div>
+        <label class="model">
+          <input type="radio" name="model" checked>
+          <span class="model-body">
+            <b>Qwen3.8-27B 无审查版</b> <code>dancinlab/Qwen3.8-27B-Uncensored-FP8</code><br>
+            <span class="muted">权重约 29 GiB · 1M 上下文需约 65 GB 显存</span>
+          </span>
+          <span class="fit fit-ok">可用</span><span class="fit fit-no">显存不足</span>
+        </label>
+        <label class="model">
+          <input type="radio" name="model">
+          <span class="model-body">
+            <b>Qwen3.8-27B 官方版</b> <code>Qwen/Qwen3.8-27B-FP8</code><br>
+            <span class="muted">权重约 29 GiB · 1M 上下文需约 65 GB 显存</span>
+          </span>
+          <span class="fit fit-ok">可用</span><span class="fit fit-no">显存不足</span>
+        </label>
+      </div>
+
+      <div class="field">
+        <div class="label">上下文</div>
+        <div class="choices">
+          <label class="choice"><input type="radio" name="ctx" checked> 1M</label>
+          <label class="choice"><input type="radio" name="ctx"> 512K <span class="muted">短文本质量更好</span></label>
+        </div>
+      </div>
+    </div>
+    <p class="hint" data-st="apply deploy run release">部署进行中不能改显卡、模型和上下文，先「停止并释放」。</p>
+
+    <div class="field">
+      <div class="label">空闲自动释放 <span class="muted">（连续多久没有请求就释放 GPU、停止计费）</span></div>
+      <div class="choices">
+        <label class="choice"><input type="radio" name="idle"> 关闭</label>
+        <label class="choice"><input type="radio" name="idle"> 15 分钟</label>
+        <label class="choice"><input type="radio" name="idle" checked> 30 分钟</label>
+        <label class="choice"><input type="radio" name="idle"> 60 分钟</label>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button type="button" class="btn btn-primary btn-start" data-st="idle">启动</button>
+      <span class="hint nofit-hint" data-st="idle">所选显卡放不下目录中的模型，换一张显卡</span>
+      <button type="button" class="btn btn-danger" data-st="apply deploy run">停止并释放</button>
+      <button type="button" class="btn" disabled data-st="release">释放中…</button>
+    </div>
+  </section>
+
+  <!-- 状态 -->
+  <section class="card">
+    <h2>状态</h2>
+    <ol class="stages">
+      <li data-step="idle">未启动</li>
+      <li data-step="apply">申请 GPU</li>
+      <li data-step="deploy">部署中</li>
+      <li data-step="run">运行中</li>
+      <li data-step="release">释放中</li>
+    </ol>
+
+    <p data-st="idle">未启动。选好显卡、模型和上下文后点「启动」。</p>
+
+    <p data-st="apply">
+      <b>正在申请 G4</b>：暂时没货，每 3 分钟自动重试。已重试 <b>第 3 次</b>，下次重试 <b>02:41</b> 后（最多重试 2 小时）。
+    </p>
+
+    <div data-st="deploy">
+      <b>部署中</b> <span class="muted">· 已用 3 分 12 秒，新机器通常约 6 分钟</span>
+      <ol class="substeps">
+        <li class="done">安装 vLLM ✓</li>
+        <li class="cur">下载模型（约 31 GB）…</li>
+        <li class="muted">加载模型</li>
+      </ol>
+    </div>
+
+    <div data-st="run">
+      <dl class="kv">
+        <dt>模型</dt><dd>Qwen3.8-27B 无审查版</dd>
+        <dt>显卡</dt><dd>G4 · 96 GB</dd>
+        <dt>上下文</dt><dd>1M（1,000,000）</dd>
+        <dt>已运行</dt><dd>1 小时 42 分</dd>
+        <dt>请求</dt><dd>运行中 0 · 排队 0</dd>
+        <dt>KV 缓存占用</dt><dd>3%</dd>
+        <dt>前缀缓存命中</dt><dd>41%</dd>
+        <dt>本次花费</dt><dd>18.19 计算单元</dd>
+      </dl>
+      <p class="idle-line">已空闲 12 分钟，<b>18 分钟</b>后自动释放 GPU（设置：30 分钟）</p>
+    </div>
+
+    <p data-st="release"><b>释放中</b>：断开 SSH 转发 → 停止 Colab 会话。完成后停止计费。</p>
+  </section>
+
+  <!-- API -->
+  <section class="card">
+    <h2>API</h2>
+    <div class="field">
+      <div class="label">地址 <span class="muted">（固定不变，其他应用不用改配置）</span></div>
+      <div class="copyline">
+        <code>http://127.0.0.1:8000/v1</code>
+        <button type="button" class="btn btn-sm">复制</button>
+      </div>
+    </div>
+    <div class="field">
+      <div class="label">模型名</div>
+      <code>qwen3.8-27b</code>
+    </div>
+    <div class="actions">
+      <button type="button" class="btn" data-st="run">一键测试</button>
+      <button type="button" class="btn" disabled data-st="idle apply deploy release">一键测试</button>
+      <span class="muted" data-st="idle apply deploy release">服务未就绪</span>
+    </div>
+    <div class="test-result" data-st="run">回复：接口正常 · 首字 0.57 s · 速度 76 tok/s</div>
+  </section>
+
+  <!-- 日志 -->
+  <section class="card">
+    <h2>日志</h2>
+    <div class="log"><pre><span>13:56:02 <i class="src">[本机]</i> 申请 G4（没货时每 3 分钟重试，最多 2 小时）</span><span>13:56:06 <i class="src">[本机]</i> G4 暂时没货，3 分钟后重试（第 1 次）</span><span>13:59:09 <i class="src">[本机]</i> G4 暂时没货，3 分钟后重试（第 2 次）</span><span>14:02:12 <i class="src">[本机]</i> G4 暂时没货，3 分钟后重试（第 3 次）</span><span data-st="idle deploy run release">14:05:15 <i class="src">[本机]</i> 已申请到 G4</span><span data-st="idle deploy run release">14:05:31 <i class="src">[部署]</i> [1/3] 安装 vLLM</span><span data-st="idle deploy run release">14:07:02 <i class="src">[部署]</i> [2/3] 下载模型（约 31 GB）</span><span data-st="idle run release">14:09:48 <i class="src">[部署]</i> [3/3] 启动 vLLM（上下文 1,000,000，加载和编译需要几分钟）</span><span data-st="idle run release">14:10:20 <i class="src">[vLLM]</i> INFO Loading weights took 21.37 seconds</span><span data-st="idle run release">14:10:31 <i class="src">[vLLM]</i> INFO Model loading took 28.91 GiB memory and 33.2 seconds</span><span data-st="idle run release">14:11:40 <i class="src">[vLLM]</i> INFO Maximum concurrency for 1,000,000 tokens per request: 1.62x</span><span data-st="idle run release">14:11:49 <i class="src">[vLLM]</i> INFO Starting vLLM API server on http://127.0.0.1:8000</span><span data-st="idle run release">14:11:52 <i class="src">[部署]</i> READY</span><span data-st="idle run release">14:11:53 <i class="src">[本机]</i> SSH 转发已打通：http://127.0.0.1:8000/v1</span><span data-st="idle run release">14:12:52 <i class="src">[部署]</i> 运行中 0 | 排队 0 | KV 占用 0% | 前缀缓存命中 0%</span><span data-st="idle run release">15:41:22 <i class="src">[vLLM]</i> INFO "POST /v1/chat/completions HTTP/1.1" 200 OK</span><span data-st="idle run release">15:41:30 <i class="src">[vLLM]</i> INFO Avg prompt throughput: 812.4 tokens/s, Avg generation throughput: 75.9 tokens/s, Running: 1 reqs, Waiting: 0 reqs, GPU KV cache usage: 3.1%, Prefix cache hit rate: 41.2%</span><span data-st="idle run release">15:53:52 <i class="src">[部署]</i> 运行中 0 | 排队 0 | KV 占用 3% | 前缀缓存命中 41%</span><span data-st="idle release">15:54:10 <i class="src">[本机]</i> 停止并释放：断开 SSH 转发</span><span data-st="idle release">15:54:11 <i class="src">[本机]</i> 停止 Colab 会话</span><span data-st="idle">15:54:18 <i class="src">[本机]</i> 已断开并释放 G4，停止计费</span></pre></div>
+  </section>
+</main>
+
+</body>
+</html>

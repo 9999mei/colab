@@ -1,0 +1,793 @@
+<!DOCTYPE html>
+<!--
+模板 manager-A：单列清单式（三个模板中最简单的一个）
+  沿用已选模板 console-a / console-img-a 的一列卡片：从上到下按使用顺序 账号 → 预设 → 机器 → 网关 → 模型目录。
+  没有导航、没有弹窗；预设编辑、日志都在原地展开。问题提示贴在出问题的那一行，顶部只放一条「需要处理」的汇总。
+  账号的用法：预设里的每台机器各自指定一个账号（预设用到的账号 = 各台机器账号的合集，一个或多个都行）。
+
+显示的数据（全部为假数据，数值标「演示」的是估算）：
+  - 账号：邮箱（打码）、授权状态（正常 / 已过期）、计算单元余额、当前每小时消耗、预计可用小时数、
+          低余额阈值与到达后的动作（提醒 / 自动释放这个账号的机器）、可申请的 GPU（可申请 / 无资格）、正在运行几台
+  - 预设：名称、每台机器（账号、GPU、模型）、每台机器的放置核算（显存、磁盘：需要 / 可用，来自模型目录与显卡表）、
+          是否能部署及原因、部署状态（未部署 / 申请中 / 部署中 / 运行中）、空闲自动释放分钟数
+  - 预设编辑：名称、机器列表（账号下拉、GPU 单选、模型多选按 语言 / 图像 / 视频 分组）、每台机器的核算条与结论、拒绝原因
+  - 机器：所属预设、账号、GPU、状态（申请中 / 部署中 / 运行中 / 释放中 / 释放失败）、申请重试（第几次、下次倒计时、上限）、
+          部署子步骤、每个模型的状态、实时显存 / 内存 / 磁盘占用、空闲自动释放设置与倒计时、已运行时长、本次花费、消耗速率、日志
+  - 网关：局域网地址与本机地址、API Key（打码）、按类型的 Base URL、路由表（路径、模型名、当前指向哪台机器、状态）、
+          未运行时调用方收到的错误示例
+  - 模型目录：显卡表（显存、磁盘）、模型条目按 语言 / 图像 / 视频 分组（引擎 vLLM / ComfyUI、API 模型名、显存、磁盘），
+              目录文件路径、读取出错的横幅
+  - 状态：空（无账号、无预设）、申请 GPU 没货重试、部署中（分步骤）、运行中、放不下被拒、低余额、授权过期、释放失败、目录出错
+
+触发的操作（只有按钮，没有真实行为）：
+  添加账号（Google 授权网址 + 授权码）、重新授权、删除账号、设置低余额阈值与动作；
+  新建预设、编辑预设、删除预设、加 / 删机器、选账号 / GPU / 模型、保存、部署、停止整个预设；
+  取消申请、停止并释放一台机器、重试释放、打开 Colab 网页、设置空闲自动释放、展开日志；
+  复制地址 / Base URL、显示 / 复制 / 重新生成 API Key、测试某条路由；重新读取模型目录
+
+基于什么：
+  - 已选模板 design/console-a.html：CSS 变量、字体、间距、卡片、按钮、账号行、添加账号流程、空闲自动释放、
+    申请重试文案、部署子步骤、日志块（column-reverse）全部沿用。
+  - 已选模板 design/console-img-a.html：模型按类型分组（group-title）、「显存不足」标记（fit）、失败行（fail-line）与
+    日志末尾几行（log-tail）、ComfyUI 部署步骤（下载进度、试运行）。
+  - 需求：ppwiki 澄清「Colab 通用 GPU 管理器 + 本机 API 网关」第 1–7 条协商与决策 #1–#6；
+    旧方案 docs/console-plan.md 第 3、4 节的实测事实（ccu-info 可申请 GPU、没货 503 每 3 分钟重试、释放失败语义、花费 = 起始余额 − 当前余额）。
+  - 「放不放得下」「能否部署」「路由指向谁」「余额是否低于阈值」都由后端判定，页面只显示；模板里是静态假数据。
+  - 视频条目 MiniMax H3 的显存取自 ~/桌面/h3_colab/README.md（权重约 72 GB + 文本编码器 15.7 GB），磁盘为演示估算；
+    显卡磁盘容量、Qwen3.8-8B 条目均为演示值。
+  - 顶部虚线条是模板预览开关（换场景看各状态画面），不是产品功能。页面本身是纯 CSS；
+    末尾一行脚本只用于让网址 #st-xxx 预选场景，方便截图。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Colab GPU 管理器 · 模板 A 单列清单</title>
+<style>
+  :root {
+    --c-bg: #f5f6f8;
+    --c-surface: #ffffff;
+    --c-border: #e1e4e8;
+    --c-text: #1f2328;
+    --c-muted: #69717b;
+    --c-primary: #2563eb;
+    --c-primary-weak: #e9f0ff;
+    --c-ok: #15803d;
+    --c-ok-weak: #e6f5eb;
+    --c-warn: #b45309;
+    --c-warn-weak: #fdf2e1;
+    --c-danger: #c62828;
+    --c-danger-weak: #fdecec;
+    --c-disabled: #a9b0b8;
+    --c-log-bg: #f0f2f5;
+    --font-sans: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", "Noto Sans Mono CJK SC", ui-monospace, "Cascadia Mono", monospace;
+    --fs-xs: 12px;
+    --fs-sm: 13px;
+    --fs-md: 14px;
+    --fs-lg: 17px;
+    --fs-xl: 22px;
+    --sp-1: 4px;
+    --sp-2: 8px;
+    --sp-3: 12px;
+    --sp-4: 16px;
+    --sp-5: 24px;
+    --radius: 8px;
+    --radius-sm: 5px;
+    --page-width: 880px;
+    --log-height: 220px;
+    --bar-height: 8px;
+    --meter-label: 4em;
+    --dim: 0.5;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--c-bg);
+    color: var(--c-text);
+    font: var(--fs-md)/1.6 var(--font-sans);
+  }
+  code, pre { font-family: var(--font-mono); font-size: var(--fs-sm); }
+  h1 { margin: 0; font-size: var(--fs-xl); }
+  h2 { margin: 0 0 var(--sp-3); font-size: var(--fs-lg); }
+  h3 { margin: 0; font-size: var(--fs-md); }
+  .muted { color: var(--c-muted); }
+  .num { font-variant-numeric: tabular-nums; }
+
+  /* 模板预览条（非产品功能） */
+  .preview {
+    display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-3); align-items: center;
+    padding: var(--sp-2) var(--sp-4);
+    border-bottom: 1px dashed var(--c-warn);
+    background: var(--c-warn-weak);
+    font-size: var(--fs-sm);
+  }
+  .preview label { cursor: pointer; }
+
+  .page { max-width: var(--page-width); margin: 0 auto; padding: var(--sp-5) var(--sp-4); }
+  .head { margin-bottom: var(--sp-4); }
+  .head p { margin: var(--sp-1) 0 0; }
+
+  .card {
+    background: var(--c-surface);
+    border: 1px solid var(--c-border);
+    border-radius: var(--radius);
+    padding: var(--sp-4) var(--sp-5);
+    margin-bottom: var(--sp-4);
+  }
+  .card-head { display: flex; gap: var(--sp-3); align-items: baseline; justify-content: space-between; margin-bottom: var(--sp-3); }
+  .card-head h2 { margin: 0; }
+
+  .btn {
+    font: inherit; cursor: pointer;
+    padding: var(--sp-1) var(--sp-4);
+    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
+    background: var(--c-surface); color: var(--c-text);
+  }
+  .btn-sm { padding: 0 var(--sp-3); font-size: var(--fs-sm); }
+  .btn-primary { background: var(--c-primary); border-color: var(--c-primary); color: var(--c-surface); }
+  .btn-danger { background: var(--c-danger); border-color: var(--c-danger); color: var(--c-surface); }
+  .btn-link { border-color: transparent; background: none; color: var(--c-primary); padding-left: 0; padding-right: 0; }
+  .btn:disabled { cursor: not-allowed; color: var(--c-disabled); background: var(--c-bg); border-color: var(--c-border); }
+
+  .tag {
+    display: inline-block; padding: 0 var(--sp-2); margin-left: var(--sp-2);
+    border-radius: var(--radius-sm); font-size: var(--fs-xs); white-space: nowrap;
+    background: var(--c-primary-weak); color: var(--c-primary);
+  }
+  .tag-ok { background: var(--c-ok-weak); color: var(--c-ok); }
+  .tag-warn { background: var(--c-warn-weak); color: var(--c-warn); }
+  .tag-danger { background: var(--c-danger-weak); color: var(--c-danger); }
+  .tag-muted { background: var(--c-log-bg); color: var(--c-muted); }
+  .hint { margin: var(--sp-2) 0; font-size: var(--fs-sm); color: var(--c-warn); }
+  .note { margin: var(--sp-2) 0 0; font-size: var(--fs-sm); color: var(--c-muted); }
+
+  .alert { margin: var(--sp-2) 0; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); background: var(--c-warn-weak); }
+  .alert-danger { background: var(--c-danger-weak); color: var(--c-danger); }
+  .alert .btn { margin-left: var(--sp-2); }
+  .todo { margin: 0 0 var(--sp-4); padding: var(--sp-3) var(--sp-4); border: 1px solid var(--c-warn); border-radius: var(--radius); background: var(--c-warn-weak); }
+  .todo ul { margin: var(--sp-1) 0 0; padding-left: var(--sp-5); }
+  .todo a { color: inherit; }
+
+  .empty { padding: var(--sp-4) 0; }
+  .empty p { margin: 0 0 var(--sp-2); }
+
+  /* 账号 */
+  .acct { padding: var(--sp-3) 0; border-bottom: 1px solid var(--c-border); }
+  .acct:first-child { padding-top: 0; }
+  .acct-main { display: grid; grid-template-columns: 1fr repeat(3, max-content) max-content; gap: var(--sp-4); align-items: baseline; }
+  .acct-main .num { text-align: right; }
+  .acct-sub { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-5); align-items: center; margin-top: var(--sp-1); font-size: var(--fs-sm); }
+  .gpus { display: inline-flex; flex-wrap: wrap; gap: var(--sp-1); }
+  .gpu { padding: 0 var(--sp-2); border: 1px solid var(--c-border); border-radius: var(--radius-sm); font-size: var(--fs-xs); }
+  .gpu.is-no { color: var(--c-disabled); text-decoration: line-through; }
+  .inline-input { width: 5em; font: inherit; padding: 0 var(--sp-1); border: 1px solid var(--c-border); border-radius: var(--radius-sm); }
+  select { font: inherit; padding: 0 var(--sp-1); border: 1px solid var(--c-border); border-radius: var(--radius-sm); background: var(--c-surface); }
+
+  details.add { margin-top: var(--sp-3); }
+  details summary { cursor: pointer; color: var(--c-primary); }
+  .steps { margin: var(--sp-3) 0 0; padding-left: var(--sp-5); }
+  .steps li { margin-bottom: var(--sp-3); }
+  .copyline { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; margin-top: var(--sp-1); }
+  .copyline code {
+    flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere;
+    padding: var(--sp-1) var(--sp-2); border-radius: var(--radius-sm); background: var(--c-bg);
+  }
+  textarea, input[type="text"] {
+    display: block; width: 100%; margin-top: var(--sp-1); padding: var(--sp-2);
+    font: var(--fs-sm) var(--font-mono);
+    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
+  }
+
+  /* 预设清单 */
+  .preset { padding: var(--sp-3) 0; border-bottom: 1px solid var(--c-border); }
+  .preset:first-child { padding-top: 0; }
+  .preset-head { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; }
+  .preset-head h3 { margin-right: auto; }
+  .preset-head h3 .tag { font-weight: normal; }
+  .plan { margin: var(--sp-1) 0 0; padding: 0; list-style: none; font-size: var(--fs-sm); }
+  .plan li { display: flex; gap: var(--sp-3); flex-wrap: wrap; }
+  .plan .fitsum { margin-left: auto; }
+
+  /* 预设编辑 */
+  .editor { margin-top: var(--sp-4); padding: var(--sp-4); border: 1px solid var(--c-primary); border-radius: var(--radius); }
+  .field { margin-bottom: var(--sp-4); }
+  .label { margin-bottom: var(--sp-1); font-weight: 600; }
+  .label .muted { font-weight: normal; font-size: var(--fs-sm); }
+  .choices { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+  .choice {
+    display: inline-flex; gap: var(--sp-1); align-items: center; cursor: pointer;
+    padding: var(--sp-1) var(--sp-3);
+    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
+  }
+  .choice:has(input:checked) { border-color: var(--c-primary); background: var(--c-primary-weak); }
+  .choice.is-disabled { cursor: not-allowed; color: var(--c-disabled); background: var(--c-bg); }
+  .machine-edit { margin-bottom: var(--sp-3); padding: var(--sp-3); border: 1px solid var(--c-border); border-radius: var(--radius-sm); }
+  .machine-edit.is-refused { border-color: var(--c-danger); }
+  .machine-edit-head { display: flex; gap: var(--sp-3); align-items: center; margin-bottom: var(--sp-2); }
+  .machine-edit-head h3 { margin-right: auto; }
+  .group-title { margin: var(--sp-2) 0 var(--sp-1); font-size: var(--fs-sm); color: var(--c-muted); }
+  .model {
+    display: flex; gap: var(--sp-3); align-items: baseline; cursor: pointer;
+    padding: var(--sp-1) var(--sp-3); margin-bottom: var(--sp-1);
+    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
+  }
+  .model:has(input:checked) { border-color: var(--c-primary); }
+  .model-body { flex: 1; }
+  .model .need { font-size: var(--fs-sm); color: var(--c-muted); white-space: nowrap; }
+  .field-gap { margin-top: var(--sp-4); }
+  .actions { display: flex; gap: var(--sp-3); align-items: center; flex-wrap: wrap; }
+
+  /* 用量条：核算（需要 / 可用）与实时占用共用 */
+  .meters { display: grid; gap: var(--sp-1); margin: var(--sp-2) 0; }
+  .meter { display: grid; grid-template-columns: var(--meter-label) 1fr max-content; gap: var(--sp-3); align-items: center; font-size: var(--fs-sm); }
+  .meter > span:first-child { color: var(--c-muted); }
+  .bar { height: var(--bar-height); border-radius: var(--radius-sm); background: var(--c-log-bg); overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: var(--v); background: var(--c-primary); }
+  .bar.is-high > i { background: var(--c-warn); }
+  .bar.is-over > i { background: var(--c-danger); }
+  .meter.is-over { color: var(--c-danger); }
+  .verdict { margin: var(--sp-1) 0 0; font-size: var(--fs-sm); }
+  .verdict-ok { color: var(--c-ok); }
+  .verdict-no { color: var(--c-danger); }
+
+  /* 机器 */
+  .machine { padding: var(--sp-3) 0 var(--sp-4); border-bottom: 1px solid var(--c-border); }
+  .machine:first-of-type { padding-top: 0; }
+  .machine:last-of-type { border-bottom: 0; padding-bottom: 0; }
+  .machine-head { display: flex; gap: var(--sp-2); align-items: baseline; flex-wrap: wrap; }
+  .machine-head h3 { font-size: var(--fs-lg); }
+  .machine-meta { margin: 0 0 var(--sp-2); font-size: var(--fs-sm); color: var(--c-muted); }
+  .models-tbl { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); margin: var(--sp-2) 0; }
+  .models-tbl th { text-align: left; font-weight: normal; color: var(--c-muted); }
+  .models-tbl th, .models-tbl td { padding: var(--sp-1) var(--sp-2); border-bottom: 1px solid var(--c-border); }
+  .substeps { margin: var(--sp-1) 0 var(--sp-2); padding-left: var(--sp-5); font-size: var(--fs-sm); }
+  .substeps .done { color: var(--c-ok); }
+  .substeps .cur { font-weight: 600; }
+  .substeps .progress { margin-left: var(--sp-2); font-weight: normal; color: var(--c-muted); }
+  .idle-line { margin: var(--sp-2) 0; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); background: var(--c-warn-weak); font-size: var(--fs-sm); }
+  .fail-line { margin: var(--sp-2) 0 0; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); background: var(--c-danger-weak); color: var(--c-danger); }
+  .stale { opacity: var(--dim); }
+
+  /* 网关 */
+  .tbl { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
+  .tbl th { text-align: left; font-weight: normal; color: var(--c-muted); }
+  .tbl th, .tbl td { padding: var(--sp-2); border-bottom: 1px solid var(--c-border); vertical-align: baseline; }
+  .tbl .act { text-align: right; white-space: nowrap; width: 1%; }
+  .tbl .num { text-align: right; }
+
+  /* 日志 */
+  /* column-reverse 让滚动条默认停在最新一行 */
+  .log {
+    display: flex; flex-direction: column-reverse;
+    height: var(--log-height); overflow: auto; margin-top: var(--sp-2);
+    border-radius: var(--radius-sm); background: var(--c-log-bg);
+  }
+  .log pre { margin: 0; padding: var(--sp-2) var(--sp-3); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .log span { display: block; }
+  .log.log-tail { height: auto; }
+  .src { color: var(--c-muted); font-style: normal; }
+
+  /* ===== 模板预览：按所选场景显示对应内容（产品里由后端状态决定） =====
+     data-st="a b" 只在这些场景显示；data-no="a b" 在这些场景隐藏；两者都没有 = 总是显示 */
+  body:has(#st-empty:checked)   [data-st]:not([data-st~="empty"]),
+  body:has(#st-alloc:checked)   [data-st]:not([data-st~="alloc"]),
+  body:has(#st-deploy:checked)  [data-st]:not([data-st~="deploy"]),
+  body:has(#st-run:checked)     [data-st]:not([data-st~="run"]),
+  body:has(#st-refuse:checked)  [data-st]:not([data-st~="refuse"]),
+  body:has(#st-low:checked)     [data-st]:not([data-st~="low"]),
+  body:has(#st-auth:checked)    [data-st]:not([data-st~="auth"]),
+  body:has(#st-relfail:checked) [data-st]:not([data-st~="relfail"]),
+  body:has(#st-catalog:checked) [data-st]:not([data-st~="catalog"]),
+  body:has(#st-empty:checked)   [data-no~="empty"],
+  body:has(#st-alloc:checked)   [data-no~="alloc"],
+  body:has(#st-deploy:checked)  [data-no~="deploy"],
+  body:has(#st-run:checked)     [data-no~="run"],
+  body:has(#st-refuse:checked)  [data-no~="refuse"],
+  body:has(#st-low:checked)     [data-no~="low"],
+  body:has(#st-auth:checked)    [data-no~="auth"],
+  body:has(#st-relfail:checked) [data-no~="relfail"],
+  body:has(#st-catalog:checked) [data-no~="catalog"] { display: none; }
+</style>
+</head>
+<body>
+
+<div class="preview">
+  <b>模板预览（非产品功能）</b>
+  <span>场景：</span>
+  <label><input type="radio" name="pv" id="st-empty"> 空（无账号）</label>
+  <label><input type="radio" name="pv" id="st-alloc"> 申请 GPU 没货</label>
+  <label><input type="radio" name="pv" id="st-deploy"> 部署中</label>
+  <label><input type="radio" name="pv" id="st-run" checked> 运行中</label>
+  <label><input type="radio" name="pv" id="st-refuse"> 放不下被拒</label>
+  <label><input type="radio" name="pv" id="st-low"> 低余额</label>
+  <label><input type="radio" name="pv" id="st-auth"> 授权过期</label>
+  <label><input type="radio" name="pv" id="st-relfail"> 释放失败</label>
+  <label><input type="radio" name="pv" id="st-catalog"> 目录出错</label>
+  <span class="muted">· 预设编辑器在「放不下被拒」里展开</span>
+</div>
+
+<main class="page">
+  <header class="head">
+    <h1>Colab GPU 管理器</h1>
+    <p class="muted">网关 <code>http://192.168.1.20:8000</code> · 局域网设备带 API Key 访问 · 只有本机连接 Google</p>
+  </header>
+
+  <!-- 需要处理：只汇总，详情贴在出问题的那一行 -->
+  <div class="todo" data-st="low auth relfail catalog">
+    <b>需要处理</b>
+    <ul>
+      <li data-st="low"><a href="#acct-qw">qw***@gmail.com 余额 9.40 低于阈值 10</a>：按设置正在自动释放机器 2</li>
+      <li data-st="low"><a href="#acct-sp">sp***@gmail.com 余额 18.20 低于阈值 20</a>：按设置只提醒，机器 1 继续运行</li>
+      <li data-st="auth"><a href="#acct-sp">sp***@gmail.com 授权已过期</a>：读不到余额和机器 1 的状态，机器可能仍在计费</li>
+      <li data-st="relfail"><a href="#m2">机器 2 释放失败</a>：可能仍在计费（10.05 / 小时）</li>
+      <li data-st="catalog"><a href="#catalog">模型目录读取失败</a>：暂时不能新建、编辑或部署预设</li>
+    </ul>
+  </div>
+
+  <!-- ==================== 账号 ==================== -->
+  <section class="card">
+    <h2>账号</h2>
+
+    <div class="empty" data-st="empty">
+      <p><b>还没有 Colab 账号。</b>添加至少一个开通了 Colab 付费套餐的 Google 账号，才能建预设和部署。</p>
+    </div>
+
+    <div data-no="empty">
+      <div class="acct" id="acct-sp">
+        <div class="acct-main">
+          <span>sp***@gmail.com
+            <span class="tag tag-ok" data-no="auth">授权正常</span>
+            <span class="tag tag-danger" data-st="auth">授权已过期</span>
+          </span>
+          <span class="num" data-no="low auth">余额 167.46</span>
+          <span class="num" data-st="low">余额 <b>18.20</b><span class="tag tag-warn">低于 20</span></span>
+          <span class="num muted" data-st="auth">余额 —</span>
+          <span class="num" data-no="empty alloc auth">10.05 / 小时</span>
+          <span class="num muted" data-st="alloc">申请中，未计费</span>
+          <span class="num muted" data-st="auth">消耗 —</span>
+          <span class="num" data-no="alloc auth low">约 16.7 小时</span>
+          <span class="num" data-st="low">约 1.8 小时</span>
+          <span class="num muted" data-st="alloc auth">—</span>
+          <span>
+            <button type="button" class="btn btn-sm btn-primary" data-st="auth">重新授权</button>
+            <button type="button" class="btn btn-sm" disabled data-no="auth" title="有运行中的机器，先释放">删除</button>
+          </span>
+        </div>
+        <div class="acct-sub">
+          <span>可申请 <span class="gpus"><span class="gpu">G4 96 GB</span><span class="gpu">A100 40 GB</span><span class="gpu">L4 24 GB</span><span class="gpu">T4 15 GB</span><span class="gpu is-no" title="此账号无资格">H100</span></span></span>
+          <span>余额低于 <input class="inline-input num" value="20" aria-label="阈值"> 时
+            <select aria-label="到达阈值后的动作"><option selected>只提醒</option><option>自动释放这个账号的机器</option></select></span>
+          <span class="muted">运行 1 台</span>
+        </div>
+        <p class="alert alert-danger" data-st="auth">授权已过期：读不到余额、可申请 GPU 和机器 1 的状态。机器 1 可能仍在运行并计费。<button type="button" class="btn btn-sm btn-primary">重新授权</button></p>
+      </div>
+
+      <div class="acct" id="acct-qw">
+        <div class="acct-main">
+          <span>qw***@gmail.com <span class="tag tag-ok">授权正常</span></span>
+          <span class="num" data-no="low">余额 52.10</span>
+          <span class="num" data-st="low">余额 <b>9.40</b><span class="tag tag-danger">低于 10</span></span>
+          <span class="num" data-no="low">10.05 / 小时</span>
+          <span class="num" data-st="low">释放中</span>
+          <span class="num" data-no="low">约 5.2 小时</span>
+          <span class="num muted" data-st="low">—</span>
+          <span><button type="button" class="btn btn-sm" disabled title="有运行中的机器，先释放">删除</button></span>
+        </div>
+        <div class="acct-sub">
+          <span>可申请 <span class="gpus"><span class="gpu">G4 96 GB</span><span class="gpu">A100 40 GB</span><span class="gpu">L4 24 GB</span><span class="gpu">T4 15 GB</span><span class="gpu is-no" title="此账号无资格">H100</span></span></span>
+          <span>余额低于 <input class="inline-input num" value="10" aria-label="阈值"> 时
+            <select aria-label="到达阈值后的动作"><option>只提醒</option><option selected>自动释放这个账号的机器</option></select></span>
+          <span class="muted">运行 1 台</span>
+        </div>
+        <p class="alert" data-st="low">余额 9.40 低于阈值 10：按设置自动释放这个账号的机器（机器 2）。</p>
+      </div>
+
+      <div class="acct" id="acct-la">
+        <div class="acct-main">
+          <span>la***@gmail.com <span class="tag tag-ok">授权正常</span></span>
+          <span class="num">余额 38.30</span>
+          <span class="num muted">未运行</span>
+          <span class="num muted">—</span>
+          <span><button type="button" class="btn btn-sm">删除</button></span>
+        </div>
+        <div class="acct-sub">
+          <span>可申请 <span class="gpus"><span class="gpu">G4 96 GB</span><span class="gpu">L4 24 GB</span><span class="gpu">T4 15 GB</span><span class="gpu is-no" title="此账号无资格">A100</span><span class="gpu is-no" title="此账号无资格">H100</span></span></span>
+          <span>余额低于 <input class="inline-input num" value="5" aria-label="阈值"> 时
+            <select aria-label="到达阈值后的动作"><option selected>只提醒</option><option>自动释放这个账号的机器</option></select></span>
+          <span class="muted">运行 0 台</span>
+        </div>
+      </div>
+    </div>
+
+    <details class="add">
+      <summary>+ 添加账号</summary>
+      <ol class="steps">
+        <li>在浏览器打开 Google 授权网址，选择开通了 Colab 付费套餐的账号：
+          <div class="copyline">
+            <code>https://accounts.google.com/o/oauth2/auth?response_type=code&amp;client_id=…&amp;scope=…&amp;state=…</code>
+            <button type="button" class="btn btn-sm">打开</button>
+            <button type="button" class="btn btn-sm">复制</button>
+          </div>
+        </li>
+        <li>授权后页面会显示授权码，粘贴到这里：
+          <textarea rows="2" placeholder="粘贴授权码"></textarea>
+        </li>
+        <li>
+          <button type="button" class="btn btn-primary">确认添加</button>
+          <button type="button" class="btn">取消</button>
+        </li>
+      </ol>
+    </details>
+  </section>
+
+  <!-- ==================== 预设 ==================== -->
+  <section class="card">
+    <div class="card-head">
+      <h2>预设</h2>
+      <button type="button" class="btn btn-sm" data-no="empty catalog">+ 新建预设</button>
+      <button type="button" class="btn btn-sm" disabled data-st="catalog" title="模型目录读取失败">+ 新建预设</button>
+    </div>
+
+    <div class="empty" data-st="empty">
+      <p><b>还没有预设。</b>预设 = 开几台机器、每台用哪个账号和 GPU、放哪些模型。</p>
+      <button type="button" class="btn" disabled>+ 新建预设</button> <span class="hint">先添加账号</span>
+    </div>
+
+    <p class="alert alert-danger" data-st="catalog">模型目录读取失败，暂时不能新建、编辑或部署预设；运行中的机器不受影响。见下方「模型目录」。</p>
+
+    <div data-no="empty">
+      <!-- 预设 1：运行中 -->
+      <div class="preset">
+        <div class="preset-head">
+          <h3>日常：对话 + 生图
+            <span class="tag tag-ok" data-no="alloc deploy">运行中</span>
+            <span class="tag" data-st="alloc">申请中</span>
+            <span class="tag" data-st="deploy">部署中</span>
+          </h3>
+          <span class="muted">空闲 30 分钟释放</span>
+          <button type="button" class="btn btn-sm" disabled title="运行中不能编辑，先停止">编辑</button>
+          <button type="button" class="btn btn-sm btn-danger">停止整个预设</button>
+        </div>
+        <ul class="plan">
+          <li><span>机器 1 · G4 · sp***</span><span class="muted">Qwen3.8-27B 无审查版、Qwen3.8-8B</span><span class="fitsum num verdict-ok">显存 87 / 96 GB · 磁盘 48 / 235 GB ✓</span></li>
+          <li><span>机器 2 · G4 · qw***</span><span class="muted">Qwen-Image 2.1 无审查完整版</span><span class="fitsum num verdict-ok">显存 60 / 96 GB · 磁盘 55 / 235 GB ✓</span></li>
+        </ul>
+      </div>
+
+      <!-- 预设 2：未部署，能部署 -->
+      <div class="preset">
+        <div class="preset-head">
+          <h3>视频 <span class="tag tag-muted">未部署</span></h3>
+          <span class="muted">空闲 15 分钟释放</span>
+          <button type="button" class="btn btn-sm" data-no="catalog">编辑</button>
+          <button type="button" class="btn btn-sm btn-primary" data-no="catalog">部署</button>
+          <button type="button" class="btn btn-sm" disabled data-st="catalog">编辑</button>
+          <button type="button" class="btn btn-sm" disabled data-st="catalog">部署</button>
+        </div>
+        <ul class="plan">
+          <li><span>机器 1 · G4 · la***</span><span class="muted">MiniMax H3 视频</span><span class="fitsum num verdict-ok">显存 88 / 96 GB · 磁盘 90 / 235 GB ✓</span></li>
+        </ul>
+      </div>
+
+      <!-- 预设 3：放不下，被拒 -->
+      <div class="preset">
+        <div class="preset-head">
+          <h3>对话 + 生图 同一台 <span class="tag tag-danger">放不下</span></h3>
+          <span class="muted">空闲 30 分钟释放</span>
+          <button type="button" class="btn btn-sm" data-no="catalog">编辑</button>
+          <button type="button" class="btn btn-sm" disabled data-st="catalog">编辑</button>
+          <button type="button" class="btn btn-sm" disabled>部署</button>
+        </div>
+        <ul class="plan">
+          <li><span>机器 1 · G4 · sp***</span><span class="muted">Qwen3.8-27B 无审查版、Qwen-Image 2.1 无审查完整版</span><span class="fitsum num verdict-no">显存 125 / 96 GB ✗ · 磁盘 86 / 235 GB</span></li>
+          <li><span>机器 2 · A100 · la***</span><span class="muted">Qwen3.8-8B</span><span class="fitsum num verdict-no">la*** 不能申请 A100 ✗</span></li>
+        </ul>
+        <p class="hint">不能部署：机器 1 显存需要 125 GB，G4 只有 96 GB；机器 2 的账号 la*** 没有 A100 资格。</p>
+      </div>
+
+      <!-- 预设编辑器（放不下被拒的场景里展开） -->
+      <div class="editor" data-st="refuse">
+        <div class="card-head"><h2>编辑预设</h2><span class="muted">放置核算由后端按模型目录和显卡表给出</span></div>
+        <div class="field">
+          <div class="label">名称</div>
+          <input type="text" value="对话 + 生图 同一台">
+        </div>
+
+        <div class="machine-edit is-refused">
+          <div class="machine-edit-head">
+            <h3>机器 1</h3>
+            <label>账号 <select><option selected>sp***@gmail.com</option><option>qw***@gmail.com</option><option>la***@gmail.com</option></select></label>
+            <button type="button" class="btn btn-sm btn-link">删除这台</button>
+          </div>
+          <div class="field">
+            <div class="label">GPU <span class="muted">（这个账号能申请的型号）</span></div>
+            <div class="choices">
+              <label class="choice"><input type="radio" name="e1-gpu" checked> G4 · 96 GB</label>
+              <label class="choice"><input type="radio" name="e1-gpu"> A100 · 40 GB</label>
+              <label class="choice"><input type="radio" name="e1-gpu"> L4 · 24 GB</label>
+              <label class="choice"><input type="radio" name="e1-gpu"> T4 · 15 GB</label>
+              <label class="choice is-disabled"><input type="radio" name="e1-gpu" disabled> H100 · 此账号无资格</label>
+            </div>
+          </div>
+          <div class="label">模型 <span class="muted">（可多选；目录来自 models.json）</span></div>
+          <div class="group-title">语言 · vLLM · 走 /v1</div>
+          <label class="model"><input type="checkbox" checked><span class="model-body">Qwen3.8-27B 无审查版 <span class="muted">· 1M 上下文</span></span><span class="need num">显存 65 · 磁盘 31 GB</span></label>
+          <label class="model"><input type="checkbox"><span class="model-body">Qwen3.8-27B 官方版 <span class="muted">· 1M 上下文</span></span><span class="need num">显存 65 · 磁盘 31 GB</span></label>
+          <label class="model"><input type="checkbox"><span class="model-body">Qwen3.8-8B</span><span class="need num">显存 22 · 磁盘 17 GB</span></label>
+          <div class="group-title">图像 · ComfyUI · 走 /image</div>
+          <label class="model"><input type="checkbox" checked><span class="model-body">Qwen-Image 2.1 无审查完整版 <span class="muted">· 含 4K 放大</span></span><span class="need num">显存 60 · 磁盘 55 GB</span></label>
+          <div class="group-title">视频 · ComfyUI · 走 /video</div>
+          <label class="model"><input type="checkbox"><span class="model-body">MiniMax H3 视频</span><span class="need num">显存 88 · 磁盘 90 GB</span></label>
+          <div class="meters">
+            <div class="meter is-over"><span>显存</span><span class="bar is-over"><i style="--v:100%"></i></span><span class="num">65 + 60 = 125 / 96 GB</span></div>
+            <div class="meter"><span>磁盘</span><span class="bar"><i style="--v:37%"></i></span><span class="num">31 + 55 = 86 / 235 GB</span></div>
+          </div>
+          <p class="verdict verdict-no">✗ 放不下：显存超出 29 GB。去掉一个模型，或把 Qwen-Image 2.1 放到另一台机器。</p>
+        </div>
+
+        <div class="machine-edit is-refused">
+          <div class="machine-edit-head">
+            <h3>机器 2</h3>
+            <label>账号 <select><option>sp***@gmail.com</option><option>qw***@gmail.com</option><option selected>la***@gmail.com</option></select></label>
+            <button type="button" class="btn btn-sm btn-link">删除这台</button>
+          </div>
+          <div class="field">
+            <div class="label">GPU <span class="muted">（这个账号能申请的型号）</span></div>
+            <div class="choices">
+              <label class="choice"><input type="radio" name="e2-gpu"> G4 · 96 GB</label>
+              <label class="choice is-disabled"><input type="radio" name="e2-gpu" checked disabled> A100 · 此账号无资格</label>
+              <label class="choice"><input type="radio" name="e2-gpu"> L4 · 24 GB</label>
+              <label class="choice"><input type="radio" name="e2-gpu"> T4 · 15 GB</label>
+              <label class="choice is-disabled"><input type="radio" name="e2-gpu" disabled> H100 · 此账号无资格</label>
+            </div>
+          </div>
+          <div class="label">模型</div>
+          <label class="model"><input type="checkbox" checked><span class="model-body">Qwen3.8-8B</span><span class="need num">显存 22 · 磁盘 17 GB</span></label>
+          <p class="note">（其余条目同机器 1，此处省略）</p>
+          <div class="meters">
+            <div class="meter"><span>显存</span><span class="bar"><i style="--v:55%"></i></span><span class="num">22 / 40 GB</span></div>
+            <div class="meter"><span>磁盘</span><span class="bar"><i style="--v:10%"></i></span><span class="num">17 / 166 GB</span></div>
+          </div>
+          <p class="verdict verdict-no">✗ 账号 la*** 不能申请 A100（换 L4 可放下：22 / 24 GB）。</p>
+        </div>
+
+        <button type="button" class="btn btn-sm">+ 加一台机器</button>
+
+        <div class="field field-gap">
+          <div class="label">空闲自动释放 <span class="muted">（每台机器各自计时；连续多久没有请求就释放、停止计费）</span></div>
+          <div class="choices">
+            <label class="choice"><input type="radio" name="e-idle"> 关闭</label>
+            <label class="choice"><input type="radio" name="e-idle"> 15 分钟</label>
+            <label class="choice"><input type="radio" name="e-idle" checked> 30 分钟</label>
+            <label class="choice"><input type="radio" name="e-idle"> 60 分钟</label>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button type="button" class="btn">保存</button>
+          <button type="button" class="btn btn-primary" disabled>保存并部署</button>
+          <span class="hint">不能部署：机器 1 显存超出 29 GB；机器 2 账号没有 A100 资格</span>
+          <button type="button" class="btn btn-link">取消</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 机器 ==================== -->
+  <section class="card">
+    <h2>机器</h2>
+
+    <div class="empty" data-st="empty">
+      <p class="muted">没有运行中的机器。在预设里点「部署」。</p>
+    </div>
+
+    <!-- 机器 1 -->
+    <div class="machine" id="m1" data-no="empty">
+      <div class="machine-head">
+        <h3>机器 1 · G4 96 GB</h3>
+        <span class="tag" data-st="alloc">申请中</span>
+        <span class="tag" data-st="deploy">部署中</span>
+        <span class="tag tag-ok" data-no="alloc deploy auth">运行中</span>
+        <span class="tag tag-warn" data-st="auth">状态未知</span>
+      </div>
+      <p class="machine-meta">
+        预设「日常：对话 + 生图」· sp***@gmail.com
+        <span data-no="alloc deploy">· 已运行 1 小时 42 分 · 本次花费 18.19 · 10.05 / 小时</span>
+        <span data-st="deploy">· 已用 3 分 12 秒 · 10.05 / 小时</span>
+        <span data-st="alloc">· 还没计费</span>
+      </p>
+
+      <div data-st="alloc">
+        <p><b>正在申请 G4</b>：暂时没货，每 3 分钟自动重试。已重试 <b>第 3 次</b>，下次重试 <b>02:41</b> 后（最多重试 2 小时）。</p>
+        <div class="actions"><button type="button" class="btn btn-danger">取消申请</button></div>
+      </div>
+
+      <div data-st="deploy">
+        <ol class="substeps">
+          <li class="done">安装 vLLM ✓</li>
+          <li class="done">下载 Qwen3.8-27B 无审查版（31 GB）✓</li>
+          <li class="cur">下载 Qwen3.8-8B（17 GB）…<span class="progress">已下载 6.2 / 17.0 GB（36%）</span></li>
+          <li class="muted">启动 Qwen3.8-27B 无审查版</li>
+          <li class="muted">启动 Qwen3.8-8B</li>
+        </ol>
+      </div>
+
+      <p class="alert alert-danger" data-st="auth">账号授权已过期，读不到这台机器的状态。下面是 15:41 的最后数据；机器可能仍在运行并计费。<button type="button" class="btn btn-sm btn-primary">重新授权</button></p>
+
+      <table class="models-tbl" data-no="alloc">
+        <thead><tr><th>模型</th><th>类型</th><th>API 模型名</th><th>状态</th></tr></thead>
+        <tbody>
+          <tr><td>Qwen3.8-27B 无审查版</td><td>语言</td><td><code>qwen3.8-27b</code></td>
+            <td><span class="tag tag-ok" data-no="deploy auth">运行中</span><span class="tag tag-muted" data-st="deploy">等待启动</span><span class="tag tag-warn" data-st="auth">未知</span></td></tr>
+          <tr><td>Qwen3.8-8B</td><td>语言</td><td><code>qwen3.8-8b</code></td>
+            <td><span class="tag tag-ok" data-no="deploy auth">运行中</span><span class="tag" data-st="deploy">下载中 36%</span><span class="tag tag-warn" data-st="auth">未知</span></td></tr>
+        </tbody>
+      </table>
+
+      <div class="meters" data-no="alloc deploy">
+        <div class="meter"><span>显存</span><span class="bar is-high"><i style="--v:88%"></i></span><span class="num">84.6 / 96 GB</span></div>
+        <div class="meter"><span>内存</span><span class="bar"><i style="--v:23%"></i></span><span class="num">41.2 / 180 GB</span></div>
+        <div class="meter"><span>磁盘</span><span class="bar"><i style="--v:24%"></i></span><span class="num">56.8 / 235 GB</span></div>
+      </div>
+
+      <div data-no="alloc">
+        <p class="idle-line" data-no="deploy auth">已空闲 12 分钟，<b>18 分钟</b>后自动释放
+          （<select aria-label="空闲自动释放"><option>关闭</option><option>15 分钟</option><option selected>30 分钟</option><option>60 分钟</option></select>）</p>
+        <div class="actions">
+          <button type="button" class="btn btn-danger">停止并释放</button>
+        </div>
+        <details>
+          <summary>日志</summary>
+          <div class="log"><pre><span>14:05:15 <i class="src">[本机]</i> 已申请到 G4（sp***）</span><span>14:05:31 <i class="src">[部署]</i> [1/5] 安装 vLLM</span><span>14:07:02 <i class="src">[部署]</i> [2/5] 下载 Qwen3.8-27B 无审查版（31 GB）</span><span>14:09:10 <i class="src">[部署]</i> [3/5] 下载 Qwen3.8-8B（17 GB）</span><span>14:10:40 <i class="src">[部署]</i> [4/5] 启动 Qwen3.8-27B 无审查版（显存上限 65 GB）</span><span>14:12:02 <i class="src">[vLLM:27b]</i> INFO Starting vLLM API server on http://127.0.0.1:8001</span><span>14:12:05 <i class="src">[部署]</i> [5/5] 启动 Qwen3.8-8B（显存上限 22 GB）</span><span>14:12:51 <i class="src">[vLLM:8b]</i> INFO Starting vLLM API server on http://127.0.0.1:8002</span><span>14:12:53 <i class="src">[部署]</i> READY</span><span>14:12:54 <i class="src">[网关]</i> /v1 qwen3.8-27b、qwen3.8-8b → 机器 1</span><span>15:41:22 <i class="src">[网关]</i> 192.168.1.35 POST /v1/chat/completions qwen3.8-27b 200</span></pre></div>
+        </details>
+      </div>
+    </div>
+
+    <!-- 机器 2 -->
+    <div class="machine" id="m2" data-no="empty">
+      <div class="machine-head">
+        <h3>机器 2 · G4 96 GB</h3>
+        <span class="tag" data-st="alloc">部署中</span>
+        <span class="tag tag-ok" data-no="alloc low relfail">运行中</span>
+        <span class="tag tag-warn" data-st="low">释放中</span>
+        <span class="tag tag-danger" data-st="relfail">释放失败</span>
+      </div>
+      <p class="machine-meta">
+        预设「日常：对话 + 生图」· qw***@gmail.com
+        <span data-no="alloc">· 已运行 1 小时 40 分 · 本次花费 17.88 · 10.05 / 小时</span>
+        <span data-st="alloc">· 已用 2 分 37 秒 · 10.05 / 小时</span>
+      </p>
+
+      <div data-st="alloc">
+        <ol class="substeps">
+          <li class="done">安装 ComfyUI ✓</li>
+          <li class="cur">下载 Qwen-Image 2.1 无审查完整版（55 GB）…<span class="progress">已下载 23.4 / 55.0 GB（43%）</span></li>
+          <li class="muted">转换权重格式</li>
+          <li class="muted">启动 ComfyUI</li>
+          <li class="muted">试运行</li>
+        </ol>
+      </div>
+
+      <p class="alert" data-st="low">账号余额 9.40 低于阈值 10，按设置自动释放：断开转发 → 停止 Colab 会话。</p>
+      <div data-st="relfail">
+        <p class="fail-line"><b>释放失败</b>：停止 Colab 会话时接口返回 502。机器可能仍在运行并计费（10.05 / 小时）。</p>
+        <div class="log log-tail"><pre><span>15:54:10 <i class="src">[本机]</i> 停止并释放：断开转发</span><span>15:54:11 <i class="src">[本机]</i> 停止 Colab 会话</span><span>15:54:13 <i class="src">[本机]</i> 释放失败：upstream 502 Bad Gateway；会话仍在列表中</span></pre></div>
+      </div>
+
+      <table class="models-tbl">
+        <thead><tr><th>模型</th><th>类型</th><th>API 模型名</th><th>状态</th></tr></thead>
+        <tbody>
+          <tr><td>Qwen-Image 2.1 无审查完整版</td><td>图像</td><td><code>qwen-image-2.1</code></td>
+            <td><span class="tag tag-ok" data-no="alloc low relfail">运行中</span><span class="tag" data-st="alloc">下载中 43%</span><span class="tag tag-warn" data-st="low">停止中</span><span class="tag tag-muted" data-st="relfail">已停止</span></td></tr>
+        </tbody>
+      </table>
+
+      <div class="meters" data-no="alloc">
+        <div class="meter"><span>显存</span><span class="bar"><i style="--v:62%"></i></span><span class="num">59.1 / 96 GB</span></div>
+        <div class="meter"><span>内存</span><span class="bar"><i style="--v:31%"></i></span><span class="num">55.0 / 180 GB</span></div>
+        <div class="meter"><span>磁盘</span><span class="bar"><i style="--v:29%"></i></span><span class="num">67.3 / 235 GB</span></div>
+      </div>
+
+      <p class="idle-line" data-no="alloc low relfail">正在出图，不算空闲（<select aria-label="空闲自动释放"><option>关闭</option><option>15 分钟</option><option selected>30 分钟</option><option>60 分钟</option></select>）</p>
+      <div class="actions">
+        <button type="button" class="btn btn-danger" data-no="low relfail">停止并释放</button>
+        <button type="button" class="btn" disabled data-st="low">释放中…</button>
+        <button type="button" class="btn btn-danger" data-st="relfail">重试释放</button>
+        <button type="button" class="btn" data-st="relfail">打开 Colab 网页手动断开</button>
+      </div>
+      <details>
+        <summary>日志</summary>
+        <div class="log"><pre><span>14:05:20 <i class="src">[本机]</i> 已申请到 G4（qw***）</span><span>14:05:31 <i class="src">[部署]</i> [1/5] 安装 ComfyUI</span><span>14:06:48 <i class="src">[部署]</i> [2/5] 下载 Qwen-Image 2.1 无审查完整版（55 GB）</span><span>14:09:51 <i class="src">[部署]</i> [3/5] 转换权重格式</span><span>14:11:21 <i class="src">[部署]</i> [4/5] 启动 ComfyUI</span><span>14:11:41 <i class="src">[部署]</i> [5/5] 试运行</span><span>14:13:44 <i class="src">[部署]</i> READY</span><span>14:13:45 <i class="src">[网关]</i> /image qwen-image-2.1 → 机器 2</span><span>15:40:02 <i class="src">[ComfyUI]</i> got prompt</span></pre></div>
+      </details>
+    </div>
+  </section>
+
+  <!-- ==================== 网关 ==================== -->
+  <section class="card">
+    <h2>网关</h2>
+    <div class="field">
+      <div class="label">地址 <span class="muted">（一个端口；局域网设备用第一个，本机两个都行）</span></div>
+      <div class="copyline"><code>http://192.168.1.20:8000</code><button type="button" class="btn btn-sm">复制</button></div>
+      <div class="copyline"><code>http://127.0.0.1:8000</code><button type="button" class="btn btn-sm">复制</button></div>
+    </div>
+    <div class="field">
+      <div class="label">API Key <span class="muted">（每个请求带 <code>Authorization: Bearer &lt;Key&gt;</code>）</span></div>
+      <div class="copyline">
+        <code>sk-colab-••••••••••••••••3f9a</code>
+        <button type="button" class="btn btn-sm">显示</button>
+        <button type="button" class="btn btn-sm">复制</button>
+        <button type="button" class="btn btn-sm">重新生成</button>
+      </div>
+      <p class="note">重新生成后旧 Key 立即失效，已配置的应用要换成新 Key。</p>
+    </div>
+    <div class="field">
+      <div class="label">Base URL</div>
+      <table class="tbl">
+        <tbody>
+          <tr><td>语言（OpenAI 兼容）</td><td><code>http://192.168.1.20:8000/v1</code></td><td class="act"><button type="button" class="btn btn-sm">复制</button></td></tr>
+          <tr><td>图像</td><td><code>http://192.168.1.20:8000/image</code></td><td class="act"><button type="button" class="btn btn-sm">复制</button></td></tr>
+          <tr><td>视频</td><td><code>http://192.168.1.20:8000/video</code></td><td class="act"><button type="button" class="btn btn-sm">复制</button></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="field">
+      <div class="label">路由 <span class="muted">（按路径和模型名转发到机器）</span></div>
+      <table class="tbl">
+        <thead><tr><th>路径</th><th>模型名</th><th>当前指向</th><th>状态</th><th></th></tr></thead>
+        <tbody>
+          <tr><td><code>/v1/*</code></td><td><code>qwen3.8-27b</code></td>
+            <td><span data-no="empty">机器 1 · G4 · sp***</span><span class="muted" data-st="empty">—</span></td>
+            <td><span class="tag tag-ok" data-no="empty alloc deploy auth">可用</span><span class="tag tag-muted" data-st="empty">未运行</span><span class="tag" data-st="alloc">未就绪 · 申请中</span><span class="tag" data-st="deploy">未就绪 · 部署中</span><span class="tag tag-warn" data-st="auth">可用 · 机器状态未知</span></td>
+            <td class="act"><button type="button" class="btn btn-sm" data-no="empty alloc deploy">测试</button></td></tr>
+          <tr><td><code>/v1/*</code></td><td><code>qwen3.8-8b</code></td>
+            <td><span data-no="empty">机器 1 · G4 · sp***</span><span class="muted" data-st="empty">—</span></td>
+            <td><span class="tag tag-ok" data-no="empty alloc deploy auth">可用</span><span class="tag tag-muted" data-st="empty">未运行</span><span class="tag" data-st="alloc">未就绪 · 申请中</span><span class="tag" data-st="deploy">未就绪 · 部署中</span><span class="tag tag-warn" data-st="auth">可用 · 机器状态未知</span></td>
+            <td class="act"><button type="button" class="btn btn-sm" data-no="empty alloc deploy">测试</button></td></tr>
+          <tr><td><code>/image/*</code></td><td><code>qwen-image-2.1</code></td>
+            <td><span data-no="empty">机器 2 · G4 · qw***</span><span class="muted" data-st="empty">—</span></td>
+            <td><span class="tag tag-ok" data-no="empty alloc low relfail">可用</span><span class="tag tag-muted" data-st="empty">未运行</span><span class="tag" data-st="alloc">未就绪 · 部署中</span><span class="tag tag-warn" data-st="low">释放中</span><span class="tag tag-danger" data-st="relfail">不可用 · 释放失败</span></td>
+            <td class="act"><button type="button" class="btn btn-sm" data-no="empty alloc low relfail">测试</button></td></tr>
+          <tr><td><code>/video/*</code></td><td><code>minimax-h3</code></td><td class="muted">—</td>
+            <td><span class="tag tag-muted">未运行</span></td><td class="act"></td></tr>
+        </tbody>
+      </table>
+      <p class="note">没有部署时调用方收到 503：<code>{"error":{"code":"not_deployed","message":"/video minimax-h3 没有运行中的机器"}}</code>（示意）</p>
+      <p class="note" data-st="run">测试 qwen3.8-27b：接口正常 · 首字 0.57 s · 速度 76 tok/s</p>
+    </div>
+  </section>
+
+  <!-- ==================== 模型目录 ==================== -->
+  <section class="card" id="catalog">
+    <div class="card-head">
+      <h2>模型目录</h2>
+      <span class="muted">加模型：编辑 <code>models.json</code> 后点 <button type="button" class="btn btn-sm">重新读取</button></span>
+    </div>
+    <div data-st="catalog">
+      <p class="fail-line"><b>models.json 读取失败</b>：第 23 行，条目 <code>minimax-h3</code> 缺少 <code>disk_gib</code>。改好后点「重新读取」。</p>
+      <p class="note">在改好之前：不能新建、编辑或部署预设；运行中的机器和网关路由不受影响。下面是上一次读取成功的目录。</p>
+    </div>
+    <div data-no="catalog">
+      <p class="note">显卡：G4 96 GB / 磁盘 235 GB · A100 40 / 166 · L4 24 / 166 · T4 15 / 78 · H100 80 / 166（磁盘为演示值）</p>
+    </div>
+    <table class="tbl">
+      <thead><tr><th>模型</th><th>引擎</th><th>API 模型名</th><th class="num">显存</th><th class="num">磁盘</th></tr></thead>
+      <tbody>
+        <tr><td colspan="5" class="group-title">语言 · /v1</td></tr>
+        <tr><td>Qwen3.8-27B 无审查版 <span class="muted">· 1M 上下文</span></td><td>vLLM</td><td><code>qwen3.8-27b</code></td><td class="num">65 GB</td><td class="num">31 GB</td></tr>
+        <tr><td>Qwen3.8-27B 官方版 <span class="muted">· 1M 上下文</span></td><td>vLLM</td><td><code>qwen3.8-27b-official</code></td><td class="num">65 GB</td><td class="num">31 GB</td></tr>
+        <tr><td>Qwen3.8-8B <span class="muted">· 演示条目</span></td><td>vLLM</td><td><code>qwen3.8-8b</code></td><td class="num">22 GB</td><td class="num">17 GB</td></tr>
+        <tr><td colspan="5" class="group-title">图像 · /image</td></tr>
+        <tr><td>Qwen-Image 2.1 无审查完整版 <span class="muted">· 含 4K 放大</span></td><td>ComfyUI</td><td><code>qwen-image-2.1</code></td><td class="num">60 GB</td><td class="num">55 GB</td></tr>
+        <tr><td colspan="5" class="group-title">视频 · /video</td></tr>
+        <tr><td>MiniMax H3 视频</td><td>ComfyUI</td><td><code>minimax-h3</code></td><td class="num">88 GB</td><td class="num">90 GB</td></tr>
+      </tbody>
+    </table>
+  </section>
+</main>
+
+<!-- 仅模板预览：网址带 #st-xxx 时预选该场景（方便截图） -->
+<script>const pv = document.getElementById(location.hash.slice(1)); if (pv) pv.checked = true;</script>
+</body>
+</html>

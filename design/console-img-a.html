@@ -1,0 +1,653 @@
+<!DOCTYPE html>
+<!--
+模板 img-A（v2）：模型分组 —— 用户已选定的控制台模板，按方案 v2 修改
+  方案：docs/image-plan.md 6.1「界面」与「状态机：新增切换」。v2 相对上一版的改动和原因：
+  1. 去掉「放大到 4K」一栏：用户决定 4K 放大模型总是生图模型的一部分，不再是部署选项。
+     生图模型说明写「含 4K 放大」，下载约 55 GB；部署中多了「转换权重格式」「试运行」两步，下载按已下载字节显示进度。
+  2. 同机切换（用户决定：两类模型在同一台机器上切换，不释放机器）：切换目标 = 条目 + 上下文（上下文只对语言模型）。
+     运行中账号和显卡仍锁定，模型清单和上下文可选；正在运行的模型带「运行中」标记；
+     所选目标与运行中的不同时，「停止并释放」旁出现「切换到此模型」（只换了运行中语言模型的上下文时为「切换上下文」）和说明。
+     （方案 docs/image-plan.md 第 14 节第 12 行）
+  3. 新状态「切换中」：状态卡显示「切换中：原模型 → 目标模型」和子步骤，日志有对应行，接入卡显示目标类型「服务未就绪」。
+  4. 生图模型有图正在生成时点「切换」或「停止」，先在原地确认（6.1：正在生成的图会失败）。
+  5. 确定性失败（6.1 失败分类，重试也不会好）：状态卡显示原因、「已自动释放 GPU，停止计费」和日志末尾几行。
+
+显示的数据（全部为假数据）：
+  - 账号列表：邮箱（打码）、计算单元余额、当前每小时消耗、预计可用小时数、哪个是当前账号；添加账号流程（同模板 A）
+  - 当前账号可用的显卡：G4 96 GB、A100 40 GB、L4 24 GB、T4 16 GB 可选；H100 无资格（禁用）（同模板 A）
+  - 模型目录（来自可编辑的配置文件，页面只读），一个列表分两组：
+      语言模型：Qwen3.8-27B 无审查版 / 官方版（名称、仓库、权重大小、所需显存）
+      生图模型：Qwen-Image 2.1 无审查完整版（最多 10 张参考图、原生 2K、含 4K 放大、下载约 55 GB、需约 60 GB 显存；仓库 0xSojalSec/Qwen-Image-2.1-Uncensored-HF 的 UC BF16）
+    所选显卡放不下的模型显示「显存不足」（生图模型同样只有 G4 放得下）；运行中的模型带「运行中」，切换目标带「切换中」
+  - 语言模型选项：上下文 1M / 512K（只对语言模型显示）
+  - 部署状态：未启动 / 申请 GPU / 部署中 / 运行中 / 切换中 / 释放中 / 部署失败
+      部署中子步骤：语言模型 安装 vLLM → 下载模型（约 31 GB）→ 加载模型；
+                    生图模型 安装 ComfyUI → 下载模型（约 55 GB，已下载 / 总量）→ 转换权重格式 → 启动 ComfyUI → 试运行（每个模型跑一次）
+      切换中：原模型 → 目标模型、已用时间；子步骤 停止当前服务 → 准备模型（已在这台机器上，跳过下载）→ 启动 →（生图）试运行
+      部署失败：原因、「重试也不会成功，已自动释放 GPU，停止计费」、日志末尾 3 行
+  - 运行中：语言模型 同模板 A；生图模型 模型、显卡、已运行、队列（运行中 / 排队）、本次已出图张数、本次花费
+  - 接入：语言模型 固定 API 地址 http://127.0.0.1:8000/v1 与模型名 qwen3.8-27b；
+          生图模型 生图服务地址 http://127.0.0.1:8288（Colab 上的 ComfyUI 转发到本机这个端口；本机 ComfyUI 已用 8188），
+          在生图页面 image-api（http://127.0.0.1:8190）的后端里选「Colab」即可使用；不在运行中时显示「服务未就绪」
+  - 空闲自动释放设置（关闭 / 15 / 30 / 60 分钟）与空闲倒计时（有图正在生成时不算空闲）
+  - 一键测试结果：语言模型 回复文本、首字延迟、生成速度；生图模型 出图是否正常、尺寸、用时
+  - 确认框：正在生成的张数，以及切换 / 停止会让它失败
+  - 实时日志：本机步骤行、部署进度行、vLLM 或 ComfyUI 日志行、切换行、失败行，可滚动
+
+触发的操作（只有按钮，没有真实行为）：
+  添加账号、切换账号、选择 GPU、选择模型（语言模型或生图模型）、选择上下文、启动、停止并释放、切换到此模型、切换上下文、
+  确认框的「仍然继续」/「取消」、一键测试、复制地址、打开生图页面、打开 ComfyUI 原生界面、设置空闲自动释放
+
+基于什么：
+  - 已选模板 A（design/console-a.html）：CSS 变量、字体、间距、卡片结构、账号卡、空闲自动释放、日志卡原样沿用；
+    语言模型的部署、运行、接入内容与模板 A 一致。
+  - 生图需求：docs/image-clarify.md；方案：docs/image-plan.md（v2，本模板是其界面验收标准）与 docs/console-plan.md。
+  - 控制台不出图，只负责申请、部署、切换、监控和释放 Colab 机器；出图在本机生图页面 image-api 里做。
+  - 「显存放不放得下」「能否切换」「是否有图在生成」等判定由后端给出，页面只显示；模板里用静态假数据表示。
+  - 顶部虚线条是模板预览开关，不是产品功能；纯 CSS，无脚本、无网络请求：
+      部署状态 = 后端状态；预览类型 = 正在部署 / 运行 / 切换到 / 失败的模型类型（未启动时以「模型」里的选择为准）；
+      「生图出图中点了」= 生图模型运行中、有 1 张图在生成时用户点了切换或停止，看确认框。
+    模型清单按「预览类型」各放了一份（默认选中正在运行的模型），产品里只有一份。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Colab 控制台 · 模板 img-A 模型分组（v2）</title>
+<style>
+  :root {
+    --c-bg: #f5f6f8;
+    --c-surface: #ffffff;
+    --c-border: #e1e4e8;
+    --c-text: #1f2328;
+    --c-muted: #69717b;
+    --c-primary: #2563eb;
+    --c-primary-weak: #e9f0ff;
+    --c-ok: #15803d;
+    --c-ok-weak: #e6f5eb;
+    --c-warn: #b45309;
+    --c-warn-weak: #fdf2e1;
+    --c-danger: #c62828;
+    --c-danger-weak: #fdecec;
+    --c-disabled: #a9b0b8;
+    --c-log-bg: #f0f2f5;
+    --font-sans: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", "Noto Sans Mono CJK SC", ui-monospace, "Cascadia Mono", monospace;
+    --fs-xs: 12px;
+    --fs-sm: 13px;
+    --fs-md: 14px;
+    --fs-lg: 17px;
+    --fs-xl: 22px;
+    --sp-1: 4px;
+    --sp-2: 8px;
+    --sp-3: 12px;
+    --sp-4: 16px;
+    --sp-5: 24px;
+    --radius: 8px;
+    --radius-sm: 5px;
+    --page-width: 880px;
+    --log-height: 260px;
+    --dim: 0.5;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--c-bg);
+    color: var(--c-text);
+    font: var(--fs-md)/1.6 var(--font-sans);
+  }
+  code, pre { font-family: var(--font-mono); font-size: var(--fs-sm); }
+  h1 { margin: 0; font-size: var(--fs-xl); }
+  h2 { margin: 0 0 var(--sp-3); font-size: var(--fs-lg); }
+  .muted { color: var(--c-muted); }
+
+  /* 模板预览条（非产品功能） */
+  .preview {
+    display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-3); align-items: center;
+    padding: var(--sp-2) var(--sp-4);
+    border-bottom: 1px dashed var(--c-warn);
+    background: var(--c-warn-weak);
+    font-size: var(--fs-sm);
+  }
+  .preview label { cursor: pointer; }
+  .pv-row { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: center; }
+
+  .page { max-width: var(--page-width); margin: 0 auto; padding: var(--sp-5) var(--sp-4); }
+  .head { margin-bottom: var(--sp-4); }
+  .head p { margin: var(--sp-1) 0 0; }
+
+  .card {
+    background: var(--c-surface);
+    border: 1px solid var(--c-border);
+    border-radius: var(--radius);
+    padding: var(--sp-4) var(--sp-5);
+    margin-bottom: var(--sp-4);
+  }
+
+  .btn {
+    font: inherit; cursor: pointer;
+    padding: var(--sp-1) var(--sp-4);
+    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
+    background: var(--c-surface); color: var(--c-text);
+  }
+  .btn-sm { padding: 0 var(--sp-3); font-size: var(--fs-sm); }
+  .btn-primary { background: var(--c-primary); border-color: var(--c-primary); color: var(--c-surface); }
+  .btn-danger { background: var(--c-danger); border-color: var(--c-danger); color: var(--c-surface); }
+  .btn:disabled { cursor: not-allowed; color: var(--c-disabled); background: var(--c-bg); border-color: var(--c-border); }
+  .btn .addr { margin-left: var(--sp-1); font: var(--fs-xs) var(--font-mono); color: var(--c-muted); }
+  .btn:disabled .addr { color: var(--c-disabled); }
+
+  .tag {
+    display: inline-block; padding: 0 var(--sp-2); margin-left: var(--sp-2);
+    border-radius: var(--radius-sm); font-size: var(--fs-xs);
+    background: var(--c-primary-weak); color: var(--c-primary);
+  }
+  .tag-ok { background: var(--c-ok-weak); color: var(--c-ok); }
+  .hint { margin: var(--sp-2) 0 var(--sp-3); font-size: var(--fs-sm); color: var(--c-warn); }
+  .note { margin: var(--sp-2) 0 0; }
+
+  /* 账号 */
+  .accounts { width: 100%; border-collapse: collapse; }
+  .accounts th { text-align: left; font-weight: normal; color: var(--c-muted); font-size: var(--fs-sm); }
+  .accounts th, .accounts td { padding: var(--sp-2) var(--sp-2); border-bottom: 1px solid var(--c-border); }
+  .accounts .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .accounts .act { text-align: right; width: 1%; white-space: nowrap; }
+  .accounts tr.is-active td { background: var(--c-primary-weak); }
+
+  details.add { margin-top: var(--sp-3); }
+  details.add summary { cursor: pointer; color: var(--c-primary); }
+  .steps { margin: var(--sp-3) 0 0; padding-left: var(--sp-5); }
+  .steps li { margin-bottom: var(--sp-3); }
+  .copyline { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; margin-top: var(--sp-1); }
+  .copyline code {
+    flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere;
+    padding: var(--sp-1) var(--sp-2); border-radius: var(--radius-sm); background: var(--c-bg);
+  }
+  textarea {
+    display: block; width: 100%; margin-top: var(--sp-1); padding: var(--sp-2);
+    font: var(--fs-sm) var(--font-mono);
+    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
+  }
+
+  /* 部署选项 */
+  .field { margin-bottom: var(--sp-4); }
+  .label { margin-bottom: var(--sp-1); font-weight: 600; }
+  .label .muted { font-weight: normal; font-size: var(--fs-sm); }
+  .choices { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+  .choice {
+    display: inline-flex; gap: var(--sp-1); align-items: center; cursor: pointer;
+    padding: var(--sp-1) var(--sp-3);
+    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
+  }
+  .choice:has(input:checked) { border-color: var(--c-primary); background: var(--c-primary-weak); }
+  .choice.is-disabled { cursor: not-allowed; color: var(--c-disabled); background: var(--c-bg); }
+  .group-title { margin: var(--sp-3) 0 var(--sp-1); font-size: var(--fs-sm); color: var(--c-muted); }
+  .group-title:first-child { margin-top: var(--sp-1); }
+  .model {
+    display: flex; gap: var(--sp-3); align-items: flex-start; cursor: pointer;
+    padding: var(--sp-2) var(--sp-3); margin-bottom: var(--sp-2);
+    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
+  }
+  .model:has(input:checked) { border-color: var(--c-primary); }
+  .model-body { flex: 1; }
+  .fit { font-size: var(--fs-xs); padding: 0 var(--sp-2); border-radius: var(--radius-sm); white-space: nowrap; }
+  .fit-ok { background: var(--c-ok-weak); color: var(--c-ok); }
+  .fit-no { display: none; background: var(--c-danger-weak); color: var(--c-danger); }
+  .nofit-hint { display: none; }
+  .actions { display: flex; gap: var(--sp-3); align-items: center; flex-wrap: wrap; }
+  .confirm {
+    display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap;
+    margin-top: var(--sp-3); padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--radius-sm); background: var(--c-danger-weak);
+  }
+
+  /* 状态 */
+  .stages { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin: 0 0 var(--sp-3); padding: 0; list-style: none; }
+  .stages li { color: var(--c-muted); }
+  .stages li + li::before { content: "→"; margin-right: var(--sp-2); color: var(--c-disabled); }
+  .substeps { margin: var(--sp-1) 0 0; padding-left: var(--sp-5); }
+  .substeps .done { color: var(--c-ok); }
+  .substeps .cur { font-weight: 600; }
+  .substeps .progress { margin-left: var(--sp-2); font-weight: normal; color: var(--c-muted); }
+  .kv { display: grid; grid-template-columns: max-content 1fr max-content 1fr; gap: var(--sp-1) var(--sp-4); margin: 0; }
+  .kv dt { color: var(--c-muted); }
+  .kv dd { margin: 0; font-variant-numeric: tabular-nums; }
+  .idle-line { margin: var(--sp-3) 0 0; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); background: var(--c-warn-weak); }
+  .fail-line { margin: 0; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); background: var(--c-danger-weak); color: var(--c-danger); }
+
+  .test-result { margin-top: var(--sp-3); padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); background: var(--c-ok-weak); }
+
+  /* 日志 */
+  /* column-reverse 让滚动条默认停在最新一行 */
+  .log {
+    display: flex; flex-direction: column-reverse;
+    height: var(--log-height); overflow: auto;
+    border-radius: var(--radius-sm); background: var(--c-log-bg);
+  }
+  .log pre {
+    margin: 0; padding: var(--sp-2) var(--sp-3);
+    line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .log span { display: block; }
+  .log.log-tail { height: auto; margin-top: var(--sp-2); }
+  .src { color: var(--c-muted); font-style: normal; }
+
+  /* ===== 模板预览：按所选状态显示对应内容（产品里由后端状态决定） ===== */
+  body:has(#st-idle:checked)    [data-st]:not([data-st~="idle"]),
+  body:has(#st-apply:checked)   [data-st]:not([data-st~="apply"]),
+  body:has(#st-deploy:checked)  [data-st]:not([data-st~="deploy"]),
+  body:has(#st-run:checked)     [data-st]:not([data-st~="run"]),
+  body:has(#st-switch:checked)  [data-st]:not([data-st~="switch"]),
+  body:has(#st-release:checked) [data-st]:not([data-st~="release"]),
+  body:has(#st-fail:checked)    [data-st]:not([data-st~="fail"]) { display: none; }
+
+  body:has(#st-idle:checked)    .stages [data-step="idle"],
+  body:has(#st-apply:checked)   .stages [data-step="apply"],
+  body:has(#st-deploy:checked, #st-switch:checked) .stages [data-step="deploy"],
+  body:has(#st-run:checked)     .stages [data-step="run"],
+  body:has(#st-release:checked) .stages [data-step="release"] { color: var(--c-primary); font-weight: 600; }
+  body:has(#st-fail:checked)    .stages [data-step="deploy"] { color: var(--c-danger); font-weight: 600; }
+
+  /* 模型清单按「预览类型」各放一份，默认选中该类型正在运行的模型（产品里只有一份） */
+  body:has(#pv-img:checked) [data-pv="llm"],
+  body:has(#pv-llm:checked) [data-pv="img"] { display: none; }
+
+  /* 所选模型是生图模型时不显示上下文（产品里由所选条目的类型决定） */
+  body:is(:has(#pv-llm:checked):has(#a-img:checked), :has(#pv-img:checked):has(#b-img:checked)) [data-sel="llm"] { display: none; }
+
+  /* 部署类型：未启动时 = 所选模型的类型；其他状态 = 正在部署 / 运行 / 切换到 / 失败的模型类型（产品里由后端给出） */
+  body:has(#st-idle:checked):is(:has(#pv-llm:checked):has(#a-img:checked), :has(#pv-img:checked):has(#b-img:checked)) [data-kind="llm"],
+  body:has(#st-idle:checked):not(:is(:has(#pv-llm:checked):has(#a-img:checked), :has(#pv-img:checked):has(#b-img:checked))) [data-kind="img"],
+  body:not(:has(#st-idle:checked)):has(#pv-img:checked) [data-kind="llm"],
+  body:not(:has(#st-idle:checked)):has(#pv-llm:checked) [data-kind="img"] { display: none; }
+
+  /* 运行中选的「条目 + 上下文」与正在运行的不同才出现切换按钮（产品里由所选目标与运行中目标比较得出）：
+     换了条目 → 「切换到此模型」；只换了运行中语言模型的上下文（运行中为 1M）→ 「切换上下文」 */
+  body:not(:is(:has(#pv-llm:checked):has(#a-llm2:checked, #a-img:checked), :has(#pv-img:checked):has(#b-llm1:checked, #b-llm2:checked))) .when-diff-model,
+  body:not(:has(#pv-llm:checked):has(#a-llm1:checked):has(#ctx-512k:checked)) .when-diff-ctx,
+  body:not(:is(:has(#pv-llm:checked):has(#a-llm2:checked, #a-img:checked), :has(#pv-img:checked):has(#b-llm1:checked, #b-llm2:checked), :has(#pv-llm:checked):has(#a-llm1:checked):has(#ctx-512k:checked))) .when-diff { display: none; }
+
+  /* 生图模型有图在生成、用户点了切换 / 停止（产品里由后端的生成队列给出） */
+  body:not(:has(#cf-switch:checked)) [data-cf="switch"],
+  body:not(:has(#cf-stop:checked))   [data-cf="stop"],
+  body:has(#cf-switch:checked, #cf-stop:checked) [data-busy="0"],
+  body:has(#cf-none:checked) [data-busy="1"] { display: none; }
+
+  /* 部署进行中：账号、显卡不可改；模型和上下文（切换目标）只在运行中可选 */
+  body:not(:has(#st-idle:checked, #st-fail:checked)) .lockable { opacity: var(--dim); pointer-events: none; }
+  body:not(:has(#st-idle:checked, #st-fail:checked, #st-run:checked)) .lock-target { opacity: var(--dim); pointer-events: none; }
+
+  /* 所选显卡放不下目录中的模型（产品里由后端按目录所需显存与显卡显存给出） */
+  body:has(#gpu-a100:checked, #gpu-l4:checked, #gpu-t4:checked) .model { color: var(--c-disabled); cursor: not-allowed; }
+  body:has(#gpu-a100:checked, #gpu-l4:checked, #gpu-t4:checked) .fit-ok { display: none; }
+  body:has(#gpu-a100:checked, #gpu-l4:checked, #gpu-t4:checked) .fit-no { display: inline; }
+  body:has(#gpu-a100:checked, #gpu-l4:checked, #gpu-t4:checked) .nofit-hint { display: inline; }
+  body:has(#gpu-a100:checked, #gpu-l4:checked, #gpu-t4:checked) .btn-start { opacity: var(--dim); pointer-events: none; }
+</style>
+</head>
+<body>
+
+<div class="preview">
+  <b>模板预览（非产品功能）</b>
+  <span class="pv-row">
+    <span>部署状态：</span>
+    <label><input type="radio" name="pv" id="st-idle"> 未启动</label>
+    <label><input type="radio" name="pv" id="st-apply"> 申请 GPU</label>
+    <label><input type="radio" name="pv" id="st-deploy"> 部署中</label>
+    <label><input type="radio" name="pv" id="st-run" checked> 运行中</label>
+    <label><input type="radio" name="pv" id="st-switch"> 切换中</label>
+    <label><input type="radio" name="pv" id="st-release"> 释放中</label>
+    <label><input type="radio" name="pv" id="st-fail"> 部署失败</label>
+  </span>
+  <span class="pv-row">
+    <span>预览类型：</span>
+    <label><input type="radio" name="pvk" id="pv-llm" checked> 语言模型</label>
+    <label><input type="radio" name="pvk" id="pv-img"> 生图模型</label>
+  </span>
+  <span class="pv-row">
+    <span>生图出图中点了：</span>
+    <label><input type="radio" name="pvc" id="cf-none" checked> 无</label>
+    <label><input type="radio" name="pvc" id="cf-switch"> 切换</label>
+    <label><input type="radio" name="pvc" id="cf-stop"> 停止</label>
+  </span>
+  <span class="muted">预览类型 = 正在部署 / 运行 / 切换到 / 失败的模型；「运行中」时在「模型」或「上下文」里点另一个可看「切换」；「出图中点了」在「运行中 + 生图模型」时看确认框；选「未启动」后点 A100 / L4 / T4 可看「显存不足」样式</span>
+</div>
+
+<main class="page">
+  <header class="head">
+    <h1>Colab 控制台</h1>
+    <p class="muted">只在本机 127.0.0.1 访问 · 同一时间只运行一个部署（语言模型或生图模型）</p>
+  </header>
+
+  <!-- 账号 -->
+  <section class="card">
+    <h2>账号</h2>
+    <table class="accounts">
+      <thead>
+        <tr><th>账号</th><th class="num">余额（计算单元）</th><th class="num">当前消耗</th><th class="num">预计可用</th><th></th></tr>
+      </thead>
+      <tbody>
+        <tr class="is-active">
+          <td>sp***@gmail.com<span class="tag">当前</span></td>
+          <td class="num">167.46</td>
+          <td class="num" data-st="apply deploy run switch release">10.05 / 小时</td>
+          <td class="num muted" data-st="idle fail">未运行</td>
+          <td class="num" data-st="apply deploy run switch release">约 16.7 小时</td>
+          <td class="num muted" data-st="idle fail">—</td>
+          <td class="act"></td>
+        </tr>
+        <tr>
+          <td>qw***@gmail.com</td>
+          <td class="num">52.10</td>
+          <td class="num muted">未运行</td>
+          <td class="num muted">—</td>
+          <td class="act lockable"><button type="button" class="btn btn-sm">切换</button></td>
+        </tr>
+        <tr>
+          <td>la***@gmail.com</td>
+          <td class="num">8.30</td>
+          <td class="num muted">未运行</td>
+          <td class="num muted">—</td>
+          <td class="act lockable"><button type="button" class="btn btn-sm">切换</button></td>
+        </tr>
+      </tbody>
+    </table>
+    <p class="hint" data-st="apply deploy run switch release">部署进行中不能切换账号，先「停止并释放」。</p>
+
+    <details class="add">
+      <summary>+ 添加账号</summary>
+      <ol class="steps">
+        <li>在浏览器打开 Google 授权网址，选择开通了 Colab 付费套餐的账号：
+          <div class="copyline">
+            <code>https://accounts.google.com/o/oauth2/auth?response_type=code&amp;client_id=…&amp;scope=…&amp;state=…</code>
+            <button type="button" class="btn btn-sm">打开</button>
+            <button type="button" class="btn btn-sm">复制</button>
+          </div>
+        </li>
+        <li>授权后页面会显示授权码，粘贴到这里：
+          <textarea rows="2" placeholder="粘贴授权码"></textarea>
+        </li>
+        <li>
+          <button type="button" class="btn btn-primary">确认添加</button>
+          <button type="button" class="btn">取消</button>
+        </li>
+      </ol>
+    </details>
+  </section>
+
+  <!-- 部署 -->
+  <section class="card">
+    <h2>部署</h2>
+    <div class="field lockable">
+      <div class="label">显卡 <span class="muted">（当前账号可用的型号，来自 Colab 账号信息）</span></div>
+      <div class="choices">
+        <label class="choice"><input type="radio" name="gpu" id="gpu-g4" checked> G4 · 96 GB</label>
+        <label class="choice"><input type="radio" name="gpu" id="gpu-a100"> A100 · 40 GB</label>
+        <label class="choice"><input type="radio" name="gpu" id="gpu-l4"> L4 · 24 GB</label>
+        <label class="choice"><input type="radio" name="gpu" id="gpu-t4"> T4 · 16 GB</label>
+        <label class="choice is-disabled"><input type="radio" name="gpu" disabled> H100 · 此账号无资格</label>
+      </div>
+    </div>
+
+    <div class="field lock-target">
+      <div class="label">模型 <span class="muted">（目录来自配置文件，此处只读；选哪个就部署哪个，运行中选另一个可切换）</span></div>
+
+      <!-- 模板预览：预览类型 = 语言模型 时的清单（默认选中正在运行的 Qwen3.8-27B 无审查版） -->
+      <div data-pv="llm">
+        <div class="group-title">语言模型 · 对话用，接口 127.0.0.1:8000</div>
+        <label class="model">
+          <input type="radio" name="model-a" id="a-llm1" checked>
+          <span class="model-body">
+            <b>Qwen3.8-27B 无审查版</b> <code>dancinlab/Qwen3.8-27B-Uncensored-FP8</code><span class="tag tag-ok" data-st="run">运行中</span><span class="tag" data-st="switch">切换中</span><br>
+            <span class="muted">权重约 29 GiB · 1M 上下文需约 65 GB 显存</span>
+          </span>
+          <span class="fit fit-ok">可用</span><span class="fit fit-no">显存不足</span>
+        </label>
+        <label class="model">
+          <input type="radio" name="model-a" id="a-llm2">
+          <span class="model-body">
+            <b>Qwen3.8-27B 官方版</b> <code>Qwen/Qwen3.8-27B-FP8</code><br>
+            <span class="muted">权重约 29 GiB · 1M 上下文需约 65 GB 显存</span>
+          </span>
+          <span class="fit fit-ok">可用</span><span class="fit fit-no">显存不足</span>
+        </label>
+        <div class="group-title">生图模型 · 在生图页面里用，服务 127.0.0.1:8288</div>
+        <label class="model">
+          <input type="radio" name="model-a" id="a-img">
+          <span class="model-body">
+            <b>Qwen-Image 2.1 无审查完整版</b> <code>0xSojalSec/Qwen-Image-2.1-Uncensored-HF</code><br>
+            <span class="muted">多参考图编辑（最多 10 张）· 原生 2K，含 4K 放大 · 下载约 55 GB · 需约 60 GB 显存</span>
+          </span>
+          <span class="fit fit-ok">可用</span><span class="fit fit-no">显存不足</span>
+        </label>
+      </div>
+
+      <!-- 模板预览：预览类型 = 生图模型 时的清单（默认选中正在运行的 Qwen-Image 2.1 无审查完整版） -->
+      <div data-pv="img">
+        <div class="group-title">语言模型 · 对话用，接口 127.0.0.1:8000</div>
+        <label class="model">
+          <input type="radio" name="model-b" id="b-llm1">
+          <span class="model-body">
+            <b>Qwen3.8-27B 无审查版</b> <code>dancinlab/Qwen3.8-27B-Uncensored-FP8</code><br>
+            <span class="muted">权重约 29 GiB · 1M 上下文需约 65 GB 显存</span>
+          </span>
+          <span class="fit fit-ok">可用</span><span class="fit fit-no">显存不足</span>
+        </label>
+        <label class="model">
+          <input type="radio" name="model-b" id="b-llm2">
+          <span class="model-body">
+            <b>Qwen3.8-27B 官方版</b> <code>Qwen/Qwen3.8-27B-FP8</code><br>
+            <span class="muted">权重约 29 GiB · 1M 上下文需约 65 GB 显存</span>
+          </span>
+          <span class="fit fit-ok">可用</span><span class="fit fit-no">显存不足</span>
+        </label>
+        <div class="group-title">生图模型 · 在生图页面里用，服务 127.0.0.1:8288</div>
+        <label class="model">
+          <input type="radio" name="model-b" id="b-img" checked>
+          <span class="model-body">
+            <b>Qwen-Image 2.1 无审查完整版</b> <code>0xSojalSec/Qwen-Image-2.1-Uncensored-HF</code><span class="tag tag-ok" data-st="run">运行中</span><span class="tag" data-st="switch">切换中</span><br>
+            <span class="muted">多参考图编辑（最多 10 张）· 原生 2K，含 4K 放大 · 下载约 55 GB · 需约 60 GB 显存</span>
+          </span>
+          <span class="fit fit-ok">可用</span><span class="fit fit-no">显存不足</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="field lock-target" data-sel="llm">
+      <div class="label">上下文</div>
+      <div class="choices">
+        <label class="choice"><input type="radio" name="ctx" id="ctx-1m" checked> 1M</label>
+        <label class="choice"><input type="radio" name="ctx" id="ctx-512k"> 512K <span class="muted">短文本质量更好</span></label>
+      </div>
+    </div>
+    <p class="hint" data-st="apply deploy switch release" data-kind="llm">部署进行中不能改显卡、模型和上下文，先「停止并释放」。</p>
+    <p class="hint" data-st="apply deploy switch release" data-kind="img">部署进行中不能改显卡和模型，先「停止并释放」。</p>
+    <p class="hint" data-st="run">运行中可以另选模型或上下文并「切换」；显卡要先「停止并释放」才能改。</p>
+
+    <div class="field">
+      <div class="label">空闲自动释放 <span class="muted">（连续多久没有请求就释放 GPU、停止计费）</span></div>
+      <div class="choices">
+        <label class="choice"><input type="radio" name="idle"> 关闭</label>
+        <label class="choice"><input type="radio" name="idle"> 15 分钟</label>
+        <label class="choice"><input type="radio" name="idle" checked> 30 分钟</label>
+        <label class="choice"><input type="radio" name="idle"> 60 分钟</label>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button type="button" class="btn btn-primary btn-start" data-st="idle fail">启动</button>
+      <span class="hint nofit-hint" data-st="idle fail">所选显卡放不下目录中的模型，换一张显卡</span>
+      <button type="button" class="btn btn-danger" data-st="apply deploy run switch">停止并释放</button>
+      <button type="button" class="btn btn-primary when-diff-model" data-st="run">切换到此模型</button>
+      <button type="button" class="btn btn-primary when-diff-ctx" data-st="run">切换上下文</button>
+      <span class="muted when-diff" data-st="run">不释放机器，约 1–3 分钟；两类模型都留在这台机器上</span>
+      <button type="button" class="btn" disabled data-st="release">释放中…</button>
+    </div>
+    <div class="confirm" data-st="run" data-kind="img" data-cf="switch">
+      正在生成 1 张图，切换会让它失败。仍然继续？
+      <button type="button" class="btn btn-sm btn-danger">仍然继续</button>
+      <button type="button" class="btn btn-sm">取消</button>
+    </div>
+    <div class="confirm" data-st="run" data-kind="img" data-cf="stop">
+      正在生成 1 张图，停止会让它失败。仍然继续？
+      <button type="button" class="btn btn-sm btn-danger">仍然继续</button>
+      <button type="button" class="btn btn-sm">取消</button>
+    </div>
+  </section>
+
+  <!-- 状态 -->
+  <section class="card">
+    <h2>状态</h2>
+    <ol class="stages">
+      <li data-step="idle">未启动</li>
+      <li data-step="apply">申请 GPU</li>
+      <li data-step="deploy"><span data-st="idle apply deploy run release">部署中</span><span data-st="switch">切换中</span><span data-st="fail">部署失败</span></li>
+      <li data-step="run">运行中</li>
+      <li data-step="release">释放中</li>
+    </ol>
+
+    <p data-st="idle" data-kind="llm">未启动。选好显卡、模型和上下文后点「启动」。</p>
+    <p data-st="idle" data-kind="img">未启动。选好显卡和生图模型后点「启动」。</p>
+
+    <p data-st="apply">
+      <b>正在申请 G4</b>：暂时没货，每 3 分钟自动重试。已重试 <b>第 3 次</b>，下次重试 <b>02:41</b> 后（最多重试 2 小时）。
+    </p>
+
+    <div data-st="deploy" data-kind="llm">
+      <b>部署中</b> <span class="muted">· 已用 3 分 12 秒，新机器通常约 6 分钟</span>
+      <ol class="substeps">
+        <li class="done">安装 vLLM ✓</li>
+        <li class="cur">下载模型（约 31 GB）…</li>
+        <li class="muted">加载模型</li>
+      </ol>
+    </div>
+
+    <div data-st="deploy" data-kind="img">
+      <b>部署中</b> <span class="muted">· 已用 2 分 37 秒，新机器通常约 8 分钟</span>
+      <ol class="substeps">
+        <li class="done">安装 ComfyUI ✓</li>
+        <li class="cur">下载模型（约 55 GB）…<span class="progress">已下载 23.4 / 55.0 GB（43%）</span></li>
+        <li class="muted">转换权重格式</li>
+        <li class="muted">启动 ComfyUI</li>
+        <li class="muted">试运行（每个模型跑一次）</li>
+      </ol>
+    </div>
+
+    <div data-st="run" data-kind="llm">
+      <dl class="kv">
+        <dt>模型</dt><dd>Qwen3.8-27B 无审查版</dd>
+        <dt>显卡</dt><dd>G4 · 96 GB</dd>
+        <dt>上下文</dt><dd>1M（1,000,000）</dd>
+        <dt>已运行</dt><dd>1 小时 42 分</dd>
+        <dt>请求</dt><dd>运行中 0 · 排队 0</dd>
+        <dt>KV 缓存占用</dt><dd>3%</dd>
+        <dt>前缀缓存命中</dt><dd>41%</dd>
+        <dt>本次花费</dt><dd>18.19 计算单元</dd>
+      </dl>
+      <p class="idle-line">已空闲 12 分钟，<b>18 分钟</b>后自动释放 GPU（设置：30 分钟）</p>
+    </div>
+
+    <div data-st="run" data-kind="img">
+      <dl class="kv">
+        <dt>模型</dt><dd>Qwen-Image 2.1 无审查完整版</dd>
+        <dt>显卡</dt><dd>G4 · 96 GB</dd>
+        <dt>已运行</dt><dd>48 分</dd>
+        <dt>队列</dt><dd data-busy="0">运行中 0 · 排队 0</dd><dd data-busy="1">运行中 1 · 排队 0</dd>
+        <dt>本次已出图</dt><dd>37 张</dd>
+        <dt>本次花费</dt><dd>8.04 计算单元</dd>
+      </dl>
+      <p class="idle-line" data-busy="0">已空闲 12 分钟，<b>18 分钟</b>后自动释放 GPU（设置：30 分钟）</p>
+      <p class="idle-line" data-busy="1">正在出图，不算空闲（设置：30 分钟）</p>
+    </div>
+
+    <div data-st="switch" data-kind="img">
+      <b>切换中</b>：Qwen3.8-27B 无审查版 → Qwen-Image 2.1 无审查完整版 <span class="muted">· 已用 38 秒，通常 1–3 分钟，不释放机器</span>
+      <ol class="substeps">
+        <li class="done">停止当前服务 ✓</li>
+        <li class="done">准备模型（已在这台机器上，跳过下载）✓</li>
+        <li class="cur">启动 ComfyUI…</li>
+        <li class="muted">试运行（每个模型跑一次）</li>
+      </ol>
+    </div>
+
+    <div data-st="switch" data-kind="llm">
+      <b>切换中</b>：Qwen-Image 2.1 无审查完整版 → Qwen3.8-27B 无审查版 <span class="muted">· 已用 41 秒，通常 1–3 分钟，不释放机器</span>
+      <ol class="substeps">
+        <li class="done">停止当前服务 ✓</li>
+        <li class="done">准备模型（已在这台机器上，跳过下载）✓</li>
+        <li class="cur">启动 vLLM（加载模型）…</li>
+      </ol>
+    </div>
+
+    <p data-st="release"><b>释放中</b>：断开 SSH 转发 → 停止 Colab 会话。完成后停止计费。</p>
+
+    <div data-st="fail" data-kind="img">
+      <p class="fail-line"><b>部署失败</b>：转换后的权重校验不一致（哈希不符）。重试也不会成功，已自动释放 GPU，停止计费。</p>
+      <div class="log log-tail"><pre><span>14:11:20 <i class="src">[部署]</i> 转换后的权重校验不一致（哈希不符）：qwen-image-2.1-UC-bf16.safetensors 应为 a1b2…，实际 c3d4…</span><span>14:11:20 <i class="src">[部署]</i> 部署失败，重试也不会成功：自动释放 GPU</span><span>14:11:27 <i class="src">[本机]</i> 会话已结束：已释放 G4，停止计费</span></pre></div>
+    </div>
+
+    <div data-st="fail" data-kind="llm">
+      <p class="fail-line"><b>部署失败</b>：下载的模型和目录里登记的不一致（架构不符）。重试也不会成功，已自动释放 GPU，停止计费。</p>
+      <div class="log log-tail"><pre><span>14:09:40 <i class="src">[部署]</i> 下载的模型和目录里登记的不一致（架构不符）：目录写 Qwen3_8ForCausalLM，下载的是 Qwen3_5ForCausalLM</span><span>14:09:40 <i class="src">[部署]</i> 部署失败，重试也不会成功：自动释放 GPU</span><span>14:09:47 <i class="src">[本机]</i> 会话已结束：已释放 G4，停止计费</span></pre></div>
+    </div>
+  </section>
+
+  <!-- 接入 -->
+  <section class="card">
+    <h2>接入</h2>
+
+    <div class="field" data-kind="llm">
+      <div class="label">地址 <span class="muted">（固定不变，其他应用不用改配置）</span></div>
+      <div class="copyline">
+        <code>http://127.0.0.1:8000/v1</code>
+        <button type="button" class="btn btn-sm">复制</button>
+      </div>
+    </div>
+    <div class="field" data-kind="llm">
+      <div class="label">模型名</div>
+      <code>qwen3.8-27b</code>
+    </div>
+
+    <div class="field" data-kind="img">
+      <div class="label">生图服务地址 <span class="muted">（固定不变）</span></div>
+      <div class="copyline">
+        <code>http://127.0.0.1:8288</code>
+        <button type="button" class="btn btn-sm">复制</button>
+      </div>
+      <p class="note">在生图页面（image-api）的后端里选「Colab」即可使用。</p>
+    </div>
+    <div class="field actions" data-kind="img">
+      <button type="button" class="btn">打开生图页面<span class="addr">127.0.0.1:8190</span></button>
+      <button type="button" class="btn" data-st="run">打开 ComfyUI 原生界面<span class="addr">127.0.0.1:8288</span></button>
+      <button type="button" class="btn" disabled data-st="idle apply deploy switch release fail">打开 ComfyUI 原生界面<span class="addr">127.0.0.1:8288</span></button>
+    </div>
+
+    <div class="actions">
+      <button type="button" class="btn" data-st="run">一键测试</button>
+      <button type="button" class="btn" disabled data-st="idle apply deploy switch release fail">一键测试</button>
+      <span class="muted" data-st="idle apply deploy switch release fail">服务未就绪</span>
+    </div>
+    <div class="test-result" data-st="run" data-kind="llm">回复：接口正常 · 首字 0.57 s · 速度 76 tok/s</div>
+    <div class="test-result" data-st="run" data-kind="img">出图正常 · 1024×1024 · 用时 9.8 s</div>
+  </section>
+
+  <!-- 日志 -->
+  <section class="card">
+    <h2>日志</h2>
+    <!-- 语言模型：申请 → 部署 → 运行 → 释放（同模板 A） -->
+    <div class="log" data-kind="llm" data-st="idle apply deploy run release"><pre><span>13:56:02 <i class="src">[本机]</i> 申请 G4（没货时每 3 分钟重试，最多 2 小时）</span><span>13:56:06 <i class="src">[本机]</i> G4 暂时没货，3 分钟后重试（第 1 次）</span><span>13:59:09 <i class="src">[本机]</i> G4 暂时没货，3 分钟后重试（第 2 次）</span><span>14:02:12 <i class="src">[本机]</i> G4 暂时没货，3 分钟后重试（第 3 次）</span><span data-st="idle deploy run release">14:05:15 <i class="src">[本机]</i> 已申请到 G4</span><span data-st="idle deploy run release">14:05:31 <i class="src">[部署]</i> [1/3] 安装 vLLM</span><span data-st="idle deploy run release">14:07:02 <i class="src">[部署]</i> [2/3] 下载模型（约 31 GB）</span><span data-st="idle run release">14:09:48 <i class="src">[部署]</i> [3/3] 启动 vLLM（上下文 1,000,000，加载和编译需要几分钟）</span><span data-st="idle run release">14:10:20 <i class="src">[vLLM]</i> INFO Loading weights took 21.37 seconds</span><span data-st="idle run release">14:10:31 <i class="src">[vLLM]</i> INFO Model loading took 28.91 GiB memory and 33.2 seconds</span><span data-st="idle run release">14:11:40 <i class="src">[vLLM]</i> INFO Maximum concurrency for 1,000,000 tokens per request: 1.62x</span><span data-st="idle run release">14:11:49 <i class="src">[vLLM]</i> INFO Starting vLLM API server on http://127.0.0.1:8000</span><span data-st="idle run release">14:11:52 <i class="src">[部署]</i> READY</span><span data-st="idle run release">14:11:53 <i class="src">[本机]</i> SSH 转发已打通：http://127.0.0.1:8000/v1</span><span data-st="idle run release">14:12:52 <i class="src">[部署]</i> 运行中 0 | 排队 0 | KV 占用 0% | 前缀缓存命中 0%</span><span data-st="idle run release">15:41:22 <i class="src">[vLLM]</i> INFO "POST /v1/chat/completions HTTP/1.1" 200 OK</span><span data-st="idle run release">15:41:30 <i class="src">[vLLM]</i> INFO Avg prompt throughput: 812.4 tokens/s, Avg generation throughput: 75.9 tokens/s, Running: 1 reqs, Waiting: 0 reqs, GPU KV cache usage: 3.1%, Prefix cache hit rate: 41.2%</span><span data-st="idle run release">15:53:52 <i class="src">[部署]</i> 运行中 0 | 排队 0 | KV 占用 3% | 前缀缓存命中 41%</span><span data-st="idle release">15:54:10 <i class="src">[本机]</i> 停止并释放：断开 SSH 转发</span><span data-st="idle release">15:54:11 <i class="src">[本机]</i> 停止 Colab 会话</span><span data-st="idle">15:54:18 <i class="src">[本机]</i> 已断开并释放 G4，停止计费</span></pre></div>
+    <!-- 生图模型：申请 → 部署（5 步）→ 运行 → 释放 -->
+    <div class="log" data-kind="img" data-st="idle apply deploy run release"><pre><span>13:56:02 <i class="src">[本机]</i> 申请 G4（没货时每 3 分钟重试，最多 2 小时）</span><span>13:56:06 <i class="src">[本机]</i> G4 暂时没货，3 分钟后重试（第 1 次）</span><span>13:59:09 <i class="src">[本机]</i> G4 暂时没货，3 分钟后重试（第 2 次）</span><span>14:02:12 <i class="src">[本机]</i> G4 暂时没货，3 分钟后重试（第 3 次）</span><span data-st="idle deploy run release">14:05:15 <i class="src">[本机]</i> 已申请到 G4</span><span data-st="idle deploy run release">14:05:31 <i class="src">[部署]</i> [1/5] 安装 ComfyUI</span><span data-st="idle deploy run release">14:06:48 <i class="src">[部署]</i> [2/5] 下载模型（约 55 GB）</span><span data-st="idle deploy run release">14:08:08 <i class="src">[部署]</i> 已下载 23.4 / 55.0 GB（43%）</span><span data-st="idle run release">14:09:50 <i class="src">[部署]</i> 下载完成 55.0 GB，文件校验一致</span><span data-st="idle run release">14:09:51 <i class="src">[部署]</i> [3/5] 转换权重格式</span><span data-st="idle run release">14:11:20 <i class="src">[部署]</i> 转换完成，校验一致</span><span data-st="idle run release">14:11:21 <i class="src">[部署]</i> [4/5] 启动 ComfyUI</span><span data-st="idle run release">14:11:29 <i class="src">[ComfyUI]</i> Total VRAM 97887 MB, total RAM 180263 MB</span><span data-st="idle run release">14:11:40 <i class="src">[ComfyUI]</i> Starting server</span><span data-st="idle run release">14:11:41 <i class="src">[部署]</i> [5/5] 试运行（文字理解、出图、4K 放大各跑一次）</span><span data-st="idle run release">14:13:42 <i class="src">[部署]</i> 试运行通过</span><span data-st="idle run release">14:13:44 <i class="src">[部署]</i> READY</span><span data-st="idle run release">14:13:45 <i class="src">[本机]</i> SSH 转发已打通：http://127.0.0.1:8288</span><span data-st="idle run release">14:14:45 <i class="src">[部署]</i> 运行中 0 | 排队 0 | 已出图 0</span><span data-st="idle run release">14:38:02 <i class="src">[ComfyUI]</i> got prompt</span><span data-st="idle run release">14:38:12 <i class="src">[ComfyUI]</i> Prompt executed in 9.81 seconds</span><span data-st="idle run release">14:49:57 <i class="src">[ComfyUI]</i> got prompt</span><span data-st="idle run release">14:50:31 <i class="src">[ComfyUI]</i> Prompt executed in 34.12 seconds</span><span data-st="idle run release">15:01:45 <i class="src">[部署]</i> 运行中 0 | 排队 0 | 已出图 37</span><span data-st="run" data-busy="1">15:02:05 <i class="src">[ComfyUI]</i> got prompt</span><span data-st="idle release">15:02:10 <i class="src">[本机]</i> 停止并释放：断开 SSH 转发</span><span data-st="idle release">15:02:11 <i class="src">[本机]</i> 停止 Colab 会话</span><span data-st="idle">15:02:18 <i class="src">[本机]</i> 已断开并释放 G4，停止计费</span></pre></div>
+    <!-- 切换到语言模型：先部署 Qwen3.8 → 切到生图（第一次要下载）→ 现在切回 Qwen3.8（已在机器上） -->
+    <div class="log" data-kind="llm" data-st="switch"><pre><span>14:11:52 <i class="src">[部署]</i> READY</span><span>14:11:53 <i class="src">[本机]</i> SSH 转发已打通：http://127.0.0.1:8000/v1</span><span>15:00:10 <i class="src">[本机]</i> 切换到 Qwen-Image 2.1 无审查完整版（不释放机器）</span><span>15:00:11 <i class="src">[部署]</i> 切换 [1/4] 停止当前服务（vLLM）</span><span>15:00:16 <i class="src">[部署]</i> 切换 [2/4] 准备模型：这台机器上还没有，下载约 55 GB 并转换权重格式</span><span>15:04:52 <i class="src">[部署]</i> 切换 [3/4] 启动 ComfyUI</span><span>15:05:15 <i class="src">[部署]</i> 切换 [4/4] 试运行（文字理解、出图、4K 放大各跑一次）</span><span>15:07:16 <i class="src">[部署]</i> READY</span><span>15:07:17 <i class="src">[本机]</i> SSH 转发已换到：http://127.0.0.1:8288</span><span>15:40:31 <i class="src">[ComfyUI]</i> Prompt executed in 9.92 seconds</span><span>15:55:02 <i class="src">[本机]</i> 切换到 Qwen3.8-27B 无审查版（不释放机器）</span><span>15:55:03 <i class="src">[部署]</i> 切换 [1/3] 停止当前服务（ComfyUI）</span><span>15:55:06 <i class="src">[部署]</i> 切换 [2/3] 准备模型：已在这台机器上，跳过下载</span><span>15:55:07 <i class="src">[部署]</i> 切换 [3/3] 启动 vLLM（上下文 1,000,000，加载和编译需要几分钟）</span><span>15:55:40 <i class="src">[vLLM]</i> INFO Loading weights took 20.95 seconds</span></pre></div>
+    <!-- 切换到生图模型：先部署生图 → 切到 Qwen3.8（第一次要下载）→ 现在切回生图（已在机器上） -->
+    <div class="log" data-kind="img" data-st="switch"><pre><span>14:13:44 <i class="src">[部署]</i> READY</span><span>14:13:45 <i class="src">[本机]</i> SSH 转发已打通：http://127.0.0.1:8288</span><span>15:02:00 <i class="src">[本机]</i> 切换到 Qwen3.8-27B 无审查版（不释放机器）</span><span>15:02:01 <i class="src">[部署]</i> 切换 [1/3] 停止当前服务（ComfyUI）</span><span>15:02:04 <i class="src">[部署]</i> 切换 [2/3] 准备模型：这台机器上还没有，下载约 31 GB</span><span>15:03:40 <i class="src">[部署]</i> 切换 [3/3] 启动 vLLM（上下文 1,000,000，加载和编译需要几分钟）</span><span>15:05:40 <i class="src">[部署]</i> READY</span><span>15:05:41 <i class="src">[本机]</i> SSH 转发已换到：http://127.0.0.1:8000/v1</span><span>15:41:22 <i class="src">[vLLM]</i> INFO "POST /v1/chat/completions HTTP/1.1" 200 OK</span><span>15:55:02 <i class="src">[本机]</i> 切换到 Qwen-Image 2.1 无审查完整版（不释放机器）</span><span>15:55:03 <i class="src">[部署]</i> 切换 [1/4] 停止当前服务（vLLM）</span><span>15:55:08 <i class="src">[部署]</i> 切换 [2/4] 准备模型：已在这台机器上，跳过下载</span><span>15:55:09 <i class="src">[部署]</i> 切换 [3/4] 启动 ComfyUI</span><span>15:55:31 <i class="src">[ComfyUI]</i> Starting server</span></pre></div>
+    <!-- 部署失败（确定性失败，自动释放） -->
+    <div class="log" data-kind="llm" data-st="fail"><pre><span>13:56:02 <i class="src">[本机]</i> 申请 G4（没货时每 3 分钟重试，最多 2 小时）</span><span>14:05:15 <i class="src">[本机]</i> 已申请到 G4</span><span>14:05:31 <i class="src">[部署]</i> [1/3] 安装 vLLM</span><span>14:07:02 <i class="src">[部署]</i> [2/3] 下载模型（约 31 GB）</span><span>14:09:40 <i class="src">[部署]</i> 下载的模型和目录里登记的不一致（架构不符）：目录写 Qwen3_8ForCausalLM，下载的是 Qwen3_5ForCausalLM</span><span>14:09:40 <i class="src">[部署]</i> 部署失败，重试也不会成功：自动释放 GPU</span><span>14:09:47 <i class="src">[本机]</i> 会话已结束：已释放 G4，停止计费</span></pre></div>
+    <div class="log" data-kind="img" data-st="fail"><pre><span>13:56:02 <i class="src">[本机]</i> 申请 G4（没货时每 3 分钟重试，最多 2 小时）</span><span>14:05:15 <i class="src">[本机]</i> 已申请到 G4</span><span>14:05:31 <i class="src">[部署]</i> [1/5] 安装 ComfyUI</span><span>14:06:48 <i class="src">[部署]</i> [2/5] 下载模型（约 55 GB）</span><span>14:08:08 <i class="src">[部署]</i> 已下载 23.4 / 55.0 GB（43%）</span><span>14:09:50 <i class="src">[部署]</i> 下载完成 55.0 GB，文件校验一致</span><span>14:09:51 <i class="src">[部署]</i> [3/5] 转换权重格式</span><span>14:11:20 <i class="src">[部署]</i> 转换后的权重校验不一致（哈希不符）：qwen-image-2.1-UC-bf16.safetensors 应为 a1b2…，实际 c3d4…</span><span>14:11:20 <i class="src">[部署]</i> 部署失败，重试也不会成功：自动释放 GPU</span><span>14:11:27 <i class="src">[本机]</i> 会话已结束：已释放 G4，停止计费</span></pre></div>
+  </section>
+</main>
+
+</body>
+</html>

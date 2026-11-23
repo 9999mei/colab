@@ -1,0 +1,113 @@
+"""Contract consistency tests across StateView UI fixtures and agent.protocol (2 tests)."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from agent import protocol
+from agent.status import StatusStore
+from manager import vm
+from manager.contract import (
+    IdleView,
+    InstanceState,
+    MachineAlert,
+    MachinePhase,
+    PresetStatus,
+    ResourcesView,
+    StateView,
+    StepState,
+    TodoKind,
+)
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+STATES_DIR = PROJECT_ROOT / "tests" / "fixtures" / "states"
+
+
+class TestContractFixtures(unittest.TestCase):
+    def test_all_ui_state_fixtures_validate_against_state_view_and_cover_contract_enums(
+        self,
+    ) -> None:
+        fixture_files = sorted(STATES_DIR.glob("*.json"))
+        self.assertGreaterEqual(len(fixture_files), 13)
+
+        seen_phases: set[MachinePhase] = set()
+        seen_alerts: set[MachineAlert] = set()
+        seen_todos: set[TodoKind] = set()
+        seen_preset_statuses: set[PresetStatus] = set()
+
+        for path in fixture_files:
+            view = StateView.model_validate_json(path.read_text(encoding="utf-8"))
+            for m in view.machines:
+                seen_phases.add(m.phase)
+                if m.alert is not None:
+                    seen_alerts.add(m.alert.kind)
+            for t in view.todo:
+                seen_todos.add(t.kind)
+            for p in view.presets:
+                seen_preset_statuses.add(p.status)
+
+        self.assertEqual(seen_phases, set(MachinePhase))
+        self.assertEqual(seen_alerts, set(MachineAlert))
+        self.assertEqual(seen_todos, set(TodoKind))
+        self.assertEqual(seen_preset_statuses, set(PresetStatus))
+
+    def test_vm_protocol_keys_and_enums_align_with_contract(self) -> None:
+        keys = vm.protocol_keys()
+        self.assertEqual(keys["status"], protocol.STATUS_KEYS)
+        self.assertEqual(keys["step"], protocol.STEP_KEYS)
+        self.assertEqual(keys["instance"], protocol.INSTANCE_KEYS)
+        self.assertEqual(keys["resources"], protocol.RESOURCES_KEYS)
+        self.assertEqual(keys["idle"], protocol.IDLE_KEYS)
+
+        # ResourcesView matches agent.protocol.RESOURCES_KEYS 1:1.
+        self.assertEqual(set(ResourcesView.model_fields.keys()), set(protocol.RESOURCES_KEYS))
+        # Idle protocol keys provide the inputs translated into IdleView by deploy.build_machine_views.
+        self.assertTrue({"minutes", "idle_seconds"}.issubset(set(protocol.IDLE_KEYS)))
+        self.assertTrue({"minutes", "idle_seconds"}.issubset(set(IdleView.model_fields.keys())))
+        self.assertEqual(protocol.IDLE_KEYS, frozenset({"minutes", "idle_seconds", "kind", "since"}))
+
+        # Step states and instance states reported by agent must be subsets of contract enums.
+        self.assertTrue(set(protocol.STEP_STATES).issubset({s.value for s in StepState}))
+        self.assertTrue(set(protocol.INSTANCE_STATES).issubset({s.value for s in InstanceState}))
+
+        # End-to-end check: a real StatusStore document parses cleanly via vm.parse_status().
+        with tempfile.TemporaryDirectory() as td:
+            store = StatusStore(
+                Path(td) / "status.json",
+                deployment_id="dep-check",
+                steps=[{"key": "install:vllm", "state": "done", "progress": None}],
+                instances=[
+                    {
+                        "entry_id": "qwen3-8b-fp8",
+                        "port": 8001,
+                        "state": "ready",
+                        "error": None,
+                        "busy": False,
+                        "activity": None,
+                        "view": None,
+                    }
+                ],
+                idle_minutes=30,
+            )
+            store.heartbeat(
+                resources={
+                    "vram_used_gib": 18.0,
+                    "vram_total_gib": 96.0,
+                    "ram_used_gib": 12.0,
+                    "ram_total_gib": 64.0,
+                    "disk_used_gib": 20.0,
+                    "disk_total_gib": 235.0,
+                    "at": 1_700_000_000.0,
+                },
+                idle={"minutes": 30, "idle_seconds": 10.0, "kind": "serving_idle", "since": 1_699_999_990.0},
+            )
+            parsed = vm.parse_status(json.dumps(store.snapshot()))
+            self.assertEqual(parsed.deployment_id, "dep-check")
+            ResourcesView.model_validate(parsed.resources)
+
+
+if __name__ == "__main__":
+    unittest.main()

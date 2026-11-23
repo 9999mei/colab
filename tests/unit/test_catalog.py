@@ -1,0 +1,143 @@
+"""Unit tests for models.json catalog loading, validation dispatch, and last-good retention."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from manager.catalog import CatalogLoadError, CatalogStore, load_catalog, parse_catalog_text
+from manager.contract import EngineName, ModelKind, ROUTE_PREFIX
+from tests.fixtures.catalog import REAL_CATALOG_PATH, load_real_catalog_dict, write_catalog_copy
+
+
+class TestCatalog(unittest.TestCase):
+    def test_load_real_catalog_valid(self) -> None:
+        cat = load_catalog(REAL_CATALOG_PATH)
+        self.assertEqual(cat.platform.max_machines_per_account, 2)
+        self.assertTrue(cat.gpus["G4"].disk_estimated)
+        self.assertEqual(cat.gpus["G4"].vram_gib, 96.0)
+        self.assertEqual(cat.engines[EngineName.vllm].disk_gib, 12.0)
+        expected_ids = {
+            "qwen3.8-27b-uc-1m",
+            "qwen3.8-27b-uc-512k",
+            "qwen3.8-27b-official-1m",
+            "qwen3-8b-fp8",
+        }
+        self.assertEqual(set(cat.models), expected_ids)
+        for entry in cat.models.values():
+            self.assertEqual(entry.route_prefix, ROUTE_PREFIX[entry.kind])
+            self.assertEqual(len(entry.revision), 40)
+
+    def test_json_syntax_error_reports_line(self) -> None:
+        bad = '{\n  "platform": {\n    "max_machines_per_account": 1\n  },\n  broken\n}'
+        with self.assertRaises(CatalogLoadError) as ctx:
+            parse_catalog_text(bad)
+        self.assertEqual(ctx.exception.line, 5)
+        self.assertIsNone(ctx.exception.entry)
+
+    def test_schema_error_reports_line_and_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = write_catalog_copy(
+                Path(td) / "models.json",
+                lambda d: d["models"][1].pop("disk_gib"),
+            )
+            with self.assertRaises(CatalogLoadError) as ctx:
+                load_catalog(p)
+        self.assertEqual(ctx.exception.entry, "qwen3.8-27b-uc-512k")
+        self.assertIsNotNone(ctx.exception.line)
+        self.assertGreater(ctx.exception.line, 1)
+
+    def test_duplicate_served_name_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            def dup(d: dict) -> None:
+                d["models"][1]["served_name"] = d["models"][0]["served_name"]
+
+            p = write_catalog_copy(Path(td) / "models.json", dup)
+            with self.assertRaises(CatalogLoadError) as ctx:
+                load_catalog(p)
+        self.assertEqual(ctx.exception.entry, "qwen3.8-27b-uc-512k")
+        self.assertIn("served_name", ctx.exception.message)
+
+    def test_unregistered_engine_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            def use_comfy(d: dict) -> None:
+                d["engines"]["comfyui"] = {"disk_gib": 10}
+                d["models"][0]["engine"] = "comfyui"
+
+            p = write_catalog_copy(Path(td) / "models.json", use_comfy)
+            with self.assertRaises(CatalogLoadError) as ctx:
+                load_catalog(p)
+        self.assertEqual(ctx.exception.entry, "qwen3.8-27b-uc-1m")
+        self.assertIn("校验器", ctx.exception.message)
+
+    def test_vllm_kind_prefix_and_reserved_flags_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p_kind = write_catalog_copy(
+                Path(td) / "bad_kind.json",
+                lambda d: d["models"][0].__setitem__("kind", ModelKind.image.value),
+            )
+            with self.assertRaises(CatalogLoadError) as ctx1:
+                load_catalog(p_kind)
+            self.assertIn("llm", ctx1.exception.message)
+
+            p_flag = write_catalog_copy(
+                Path(td) / "bad_flag.json",
+                lambda d: d["models"][0]["engine_args"]["extra_args"].extend(["--port", "9000"]),
+            )
+            with self.assertRaises(CatalogLoadError) as ctx2:
+                load_catalog(p_flag)
+            self.assertIn("--port", ctx2.exception.message)
+
+    def test_invalid_platform_and_disk_estimated_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p1 = write_catalog_copy(
+                Path(td) / "bad_plat.json",
+                lambda d: d["platform"].__setitem__("max_machines_per_account", True),
+            )
+            with self.assertRaises(CatalogLoadError):
+                load_catalog(p1)
+
+            p2 = write_catalog_copy(
+                Path(td) / "bad_est.json",
+                lambda d: d["gpus"]["G4"].__setitem__("disk_estimated", "yes"),
+            )
+            with self.assertRaises(CatalogLoadError):
+                load_catalog(p2)
+
+    def test_store_retains_last_good_on_reload_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = write_catalog_copy(Path(td) / "models.json")
+            store = CatalogStore(path)
+            first = store.reload()
+            self.assertIsNotNone(first)
+            self.assertFalse(store.has_error)
+
+            # Corrupt file; last_good models/gpus must remain intact in view().
+            path.write_text("{bad json", encoding="utf-8")
+            after_err = store.reload()
+            self.assertIs(after_err, first)
+            self.assertTrue(store.has_error)
+            view = store.view()
+            self.assertIsNotNone(view.error)
+            self.assertEqual(len(view.models), len(load_real_catalog_dict()["models"]))
+
+            # Repair file; error clears.
+            write_catalog_copy(path)
+            repaired = store.reload()
+            self.assertIsNotNone(repaired)
+            self.assertFalse(store.has_error)
+            self.assertIsNone(store.view().error)
+
+    def test_missing_file_sets_error_without_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = CatalogStore(Path(td) / "missing.json")
+            self.assertIsNone(store.reload())
+            self.assertTrue(store.has_error)
+            view = store.view()
+            self.assertIsNotNone(view.error)
+            self.assertEqual(view.models, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

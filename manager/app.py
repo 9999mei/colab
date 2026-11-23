@@ -1,0 +1,587 @@
+"""Business facade assembling StateView and dispatching all management API actions (biz layer)."""
+
+from __future__ import annotations
+
+import os
+import time
+from collections import Counter
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from manager import apitest, colab_lib, netinfo, notify, release
+from manager.accounts import AccountManager, mask_email
+from manager.apitest import ApiTestError
+from manager.catalog import CatalogStore
+from manager.colab_lib import ServerAssignment
+from manager.config import Config
+from manager.contract import (
+    AccountAddRequest,
+    AccountAddResponse,
+    AccountThresholdRequest,
+    AccountView,
+    ApiError,
+    AuthStatus,
+    BaseUrlsView,
+    CatalogView,
+    DeployResponse,
+    ErrorCode,
+    FitView,
+    GatewayKeyView,
+    GatewayTestRequest,
+    GatewayView,
+    IdleUpdateRequest,
+    LlmTestResult,
+    LogSource,
+    LogView,
+    MachineAlert,
+    MachinePhase,
+    MachineView,
+    ModelKind,
+    OAuthStartRequest,
+    OAuthStartResponse,
+    PingView,
+    PresetCreateResponse,
+    PresetDeployActionView,
+    PresetDraft,
+    PresetEditActionView,
+    PresetMachineView,
+    PresetStatus,
+    PresetView,
+    ROUTE_PREFIX,
+    StateView,
+    TERMINAL_PHASES,
+    ThresholdAction,
+    TodoKind,
+    TodoView,
+    UnmanagedReleaseRequest,
+    UnmanagedReleaseResponse,
+    UnmanagedView,
+)
+from manager.deploy import DeployManager, MachineRecord
+from manager.gateway import GatewayKeyStore, GatewayServer
+from manager.monitor import Monitor
+from manager.oauth import OAuthManager
+from manager.presets import PresetManager, PresetRecord
+from manager.ssh_link import SshLink
+from manager.store import JsonStore
+
+
+def _account_anchor(email: str) -> str:
+    local = email.split("@", 1)[0]
+    safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in local)
+    return f"#acct-{safe or 'account'}"
+
+
+def _preset_status(preset: PresetRecord, records: list[MachineRecord]) -> PresetStatus:
+    non_term = [r for r in records if r.preset_id == preset.id and r.phase not in TERMINAL_PHASES]
+    if not non_term:
+        return PresetStatus.undeployed
+    if any(
+        r.phase in (MachinePhase.release_failed, MachinePhase.failed) or r.alert is not None
+        for r in non_term
+    ):
+        return PresetStatus.attention
+    if any(r.phase == MachinePhase.releasing for r in non_term):
+        return PresetStatus.releasing
+    if len(non_term) < len(preset.machines):
+        return PresetStatus.partial
+    if any(r.phase == MachinePhase.allocating for r in non_term):
+        return PresetStatus.allocating
+    if any(r.phase == MachinePhase.deploying for r in non_term):
+        return PresetStatus.deploying
+    return PresetStatus.running
+
+
+class ManagerApp:
+    """Single business facade connecting accounts, presets, deploy, monitor, gateway, and catalog."""
+
+    def __init__(
+        self,
+        *,
+        config: Config,
+        catalog_store: CatalogStore,
+        store: JsonStore,
+        oauth: OAuthManager,
+        accounts: AccountManager,
+        presets: PresetManager,
+        deploy: DeployManager,
+        key_store: GatewayKeyStore,
+        ssh: SshLink,
+        gateway: GatewayServer,
+        monitor: Monitor,
+        lan_ip_fn: Callable[[], str | None] = netinfo.detect_lan_ip,
+        test_llm_fn: Callable[..., LlmTestResult] = apitest.test_llm_via_gateway,
+        unassign_fn: Callable[[Path, str], None] = colab_lib.unassign,
+        list_fn: Callable[[Path], list[ServerAssignment]] = colab_lib.list_assignments,
+        self_check_fn: Callable[[], None] = colab_lib.self_check,
+        export_keyring_fn: Callable[[], dict[str, Any] | None] = colab_lib.export_keyring_token,
+        clock_fn: Callable[[], float] = time.time,
+        async_stop: bool = True,
+    ) -> None:
+        self.config = config
+        self.catalog_store = catalog_store
+        self.store = store
+        self.oauth = oauth
+        self.accounts = accounts
+        self.presets = presets
+        self.deploy = deploy
+        self.key_store = key_store
+        self.ssh = ssh
+        self.gateway = gateway
+        self.monitor = monitor
+        self._lan_ip_fn = lan_ip_fn
+        self._test_llm_fn = test_llm_fn
+        self._unassign_fn = unassign_fn
+        self._list_fn = list_fn
+        self._self_check_fn = self_check_fn
+        self._export_keyring_fn = export_keyring_fn
+        self._clock = clock_fn
+        self._async_stop = async_stop
+
+    @classmethod
+    def from_config(
+        cls,
+        config: Config,
+        *,
+        gateway_host: str = "0.0.0.0",
+        spawn_workers: bool = True,
+        async_stop: bool = True,
+    ) -> ManagerApp:
+        catalog_store = CatalogStore(config.catalog_path)
+        store = JsonStore(config.state_path)
+        oauth = OAuthManager()
+        accounts = AccountManager(config, store, oauth)
+        presets = PresetManager(store)
+        ssh = SshLink()
+        on_notify = lambda title, body: notify.send_notification(config.notify_bin, title, body)
+        deploy = DeployManager(
+            config=config,
+            store=store,
+            catalog_store=catalog_store,
+            accounts=accounts,
+            presets=presets,
+            ssh=ssh,
+            on_notify=on_notify,
+            spawn_workers=spawn_workers,
+        )
+        key_store = GatewayKeyStore(config.gateway_key_path)
+        gateway = GatewayServer(
+            host=gateway_host,
+            port=config.gateway_port,
+            key_store=key_store,
+            routes_fn=deploy.routes,
+            catalog_store=catalog_store,
+            max_body=config.gateway_max_body,
+            ss_bin=config.ss_bin,
+            on_access_log=lambda mid, line: deploy.append_log(mid, LogSource.gateway, "gateway", line),
+        )
+        monitor = Monitor(
+            config=config,
+            accounts=accounts,
+            deploy=deploy,
+            ssh=ssh,
+            notify_fn=on_notify,
+            async_release=async_stop,
+        )
+        return cls(
+            config=config,
+            catalog_store=catalog_store,
+            store=store,
+            oauth=oauth,
+            accounts=accounts,
+            presets=presets,
+            deploy=deploy,
+            key_store=key_store,
+            ssh=ssh,
+            gateway=gateway,
+            monitor=monitor,
+            async_stop=async_stop,
+        )
+
+    def _effective_gateway_port(self) -> int:
+        try:
+            return self.gateway.bound_port
+        except AssertionError:
+            return self.config.gateway_port
+
+    def startup(self, *, start_gateway: bool = True, start_monitor: bool = True) -> None:
+        """Run startup self-check, load catalog, import keyring once, adopt state, start services."""
+        self._self_check_fn()
+        self.catalog_store.reload()
+        self.accounts.import_keyring_once(export_fn=self._export_keyring_fn)
+        self.deploy.startup_adopt()
+        self.deploy.refresh_routes()
+        if start_gateway:
+            self.gateway.start()
+        if start_monitor:
+            self.monitor.start()
+
+    def shutdown(self) -> None:
+        self.monitor.stop()
+        self.gateway.stop()
+
+    # ---------- Read views ----------
+
+    def ping(self) -> PingView:
+        return PingView(ok=True, pid=os.getpid())
+
+    def state(self) -> StateView:
+        catalog_view = self.catalog_store.view()
+        records = self.deploy.list_records()
+        managed_by_acct = self.deploy.managed_endpoints_by_account()
+        active_counts = self.deploy.active_counts_by_account()
+        active_infos = self.deploy.active_machine_infos()
+
+        placement_facts = self.accounts.placement_facts(
+            managed_endpoints_by_account=managed_by_acct,
+            in_alloc_window=self.deploy.is_in_allocation_window,
+        )
+        account_views = self.accounts.views(
+            catalog=self.catalog_store.last_good,
+            active_counts=active_counts,
+            has_any_machines=self.deploy.has_non_terminal_for_account,
+        )
+        machine_views = self.deploy.build_machine_views()
+
+        # Index active machine IDs per (preset_id, machine_index).
+        active_id_by_slot: dict[tuple[str, int], str] = {}
+        for rec in records:
+            if rec.phase not in TERMINAL_PHASES:
+                active_id_by_slot[(rec.preset_id, rec.index)] = rec.id
+
+        preset_views: list[PresetView] = []
+        for preset in self.presets.list_presets():
+            starts = self.deploy.starting_indices_for_preset(preset)
+            fit = self.presets.check(
+                preset.to_draft(),
+                catalog=self.catalog_store.last_good,
+                catalog_error=self.catalog_store.error,
+                accounts=placement_facts,
+                active_machines=active_infos,
+                starting_indices=starts,
+            )
+            busy = self.deploy.has_non_terminal_for_preset(preset.id)
+            if not starts:
+                deploy_action = PresetDeployActionView(
+                    allowed=False, reason="所有机器都在运行中", starts=[]
+                )
+            elif not fit.ok:
+                deploy_action = PresetDeployActionView(
+                    allowed=False,
+                    reason=fit.reasons[0].message if fit.reasons else "部署前检查未通过",
+                    starts=[],
+                )
+            else:
+                deploy_action = PresetDeployActionView(allowed=True, reason=None, starts=starts)
+
+            if busy:
+                edit_action = PresetEditActionView(allowed=False, reason="有未结束的机器，先停止")
+            elif self.catalog_store.has_error:
+                edit_action = PresetEditActionView(
+                    allowed=False, reason="models.json 读取失败，请修复后重新加载"
+                )
+            else:
+                edit_action = PresetEditActionView(allowed=True, reason=None)
+
+            preset_views.append(
+                PresetView(
+                    id=preset.id,
+                    name=preset.name,
+                    idle_minutes=preset.idle_minutes,
+                    status=_preset_status(preset, records),
+                    machines=[
+                        PresetMachineView(
+                            index=idx,
+                            account=pm.account,
+                            gpu=pm.gpu,
+                            models=list(pm.models),
+                            machine_id=active_id_by_slot.get((preset.id, idx)),
+                        )
+                        for idx, pm in enumerate(preset.machines)
+                    ],
+                    fit=fit,
+                    deploy=deploy_action,
+                    edit=edit_action,
+                )
+            )
+
+        gw_port = self._effective_gateway_port()
+        lan_ip = self._lan_ip_fn()
+        local_url = f"http://127.0.0.1:{gw_port}"
+        lan_url = f"http://{lan_ip}:{gw_port}" if lan_ip else None
+        base_host = lan_url or local_url
+        gateway_view = GatewayView(
+            lan_url=lan_url,
+            local_url=local_url,
+            key_masked=self.key_store.masked(),
+            base_urls=BaseUrlsView(
+                llm=f"{base_host}{ROUTE_PREFIX[ModelKind.llm]}",
+                image=f"{base_host}{ROUTE_PREFIX[ModelKind.image]}",
+                video=f"{base_host}{ROUTE_PREFIX[ModelKind.video]}",
+            ),
+            routes=list(self.deploy.routes().views),
+        )
+
+        unmanaged_views: list[UnmanagedView] = []
+        for email in self.accounts.list_emails():
+            managed_eps = managed_by_acct.get(email, frozenset())
+            for a in self.accounts.unmanaged_assignments(
+                email,
+                managed_endpoints=managed_eps,
+                in_alloc_window=self.deploy.is_in_allocation_window,
+            ):
+                unmanaged_views.append(
+                    UnmanagedView(
+                        account=email,
+                        accelerator=a.accelerator or "UNKNOWN",
+                        endpoint=a.endpoint,
+                    )
+                )
+
+        todos = self._build_todos(catalog_view, account_views, machine_views, unmanaged_views)
+        return StateView(
+            catalog=catalog_view,
+            accounts=account_views,
+            presets=preset_views,
+            machines=machine_views,
+            gateway=gateway_view,
+            unmanaged=unmanaged_views,
+            todo=todos,
+        )
+
+    def _build_todos(
+        self,
+        catalog_view: CatalogView,
+        accounts: list[AccountView],
+        machines: list[MachineView],
+        unmanaged: list[UnmanagedView],
+    ) -> list[TodoView]:
+        todos: list[TodoView] = []
+
+        if catalog_view.error is not None:
+            loc = f"（第 {catalog_view.error.line} 行）" if catalog_view.error.line else ""
+            todos.append(
+                TodoView(
+                    kind=TodoKind.catalog_error,
+                    message=f"models.json 读取失败{loc}：{catalog_view.error.message}",
+                    anchor="#catalog",
+                )
+            )
+
+        for acct in accounts:
+            anchor = _account_anchor(acct.email)
+            if acct.auth == AuthStatus.reauth_required:
+                todos.append(
+                    TodoView(
+                        kind=TodoKind.reauth_required,
+                        message=f"{acct.email_masked} 授权已过期：机器可能仍在计费，请重新授权",
+                        anchor=anchor,
+                    )
+                )
+            if acct.below_threshold and acct.balance is not None:
+                act_txt = (
+                    "按设置自动释放机器" if acct.action == ThresholdAction.release else "按设置只提醒"
+                )
+                todos.append(
+                    TodoView(
+                        kind=TodoKind.low_balance,
+                        message=f"{acct.email_masked} 余额 {acct.balance:.2f} 低于阈值 {acct.threshold:g}：{act_txt}",
+                        anchor=anchor,
+                    )
+                )
+
+        for m in machines:
+            label = f"机器 {m.index + 1}"
+            anchor = f"#m-{m.id}"
+            if m.phase == MachinePhase.release_failed:
+                detail = m.release_error or "会话仍在列表中"
+                todos.append(
+                    TodoView(
+                        kind=TodoKind.release_failed,
+                        message=f"{label} 释放失败：{detail}",
+                        anchor=anchor,
+                    )
+                )
+            elif m.alert is not None and m.alert.kind == MachineAlert.task_lost:
+                todos.append(
+                    TodoView(
+                        kind=TodoKind.task_lost,
+                        message=f"{label} 部署进程已失去响应，请释放避免空转计费",
+                        anchor=anchor,
+                    )
+                )
+            elif m.phase == MachinePhase.failed:
+                reason = m.failure.message if m.failure else "部署失败"
+                todos.append(
+                    TodoView(
+                        kind=TodoKind.deploy_failed,
+                        message=f"{label} 部署失败：{reason}",
+                        anchor=anchor,
+                    )
+                )
+            elif m.phase == MachinePhase.alloc_failed:
+                reason = m.failure.message if m.failure else "申请失败"
+                todos.append(
+                    TodoView(
+                        kind=TodoKind.alloc_failed,
+                        message=f"{label} 申请失败：{reason}",
+                        anchor=anchor,
+                    )
+                )
+
+        if unmanaged:
+            counts: Counter[str] = Counter(u.account for u in unmanaged)
+            accels: dict[str, list[str]] = {}
+            for u in unmanaged:
+                accels.setdefault(u.account, []).append(u.accelerator)
+            for email, cnt in sorted(counts.items()):
+                gpu_txt = "、".join(sorted(set(accels[email])))
+                todos.append(
+                    TodoView(
+                        kind=TodoKind.unmanaged,
+                        message=f"{mask_email(email)} 存在 {cnt} 台未受管理机器（{gpu_txt}），可能仍在计费",
+                        anchor="#unmanaged",
+                    )
+                )
+
+        return todos
+
+    def machine_log(self, machine_id: str, *, after: int = 0) -> LogView:
+        rec = self.deploy.get_record(machine_id)
+        if rec.endpoint and rec.phase not in TERMINAL_PHASES:
+            self.deploy.sync_vm_logs(machine_id)
+        return self.deploy.logbook(machine_id).read(after=after)
+
+    # ---------- Accounts ----------
+
+    def start_oauth(self, req: OAuthStartRequest) -> OAuthStartResponse:
+        flow_id, url = self.accounts.start_oauth(reauth_email=req.reauth_email)
+        return OAuthStartResponse(flow_id=flow_id, url=url)
+
+    def add_account(self, req: AccountAddRequest) -> AccountAddResponse:
+        email = self.accounts.complete_oauth(req.flow_id, req.code)
+        return AccountAddResponse(email=email)
+
+    def update_threshold(self, email: str, req: AccountThresholdRequest) -> AccountView:
+        cfg = self.accounts.update_threshold(email, threshold=req.threshold, action=req.action)
+        views = self.accounts.views(
+            catalog=self.catalog_store.last_good,
+            active_counts=self.deploy.active_counts_by_account(),
+            has_any_machines=self.deploy.has_non_terminal_for_account,
+        )
+        for v in views:
+            if v.email == cfg.email:
+                return v
+        raise ApiError(ErrorCode.not_found, f"账号不存在：{email}")
+
+    def delete_account(self, email: str) -> None:
+        self.accounts.delete_account(
+            email, owns_machines_fn=self.deploy.has_non_terminal_for_account
+        )
+
+    # ---------- Presets ----------
+
+    def check_preset(self, draft: PresetDraft) -> FitView:
+        placement_facts = self.accounts.placement_facts(
+            managed_endpoints_by_account=self.deploy.managed_endpoints_by_account(),
+            in_alloc_window=self.deploy.is_in_allocation_window,
+        )
+        return self.presets.check(
+            draft,
+            catalog=self.catalog_store.last_good,
+            catalog_error=self.catalog_store.error,
+            accounts=placement_facts,
+            active_machines=self.deploy.active_machine_infos(),
+        )
+
+    def create_preset(self, draft: PresetDraft) -> PresetCreateResponse:
+        pid = self.presets.create(draft)
+        return PresetCreateResponse(id=pid)
+
+    def update_preset(self, preset_id: str, draft: PresetDraft) -> None:
+        self.presets.update(
+            preset_id, draft, is_busy_fn=self.deploy.has_non_terminal_for_preset
+        )
+
+    def delete_preset(self, preset_id: str) -> None:
+        self.presets.delete(preset_id, is_busy_fn=self.deploy.has_non_terminal_for_preset)
+
+    # ---------- Deploy / machines / unmanaged ----------
+
+    def deploy_preset(self, preset_id: str) -> DeployResponse:
+        mids = self.deploy.start_preset(preset_id)
+        return DeployResponse(machine_ids=mids)
+
+    def stop_preset(self, preset_id: str) -> None:
+        self.deploy.stop_preset(preset_id, async_run=self._async_stop)
+
+    def stop_machine(self, machine_id: str) -> None:
+        self.deploy.stop_machine(machine_id, reason="user_stop", async_run=self._async_stop)
+
+    def update_idle(self, machine_id: str, req: IdleUpdateRequest) -> None:
+        self.deploy.update_idle(machine_id, req.idle_minutes)
+
+    def release_unmanaged(self, req: UnmanagedReleaseRequest) -> UnmanagedReleaseResponse:
+        """Synchronously release an unmanaged endpoint on the HTTP worker thread (M1)."""
+        cfg = self.accounts.get_config(req.account)
+        email = cfg.email
+        facts = self.accounts.get_facts(email)
+        managed_eps = self.deploy.managed_endpoints_by_account().get(email, frozenset())
+        unmanaged = self.accounts.unmanaged_assignments(
+            email,
+            managed_endpoints=managed_eps,
+            in_alloc_window=self.deploy.is_in_allocation_window,
+        )
+        in_unmanaged = any(a.endpoint == req.endpoint for a in unmanaged)
+
+        res = release.unassign_endpoint(
+            account=email,
+            endpoint=req.endpoint,
+            cred_path=self.config.account_cred_path(email),
+            is_managed_or_in_window=self.deploy.is_managed_or_in_window(email, req.endpoint),
+            in_unmanaged_list=in_unmanaged,
+            auth_expired=(facts.auth == AuthStatus.reauth_required),
+            unassign_fn=self._unassign_fn,
+            list_fn=self._list_fn,
+        )
+
+        if res.assignments_after is not None:
+            fresh = list(res.assignments_after)
+            self.accounts.record_facts(email, assignments=fresh)
+            self.deploy.observe_assignments(email, fresh)
+
+        if not res.released:
+            raise ApiError(
+                ErrorCode.upstream,
+                res.error or f"释放未受管理机器 {req.endpoint} 失败",
+            )
+        return UnmanagedReleaseResponse(released=True)
+
+    # ---------- Gateway & catalog ----------
+
+    def get_gateway_key(self) -> GatewayKeyView:
+        return GatewayKeyView(key=self.key_store.current_key())
+
+    def regenerate_gateway_key(self) -> GatewayKeyView:
+        return GatewayKeyView(key=self.key_store.regenerate_key())
+
+    def test_gateway(self, req: GatewayTestRequest) -> LlmTestResult:
+        target = self.deploy.routes().lookup(ModelKind.llm, req.served_name)
+        if target is None or not target.forwardable:
+            raise ApiError(
+                ErrorCode.not_running, f"模型 {req.served_name} 当前未就绪，无法发起测试"
+            )
+        try:
+            return self._test_llm_fn(
+                gateway_port=self._effective_gateway_port(),
+                api_key=self.key_store.current_key(),
+                served_name=req.served_name,
+            )
+        except ApiTestError as exc:
+            raise ApiError(ErrorCode.upstream, str(exc)) from exc
+
+    def reload_catalog(self) -> CatalogView:
+        self.catalog_store.reload()
+        self.deploy.refresh_routes()
+        return self.catalog_store.view()

@@ -1,0 +1,316 @@
+{
+  "catalog": {
+    "path": "models.json",
+    "error": null,
+    "gpus": [
+      {
+        "id": "G4",
+        "vram_gib": 96.0,
+        "disk_gib": 235.0,
+        "disk_estimated": true
+      },
+      {
+        "id": "A100",
+        "vram_gib": 40.0,
+        "disk_gib": 166.0,
+        "disk_estimated": true
+      },
+      {
+        "id": "L4",
+        "vram_gib": 24.0,
+        "disk_gib": 166.0,
+        "disk_estimated": true
+      },
+      {
+        "id": "T4",
+        "vram_gib": 15.0,
+        "disk_gib": 78.0,
+        "disk_estimated": true
+      },
+      {
+        "id": "H100",
+        "vram_gib": 80.0,
+        "disk_gib": 166.0,
+        "disk_estimated": true
+      }
+    ],
+    "models": [
+      {
+        "id": "qwen3.8-27b-uc-1m",
+        "name": "Qwen3.8-27B 无审查版",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3.8-27b",
+        "route_prefix": "/v1",
+        "vram_gib": 65.0,
+        "disk_gib": 31.0,
+        "note": "1M 上下文"
+      },
+      {
+        "id": "qwen3.8-27b-official-1m",
+        "name": "Qwen3.8-27B 官方版",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3.8-27b-official",
+        "route_prefix": "/v1",
+        "vram_gib": 65.0,
+        "disk_gib": 31.0,
+        "note": "1M 上下文"
+      },
+      {
+        "id": "qwen3-8b-fp8",
+        "name": "Qwen3-8B FP8",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3-8b",
+        "route_prefix": "/v1",
+        "vram_gib": 18.0,
+        "disk_gib": 10.0,
+        "note": "官方 FP8 小模型"
+      }
+    ],
+    "max_machines_per_account": 1
+  },
+  "accounts": [
+    {
+      "email_masked": "a1***@example.test",
+      "email": "acct1@example.test",
+      "auth": "ok",
+      "balance": 167.46,
+      "rate_hourly": 8.71,
+      "hours_left": 19.2,
+      "threshold": 20.0,
+      "action": "remind",
+      "below_threshold": false,
+      "gpus": [
+        {
+          "id": "G4",
+          "eligible": true,
+          "vram_gib": 96.0
+        },
+        {
+          "id": "A100",
+          "eligible": true,
+          "vram_gib": 40.0
+        },
+        {
+          "id": "L4",
+          "eligible": true,
+          "vram_gib": 24.0
+        },
+        {
+          "id": "T4",
+          "eligible": true,
+          "vram_gib": 15.0
+        },
+        {
+          "id": "H100",
+          "eligible": false,
+          "vram_gib": 80.0
+        }
+      ],
+      "machines_count": 1,
+      "deletable": false,
+      "delete_reason": "有运行中的机器，先释放"
+    },
+    {
+      "email_masked": "a2***@example.test",
+      "email": "acct2@example.test",
+      "auth": "ok",
+      "balance": 52.1,
+      "rate_hourly": 0.0,
+      "hours_left": null,
+      "threshold": 10.0,
+      "action": "release",
+      "below_threshold": false,
+      "gpus": [
+        {
+          "id": "G4",
+          "eligible": true,
+          "vram_gib": 96.0
+        },
+        {
+          "id": "L4",
+          "eligible": true,
+          "vram_gib": 24.0
+        },
+        {
+          "id": "T4",
+          "eligible": true,
+          "vram_gib": 15.0
+        },
+        {
+          "id": "A100",
+          "eligible": false,
+          "vram_gib": 40.0
+        },
+        {
+          "id": "H100",
+          "eligible": false,
+          "vram_gib": 80.0
+        }
+      ],
+      "machines_count": 0,
+      "deletable": true,
+      "delete_reason": null
+    }
+  ],
+  "presets": [
+    {
+      "id": "p1",
+      "name": "日常对话",
+      "idle_minutes": 30,
+      "status": "deploying",
+      "machines": [
+        {
+          "index": 0,
+          "account": "acct1@example.test",
+          "gpu": "G4",
+          "models": [
+            "qwen3.8-27b-uc-1m",
+            "qwen3-8b-fp8"
+          ],
+          "machine_id": "p1-m1"
+        }
+      ],
+      "fit": {
+        "ok": true,
+        "reasons": [],
+        "machines": [
+          {
+            "ok": true,
+            "vram": {
+              "need": 83.0,
+              "have": 96.0
+            },
+            "disk": {
+              "need": 53.0,
+              "have": 235.0,
+              "estimated": true
+            },
+            "reasons": []
+          }
+        ]
+      },
+      "deploy": {
+        "allowed": false,
+        "reason": "所有机器都在运行中",
+        "starts": []
+      },
+      "edit": {
+        "allowed": false,
+        "reason": "有未结束的机器，先停止"
+      }
+    }
+  ],
+  "machines": [
+    {
+      "id": "p1-m1",
+      "preset_id": "p1",
+      "preset_name": "日常对话",
+      "index": 0,
+      "account": "acct1@example.test",
+      "gpu": "G4",
+      "session_name": "cm-p1-m1-a1b2c3d4",
+      "phase": "deploying",
+      "alert": null,
+      "allocating": null,
+      "steps": [
+        {
+          "key": "install:vllm",
+          "label": "安装 vLLM",
+          "state": "done",
+          "progress": null
+        },
+        {
+          "key": "download:qwen3.8-27b-uc-1m",
+          "label": "下载 Qwen3.8-27B 无审查版（31 GB）",
+          "state": "done",
+          "progress": null
+        },
+        {
+          "key": "download:qwen3-8b-fp8",
+          "label": "下载 Qwen3-8B FP8（10 GB）",
+          "state": "current",
+          "progress": "已下载 3.6 / 10.0 GB（36%）"
+        },
+        {
+          "key": "start:qwen3.8-27b-uc-1m",
+          "label": "启动 Qwen3.8-27B 无审查版",
+          "state": "pending",
+          "progress": null
+        },
+        {
+          "key": "start:qwen3-8b-fp8",
+          "label": "启动 Qwen3-8B FP8",
+          "state": "pending",
+          "progress": null
+        }
+      ],
+      "instances": [
+        {
+          "entry_id": "qwen3.8-27b-uc-1m",
+          "name": "Qwen3.8-27B 无审查版",
+          "kind": "llm",
+          "served_name": "qwen3.8-27b",
+          "state": "pending",
+          "progress": null,
+          "error": null
+        },
+        {
+          "entry_id": "qwen3-8b-fp8",
+          "name": "Qwen3-8B FP8",
+          "kind": "llm",
+          "served_name": "qwen3-8b",
+          "state": "downloading",
+          "progress": "36%",
+          "error": null
+        }
+      ],
+      "resources": null,
+      "idle": null,
+      "started_at": 1795420608.0,
+      "data_at": 1795420797.0,
+      "spend": {
+        "value": 0.46,
+        "includes_others": false,
+        "final": false
+      },
+      "failure": null,
+      "release_error": null,
+      "ended": null
+    }
+  ],
+  "gateway": {
+    "lan_url": "http://192.0.2.20:8000",
+    "local_url": "http://127.0.0.1:8000",
+    "key_masked": "sk-colab-••••••••••••••••3f9a",
+    "base_urls": {
+      "llm": "http://192.0.2.20:8000/v1",
+      "image": "http://192.0.2.20:8000/image",
+      "video": "http://192.0.2.20:8000/video"
+    },
+    "routes": [
+      {
+        "prefix": "/v1",
+        "served_name": "qwen3.8-27b",
+        "kind": "llm",
+        "machine_id": "p1-m1",
+        "machine_label": "机器 1 · G4 · a1***",
+        "state": "deploying",
+        "detail": null
+      },
+      {
+        "prefix": "/v1",
+        "served_name": "qwen3-8b",
+        "kind": "llm",
+        "machine_id": "p1-m1",
+        "machine_label": "机器 1 · G4 · a1***",
+        "state": "deploying",
+        "detail": null
+      }
+    ]
+  },
+  "unmanaged": [],
+  "todo": []
+}

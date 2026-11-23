@@ -1,0 +1,172 @@
+{
+  "platform": {
+    "max_machines_per_account": 2
+  },
+  "gpus": {
+    "G4": {
+      "vram_gib": 96,
+      "disk_gib": 235,
+      "disk_estimated": true
+    },
+    "A100": {
+      "vram_gib": 40,
+      "disk_gib": 166,
+      "disk_estimated": true
+    },
+    "L4": {
+      "vram_gib": 24,
+      "disk_gib": 166,
+      "disk_estimated": true
+    },
+    "T4": {
+      "vram_gib": 15,
+      "disk_gib": 78,
+      "disk_estimated": true
+    },
+    "H100": {
+      "vram_gib": 80,
+      "disk_gib": 166,
+      "disk_estimated": true
+    }
+  },
+  "engines": {
+    "vllm": {
+      "disk_gib": 12
+    }
+  },
+  "models": [
+    {
+      "id": "qwen3.8-27b-uc-1m",
+      "name": "Qwen3.8-27B 无审查版",
+      "kind": "llm",
+      "engine": "vllm",
+      "served_name": "qwen3.8-27b",
+      "vram_gib": 65,
+      "disk_gib": 31,
+      "note": "1M 上下文",
+      "repo": "dancinlab/Qwen3.8-27B-Uncensored-FP8",
+      "revision": "728b2ac520a3e61ca715dab8d219be89b558ba4f",
+      "engine_args": {
+        "max_model_len": 1000000,
+        "env": {
+          "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1"
+        },
+        "extra_args": [
+          "--hf-overrides",
+          "{\"text_config\": {\"rope_parameters\": {\"mrope_interleaved\": true, \"mrope_section\": [11, 11, 10], \"rope_type\": \"yarn\", \"rope_theta\": 10000000, \"partial_rotary_factor\": 0.25, \"factor\": 4.0, \"original_max_position_embeddings\": 262144}}}",
+          "--kv-cache-dtype",
+          "fp8",
+          "--enable-prefix-caching",
+          "--max-num-seqs",
+          "4",
+          "--language-model-only",
+          "--reasoning-parser",
+          "qwen3",
+          "--enable-auto-tool-choice",
+          "--tool-call-parser",
+          "qwen3_coder",
+          "--speculative-config",
+          "{\"method\": \"mtp\", \"num_speculative_tokens\": 3}"
+        ]
+      }
+    },
+    {
+      "id": "qwen3.8-27b-uc-512k",
+      "name": "Qwen3.8-27B 无审查版（512K）",
+      "kind": "llm",
+      "engine": "vllm",
+      "served_name": "qwen3.8-27b-512k",
+      "vram_gib": 55,
+      "disk_gib": 31,
+      "note": "512K 上下文",
+      "repo": "dancinlab/Qwen3.8-27B-Uncensored-FP8",
+      "revision": "728b2ac520a3e61ca715dab8d219be89b558ba4f",
+      "engine_args": {
+        "max_model_len": 524288,
+        "env": {
+          "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1"
+        },
+        "extra_args": [
+          "--hf-overrides",
+          "{\"text_config\": {\"rope_parameters\": {\"mrope_interleaved\": true, \"mrope_section\": [11, 11, 10], \"rope_type\": \"yarn\", \"rope_theta\": 10000000, \"partial_rotary_factor\": 0.25, \"factor\": 2.0, \"original_max_position_embeddings\": 262144}}}",
+          "--kv-cache-dtype",
+          "fp8",
+          "--enable-prefix-caching",
+          "--max-num-seqs",
+          "4",
+          "--language-model-only",
+          "--reasoning-parser",
+          "qwen3",
+          "--enable-auto-tool-choice",
+          "--tool-call-parser",
+          "qwen3_coder",
+          "--speculative-config",
+          "{\"method\": \"mtp\", \"num_speculative_tokens\": 3}"
+        ]
+      }
+    },
+    {
+      "id": "qwen3.8-27b-official-1m",
+      "name": "Qwen3.8-27B 官方版",
+      "kind": "llm",
+      "engine": "vllm",
+      "served_name": "qwen3.8-27b-official",
+      "vram_gib": 65,
+      "disk_gib": 31,
+      "note": "1M 上下文",
+      "repo": "Qwen/Qwen3.8-27B-FP8",
+      "revision": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",
+      "engine_args": {
+        "max_model_len": 1000000,
+        "env": {
+          "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1"
+        },
+        "extra_args": [
+          "--hf-overrides",
+          "{\"text_config\": {\"rope_parameters\": {\"mrope_interleaved\": true, \"mrope_section\": [11, 11, 10], \"rope_type\": \"yarn\", \"rope_theta\": 10000000, \"partial_rotary_factor\": 0.25, \"factor\": 4.0, \"original_max_position_embeddings\": 262144}}}",
+          "--kv-cache-dtype",
+          "fp8",
+          "--enable-prefix-caching",
+          "--max-num-seqs",
+          "4",
+          "--language-model-only",
+          "--reasoning-parser",
+          "qwen3",
+          "--enable-auto-tool-choice",
+          "--tool-call-parser",
+          "qwen3_coder",
+          "--speculative-config",
+          "{\"method\": \"mtp\", \"num_speculative_tokens\": 3}"
+        ]
+      }
+    },
+    {
+      "id": "qwen3-8b-fp8",
+      "name": "Qwen3-8B FP8",
+      "kind": "llm",
+      "engine": "vllm",
+      "served_name": "qwen3-8b",
+      "vram_gib": 18,
+      "disk_gib": 10,
+      "note": "官方 FP8 小模型（支持同机双实例）",
+      "repo": "Qwen/Qwen3-8B-FP8",
+      "revision": "220b46e3b2180893580a4454f21f22d3ebb187d3",
+      "engine_args": {
+        "max_model_len": 32768,
+        "env": {},
+        "extra_args": [
+          "--kv-cache-dtype",
+          "fp8",
+          "--enable-prefix-caching",
+          "--max-num-seqs",
+          "4",
+          "--reasoning-parser",
+          "qwen3",
+          "--enable-auto-tool-choice",
+          "--tool-call-parser",
+          "hermes"
+        ]
+      }
+    }
+  ]
+}

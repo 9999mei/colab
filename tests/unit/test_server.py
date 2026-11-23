@@ -1,0 +1,885 @@
+"""Unit tests for manager/app.py, manager/server.py, manager/__main__.py, and NB-4 (9 tests)."""
+
+from __future__ import annotations
+
+import http.client
+import http.server
+import io
+import json
+import os
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from manager import __main__ as cli_main
+from manager.accounts import AccountManager
+from manager.allocation import AllocationResult
+from manager.app import ManagerApp
+from manager.catalog import CatalogStore
+from manager.colab_lib import CcuSnapshot, ServerAssignment
+from manager.config import Config
+from manager.contract import (
+    AuthStatus,
+    ErrorResponse,
+    LlmTestResult,
+    MachinePhase,
+    ModelKind,
+    PresetDraft,
+    RouteState,
+    StateView,
+    TodoKind,
+)
+from manager.deploy import DeployManager
+from manager.gateway import GatewayKeyStore, GatewayServer
+from manager.monitor import Monitor
+from manager.oauth import OAuthManager
+from manager.presets import PresetManager
+from manager.procs import PortHolder
+from manager.server import ManagerServer, ROUTES
+from manager.ssh_link import SshLink
+from manager.store import JsonStore
+from manager.vm import VmStatus
+from tests.fixtures.catalog import write_catalog_copy
+from tests.fixtures.fakes import FakeRunner, start_unix_http_server
+
+
+def _make_config(base: Path, *, manager_port: int = 0, gateway_port: int = 0) -> Config:
+    base.mkdir(parents=True, exist_ok=True)
+    cat_path = write_catalog_copy(base / "models.json")
+    return Config(
+        project_root=Path(__file__).resolve().parents[2],
+        catalog_path=cat_path,
+        config_dir=base / "cfg",
+        cache_dir=base / "cache",
+        colab_bin=Path("/usr/bin/false"),
+        ssh_bin=Path("/usr/bin/ssh"),
+        ss_bin=Path("/usr/sbin/ss"),
+        notify_bin=None,
+        manager_port=manager_port,
+        gateway_port=gateway_port,
+    )
+
+
+def _mk_assign(endpoint: str, accelerator: str = "G4") -> ServerAssignment:
+    return ServerAssignment(
+        endpoint=endpoint,
+        accelerator=accelerator,
+        variant="GPU",
+        machine_shape="standard",
+        token="tok",
+        url=f"https://{endpoint}.example.test",
+    )
+
+
+class _FakeCreds:
+    def __init__(self, code: str) -> None:
+        self.code = code
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "type": "authorized_user",
+                "refresh_token": f"rt-{self.code}",
+                "client_id": "cid",
+                "client_secret": "csec",
+            }
+        )
+
+
+class _FakeFlow:
+    def __init__(self) -> None:
+        self.credentials: _FakeCreds | None = None
+
+    def authorization_url(self, **_kw: Any) -> tuple[str, str]:
+        return "https://accounts.google.test/oauth?fake=1", "state-1"
+
+    def fetch_token(self, code: str) -> None:
+        self.credentials = _FakeCreds(code)
+
+
+def _seed_account(
+    app: ManagerApp,
+    email: str,
+    *,
+    balance: float = 100.0,
+    rate: float = 0.0,
+    eligible: tuple[str, ...] = ("G4", "A100", "L4", "T4"),
+    assignments: list[ServerAssignment] | None = None,
+    auth: AuthStatus = AuthStatus.ok,
+) -> None:
+    cred_path = app.config.account_cred_path(email)
+    cred_path.parent.mkdir(parents=True, exist_ok=True)
+    cred_path.write_text('{"type":"authorized_user"}', encoding="utf-8")
+    app.store.update(
+        lambda d: d.setdefault("accounts", {}).setdefault(
+            email, {"email": email, "threshold": 0.0, "action": "remind"}
+        )
+    )
+    if auth == AuthStatus.reauth_required:
+        app.accounts.record_facts(email, auth=AuthStatus.reauth_required)
+    else:
+        app.accounts.record_facts(
+            email,
+            ccu=CcuSnapshot(
+                balance=balance,
+                rate_hourly=rate,
+                assignments_count=len(assignments or []),
+                eligible_gpus=eligible,
+                ineligible_gpus=(),
+            ),
+            assignments=list(assignments) if assignments is not None else [],
+        )
+
+
+def _build_app(
+    base: Path,
+    *,
+    unassign_fn=None,
+    list_fn=None,
+    runner: FakeRunner | None = None,
+    test_llm_fn=None,
+    gateway_port: int = 0,
+) -> tuple[ManagerApp, ManagerServer, FakeRunner]:
+    cfg = _make_config(base, manager_port=0, gateway_port=gateway_port)
+    cat_store = CatalogStore(cfg.catalog_path)
+    cat_store.reload()
+    store = JsonStore(cfg.state_path)
+    oauth = OAuthManager(
+        flow_factory=_FakeFlow,
+        fetch_email=lambda creds: f"{creds.code}@example.test",
+    )
+    accounts = AccountManager(cfg, store, oauth)
+    presets = PresetManager(store)
+    fake_runner = runner or FakeRunner()
+    ssh = SshLink(runner=fake_runner)
+
+    unassign_cb = unassign_fn or (lambda _c, _ep: None)
+    list_cb = list_fn or (lambda _c: [])
+
+    deploy = DeployManager(
+        config=cfg,
+        store=store,
+        catalog_store=cat_store,
+        accounts=accounts,
+        presets=presets,
+        ssh=ssh,
+        list_fn=list_cb,
+        unassign_fn=unassign_cb,
+        remove_local_fn=lambda _p, _s: None,
+        verify_identity_fn=lambda _s, _n, _m: True,
+        spawn_workers=False,
+    )
+    key_store = GatewayKeyStore(cfg.gateway_key_path)
+    gateway = GatewayServer(
+        host="127.0.0.1",
+        port=gateway_port,
+        key_store=key_store,
+        routes_fn=deploy.routes,
+        catalog_store=cat_store,
+        max_body=cfg.gateway_max_body,
+        ss_bin=cfg.ss_bin,
+    )
+    monitor = Monitor(
+        config=cfg,
+        accounts=accounts,
+        deploy=deploy,
+        ssh=ssh,
+        ccu_fn=lambda _c: CcuSnapshot(100.0, 0.0, 0, ("G4",), ()),
+        list_fn=list_cb,
+        notify_fn=lambda _t, _b: None,
+        async_release=False,
+    )
+    kwargs: dict[str, Any] = {
+        "config": cfg,
+        "catalog_store": cat_store,
+        "store": store,
+        "oauth": oauth,
+        "accounts": accounts,
+        "presets": presets,
+        "deploy": deploy,
+        "key_store": key_store,
+        "ssh": ssh,
+        "gateway": gateway,
+        "monitor": monitor,
+        "lan_ip_fn": lambda: "192.0.2.20",
+        "unassign_fn": unassign_cb,
+        "list_fn": list_cb,
+        "self_check_fn": lambda: None,
+        "export_keyring_fn": lambda: None,
+        "async_stop": False,
+    }
+    if test_llm_fn is not None:
+        kwargs["test_llm_fn"] = test_llm_fn
+    app = ManagerApp(**kwargs)
+    srv = ManagerServer(app, host="127.0.0.1", port=0)
+    return app, srv, fake_runner
+
+
+class TestManagerServer(unittest.TestCase):
+    def _req(
+        self,
+        port: int,
+        method: str,
+        path: str,
+        *,
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+        host: str | None = None,
+        json_header: bool = True,
+    ) -> tuple[int, bytes]:
+        hdrs: dict[str, str] = {"Host": host or f"127.0.0.1:{port}"}
+        raw_body: bytes | None = None
+        if method in ("POST", "PUT", "PATCH", "DELETE") and json_header:
+            hdrs["Content-Type"] = "application/json"
+        if body is not None:
+            if isinstance(body, (bytes, bytearray)):
+                raw_body = bytes(body)
+            else:
+                raw_body = json.dumps(body).encode("utf-8")
+        if headers:
+            hdrs.update(headers)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(method, path, body=raw_body, headers=hdrs)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    def test_security_host_origin_and_json_content_type(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, srv, _ = _build_app(Path(td))
+            srv.start()
+            try:
+                p = srv.bound_port
+                # Invalid Host -> 403 forbidden_origin
+                st, raw = self._req(p, "GET", "/api/ping", host="evil.example:8766")
+                self.assertEqual(st, 403)
+                self.assertEqual(ErrorResponse.model_validate_json(raw).error.code, "forbidden_origin")
+
+                # Invalid Origin -> 403 forbidden_origin
+                st2, raw2 = self._req(
+                    p, "GET", "/api/ping", headers={"Origin": "http://evil.example"}
+                )
+                self.assertEqual(st2, 403)
+                self.assertEqual(ErrorResponse.model_validate_json(raw2).error.code, "forbidden_origin")
+
+                # Valid localhost Origin -> 200
+                st3, _ = self._req(
+                    p, "GET", "/api/ping",
+                    host=f"localhost:{p}",
+                    headers={"Origin": f"http://localhost:{p}"},
+                )
+                self.assertEqual(st3, 200)
+
+                # Write request without application/json -> 415 unsupported_media_type
+                st4, raw4 = self._req(
+                    p, "POST", "/api/oauth", body=b"{}", json_header=False,
+                    headers={"Content-Type": "text/plain"},
+                )
+                self.assertEqual(st4, 415)
+                self.assertEqual(
+                    ErrorResponse.model_validate_json(raw4).error.code, "unsupported_media_type"
+                )
+
+                # Invalid JSON / invalid Pydantic field -> 400 invalid_request
+                st5, raw5 = self._req(p, "POST", "/api/accounts", body=b"{not-json")
+                self.assertEqual(st5, 400)
+                self.assertEqual(ErrorResponse.model_validate_json(raw5).error.code, "invalid_request")
+
+                st6, raw6 = self._req(p, "POST", "/api/accounts", body={"flow_id": "", "code": ""})
+                self.assertEqual(st6, 400)
+                self.assertEqual(ErrorResponse.model_validate_json(raw6).error.code, "invalid_request")
+            finally:
+                srv.stop()
+
+    def test_all_api_routes_mounted_and_state_validates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, srv, _ = _build_app(Path(td))
+            srv.start()
+            try:
+                p = srv.bound_port
+                self.assertEqual(len(ROUTES), 20)
+
+                # Static index.html + ping
+                st_idx, html = self._req(p, "GET", "/")
+                self.assertEqual(st_idx, 200)
+                self.assertIn(b"<!DOCTYPE html>", html)
+
+                st_ping, b_ping = self._req(p, "GET", "/api/ping")
+                self.assertEqual(st_ping, 200)
+                self.assertTrue(json.loads(b_ping)["ok"])
+
+                # OAuth start + complete account add (201)
+                st_oa, b_oa = self._req(p, "POST", "/api/oauth", body={})
+                self.assertEqual(st_oa, 200)
+                flow_id = json.loads(b_oa)["flow_id"]
+
+                st_add, b_add = self._req(
+                    p, "POST", "/api/accounts", body={"flow_id": flow_id, "code": "alice"}
+                )
+                self.assertEqual(st_add, 201)
+                email = json.loads(b_add)["email"]
+                self.assertEqual(email, "alice@example.test")
+
+                # Seed live facts so placement check/deploy succeeds
+                _seed_account(app, email, balance=80.0)
+
+                # Update threshold via URL-encoded email
+                enc_email = quote(email, safe="")
+                st_th, b_th = self._req(
+                    p, "PUT", f"/api/accounts/{enc_email}/threshold",
+                    body={"threshold": 15.0, "action": "remind"},
+                )
+                self.assertEqual(st_th, 200)
+                self.assertEqual(json.loads(b_th)["threshold"], 15.0)
+
+                # Check, create (201), update (200) preset
+                draft = {
+                    "name": "日常对话",
+                    "idle_minutes": 30,
+                    "machines": [{"account": email, "gpu": "G4", "models": ["qwen3-8b-fp8"]}],
+                }
+                st_chk, b_chk = self._req(p, "POST", "/api/presets/check", body=draft)
+                self.assertEqual(st_chk, 200)
+                self.assertTrue(json.loads(b_chk)["ok"])
+
+                st_cr, b_cr = self._req(p, "POST", "/api/presets", body=draft)
+                self.assertEqual(st_cr, 201)
+                pid = json.loads(b_cr)["id"]
+
+                draft["name"] = "日常对话改"
+                st_up, _ = self._req(p, "PUT", f"/api/presets/{pid}", body=draft)
+                self.assertEqual(st_up, 200)
+
+                # Deploy (202), state validates cleanly, log (200), stop machine & preset (202)
+                st_dep, b_dep = self._req(p, "POST", f"/api/presets/{pid}/deploy", body={})
+                self.assertEqual(st_dep, 202)
+                mid = json.loads(b_dep)["machine_ids"][0]
+
+                st_state, b_state = self._req(p, "GET", "/api/state")
+                self.assertEqual(st_state, 200)
+                state = StateView.model_validate_json(b_state)
+                self.assertEqual(len(state.presets), 1)
+                self.assertEqual(len(state.machines), 1)
+                self.assertEqual(state.gateway.lan_url, f"http://192.0.2.20:{app.config.gateway_port}")
+
+                st_log, b_log = self._req(p, "GET", f"/api/machines/{mid}/log?after=0")
+                self.assertEqual(st_log, 200)
+                self.assertIn("lines", json.loads(b_log))
+
+                # B-3: once endpoint is assigned, GET /api/machines/{mid}/log pulls VM agent + engine logs on demand!
+                assigned_log = _mk_assign("m-s-logpull", "G4")
+                app.deploy.apply_allocation_result(
+                    mid, AllocationResult(ok=True, assignment=assigned_log, assignments_after=(assigned_log,))
+                )
+                from tests.fixtures.fakes import CommandResult
+                app.ssh._runner._handler = lambda call: CommandResult(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {"text": "[agent] hello from vm\n", "next": 22}
+                        if "agent.log" in call.argv[-1]
+                        else {"text": "vllm startup line\n", "next": 18}
+                    ),
+                )
+                st_log2, b_log2 = self._req(p, "GET", f"/api/machines/{mid}/log?after=0")
+                self.assertEqual(st_log2, 200)
+                log_lines = json.loads(b_log2)["lines"]
+                self.assertTrue(any(l["src"] == "agent" and "hello from vm" in l["text"] for l in log_lines))
+                self.assertTrue(any(l["src"] == "engine" and "vllm startup line" in l["text"] for l in log_lines))
+                # SSH failure (RC 255) during log pull must still return 200 (never 500)!
+                app.ssh._runner._handler = lambda _call: CommandResult(returncode=255, stderr="master dead")
+                st_log3, _ = self._req(p, "GET", f"/api/machines/{mid}/log?after=0")
+                self.assertEqual(st_log3, 200)
+
+                st_sm, _ = self._req(p, "POST", f"/api/machines/{mid}/stop", body={})
+                self.assertEqual(st_sm, 202)
+                st_sp, _ = self._req(p, "POST", f"/api/presets/{pid}/stop", body={})
+                self.assertEqual(st_sp, 202)
+
+                # Delete preset & account (204)
+                st_dp, _ = self._req(p, "DELETE", f"/api/presets/{pid}")
+                self.assertEqual(st_dp, 204)
+                st_da, _ = self._req(p, "DELETE", f"/api/accounts/{enc_email}")
+                self.assertEqual(st_da, 204)
+
+                # Gateway key get + regenerate, catalog reload
+                st_k1, b_k1 = self._req(p, "GET", "/api/gateway/key")
+                st_k2, b_k2 = self._req(p, "POST", "/api/gateway/key", body={})
+                self.assertEqual(st_k1, 200)
+                self.assertEqual(st_k2, 200)
+                self.assertNotEqual(json.loads(b_k1)["key"], json.loads(b_k2)["key"])
+
+                st_cat, b_cat = self._req(p, "POST", "/api/catalog/reload", body={})
+                self.assertEqual(st_cat, 200)
+                self.assertIsNone(json.loads(b_cat)["error"])
+            finally:
+                srv.stop()
+
+    def test_error_code_mapping_and_deploy_refused_details(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, srv, _ = _build_app(Path(td))
+            _seed_account(app, "a1@example.test", balance=100.0, eligible=("T4",))
+            pid_bad = app.presets.create(
+                app.presets.list_presets()[0].to_draft()
+                if False
+                else __import__("manager.contract", fromlist=["PresetDraft"]).PresetDraft.model_validate(
+                    {
+                        "name": "超显存预设",
+                        "idle_minutes": 30,
+                        "machines": [
+                            {
+                                "account": "a1@example.test",
+                                "gpu": "G4",
+                                "models": ["qwen3.8-27b-uc-1m"],
+                            }
+                        ],
+                    }
+                )
+            )
+            srv.start()
+            try:
+                p = srv.bound_port
+                # 404 not_found
+                st404, b404 = self._req(p, "GET", "/api/machines/no-such/log")
+                self.assertEqual(st404, 404)
+                self.assertEqual(ErrorResponse.model_validate_json(b404).error.code, "not_found")
+
+                # 409 deploy_refused with FitView details
+                st_ref, b_ref = self._req(p, "POST", f"/api/presets/{pid_bad}/deploy", body={})
+                self.assertEqual(st_ref, 409)
+                err_ref = ErrorResponse.model_validate_json(b_ref).error
+                self.assertEqual(err_ref.code, "deploy_refused")
+                self.assertIsNotNone(err_ref.details)
+                self.assertFalse(err_ref.details["ok"])
+
+                # 410 auth_flow_expired
+                st410, b410 = self._req(
+                    p, "POST", "/api/accounts", body={"flow_id": "missing-flow", "code": "abc"}
+                )
+                self.assertEqual(st410, 410)
+                self.assertEqual(
+                    ErrorResponse.model_validate_json(b410).error.code, "auth_flow_expired"
+                )
+
+                # Busy preset -> 409 preset_busy & delete account -> 409 owns_machines
+                _seed_account(app, "a1@example.test", balance=100.0, eligible=("G4",))
+                st_dep, _ = self._req(p, "POST", f"/api/presets/{pid_bad}/deploy", body={})
+                self.assertEqual(st_dep, 202)
+                st_busy, b_busy = self._req(p, "DELETE", f"/api/presets/{pid_bad}")
+                self.assertEqual(st_busy, 409)
+                self.assertEqual(ErrorResponse.model_validate_json(b_busy).error.code, "preset_busy")
+
+                st_owns, b_owns = self._req(
+                    p, "DELETE", f"/api/accounts/{quote('a1@example.test', safe='')}"
+                )
+                self.assertEqual(st_owns, 409)
+                self.assertEqual(ErrorResponse.model_validate_json(b_owns).error.code, "owns_machines")
+            finally:
+                srv.stop()
+
+    def test_unmanaged_release_sync_200_and_immediate_state_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            server_list = [_mk_assign("m-s-orphan1", "G4")]
+            unassigned: list[str] = []
+
+            def _unassign(_cred: Path, ep: str) -> None:
+                unassigned.append(ep)
+                server_list[:] = [a for a in server_list if a.endpoint != ep]
+
+            app, srv, _ = _build_app(
+                Path(td),
+                unassign_fn=_unassign,
+                list_fn=lambda _c: list(server_list),
+            )
+            _seed_account(app, "a1@example.test", assignments=list(server_list))
+            srv.start()
+            try:
+                p = srv.bound_port
+                # Before release: unmanaged shows 1 machine + todo item.
+                _, b_before = self._req(p, "GET", "/api/state")
+                st_before = StateView.model_validate_json(b_before)
+                self.assertEqual(len(st_before.unmanaged), 1)
+                self.assertTrue(any(t.kind == TodoKind.unmanaged for t in st_before.todo))
+
+                # Sync release -> 200 {released: true}
+                st_rel, b_rel = self._req(
+                    p, "POST", "/api/unmanaged/release",
+                    body={"account": "a1@example.test", "endpoint": "m-s-orphan1"},
+                )
+                self.assertEqual(st_rel, 200)
+                self.assertEqual(json.loads(b_rel), {"released": True})
+                self.assertEqual(unassigned, ["m-s-orphan1"])
+
+                # Immediately refreshed in StateView without waiting for monitor!
+                _, b_after = self._req(p, "GET", "/api/state")
+                st_after = StateView.model_validate_json(b_after)
+                self.assertEqual(st_after.unmanaged, [])
+                self.assertFalse(any(t.kind == TodoKind.unmanaged for t in st_after.todo))
+            finally:
+                srv.stop()
+
+    def test_unmanaged_release_upstream_failures_return_502(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mode = ["unassign_err"]
+            orphan = _mk_assign("m-s-orphan2", "G4")
+
+            def _unassign(_cred: Path, _ep: str) -> None:
+                if mode[0] == "unassign_err":
+                    raise RuntimeError("google 500 boom")
+
+            def _list(_cred: Path) -> list[ServerAssignment]:
+                if mode[0] == "list_err":
+                    raise RuntimeError("list timeout")
+                return [orphan]  # still present!
+
+            app, srv, _ = _build_app(Path(td), unassign_fn=_unassign, list_fn=_list)
+            _seed_account(app, "a1@example.test", assignments=[orphan])
+            srv.start()
+            try:
+                p = srv.bound_port
+                for m, expected_substr in [
+                    ("unassign_err", "google 500 boom"),
+                    ("list_err", "list timeout"),
+                    ("still_present", "仍在服务器列表中"),
+                ]:
+                    mode[0] = m
+                    st, raw = self._req(
+                        p, "POST", "/api/unmanaged/release",
+                        body={"account": "a1@example.test", "endpoint": "m-s-orphan2"},
+                    )
+                    self.assertEqual(st, 502)
+                    err = ErrorResponse.model_validate_json(raw).error
+                    self.assertEqual(err.code, "upstream")
+                    self.assertIn(expected_substr, err.message)
+            finally:
+                srv.stop()
+
+    def test_unmanaged_release_refusals_404_and_409(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, srv, _ = _build_app(Path(td))
+            _seed_account(app, "a1@example.test", assignments=[])
+            _seed_account(app, "expired@example.test", auth=AuthStatus.reauth_required)
+            pid = app.presets.create(
+                PresetDraft.model_validate(
+                    {
+                        "name": "测试",
+                        "idle_minutes": 30,
+                        "machines": [
+                            {"account": "a1@example.test", "gpu": "G4", "models": ["qwen3-8b-fp8"]}
+                        ],
+                    }
+                )
+            )
+            mid = app.deploy.start_preset(pid)[0]
+            managed = _mk_assign("m-s-managed", "G4")
+            app.deploy.apply_allocation_result(
+                mid,
+                AllocationResult(ok=True, assignment=managed, assignments_after=(managed,)),
+            )
+
+            srv.start()
+            try:
+                p = srv.bound_port
+                # Unknown account -> 404
+                st1, b1 = self._req(
+                    p, "POST", "/api/unmanaged/release",
+                    body={"account": "ghost@example.test", "endpoint": "m-s-x"},
+                )
+                self.assertEqual(st1, 404)
+                self.assertEqual(ErrorResponse.model_validate_json(b1).error.code, "not_found")
+
+                # Endpoint not in unmanaged list -> 404
+                st2, b2 = self._req(
+                    p, "POST", "/api/unmanaged/release",
+                    body={"account": "a1@example.test", "endpoint": "m-s-unknown"},
+                )
+                self.assertEqual(st2, 404)
+                self.assertEqual(ErrorResponse.model_validate_json(b2).error.code, "not_found")
+
+                # Managed endpoint -> 409 not_unmanaged
+                st3, b3 = self._req(
+                    p, "POST", "/api/unmanaged/release",
+                    body={"account": "a1@example.test", "endpoint": "m-s-managed"},
+                )
+                self.assertEqual(st3, 409)
+                self.assertEqual(ErrorResponse.model_validate_json(b3).error.code, "not_unmanaged")
+
+                # Auth expired -> 409 reauth_required
+                st4, b4 = self._req(
+                    p, "POST", "/api/unmanaged/release",
+                    body={"account": "expired@example.test", "endpoint": "m-s-any"},
+                )
+                self.assertEqual(st4, 409)
+                self.assertEqual(ErrorResponse.model_validate_json(b4).error.code, "reauth_required")
+            finally:
+                srv.stop()
+
+    def test_gateway_test_not_running_409_and_midstream_drop_502_nb4(self) -> None:
+        drop_midstream = [True]
+
+        class _TestUpstream(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_a):
+                return
+
+            def do_POST(self) -> None:
+                _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                chunk = b'data: {"choices":[{"delta":{"content":"\xe6\x8e\xa5\xe5\x8f\xa3\xe6\xad\xa3\xe5\xb8\xb8"}}]}\n\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                if drop_midstream[0]:
+                    # Emit partial frame then abruptly close without terminating chunk (NB-4).
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk[:10])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n0\r\n\r\n")
+                self.wfile.flush()
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            app, srv, _ = _build_app(base, gateway_port=0)
+            _seed_account(app, "a1@example.test")
+            app.gateway.start()
+            srv.start()
+            up = None
+            try:
+                p = srv.bound_port
+                # Model not running -> 409 not_running
+                st409, b409 = self._req(
+                    p, "POST", "/api/gateway/test", body={"served_name": "qwen3-8b"}
+                )
+                self.assertEqual(st409, 409)
+                self.assertEqual(ErrorResponse.model_validate_json(b409).error.code, "not_running")
+
+                # Start preset, apply allocation + ready probe via DeployManager single writer
+                pid = app.presets.create(
+                    PresetDraft.model_validate(
+                        {
+                            "name": "测试",
+                            "idle_minutes": 30,
+                            "machines": [
+                                {"account": "a1@example.test", "gpu": "G4", "models": ["qwen3-8b-fp8"]}
+                            ],
+                        }
+                    )
+                )
+                mid = app.deploy.start_preset(pid)[0]
+                rec = app.deploy.get_record(mid)
+                assigned = _mk_assign("m-s-testllm", "G4")
+                app.deploy.apply_allocation_result(
+                    mid,
+                    AllocationResult(ok=True, assignment=assigned, assignments_after=(assigned,)),
+                )
+                app.deploy.observe_probe(
+                    mid,
+                    VmStatus(
+                        deployment_id=rec.deployment_id,
+                        updated_at=time.time(),
+                        phase="ready",
+                        steps=(),
+                        instances=(
+                            {
+                                "entry_id": "qwen3-8b-fp8",
+                                "port": 8001,
+                                "state": "ready",
+                                "error": None,
+                                "busy": False,
+                                "activity": None,
+                                "view": None,
+                            },
+                        ),
+                        resources=None,
+                        idle=None,
+                        error=None,
+                        deterministic=False,
+                        release_reason=None,
+                        release_error=None,
+                    ),
+                )
+                sock = app.config.forward_socket(mid, 0)
+                sock.parent.mkdir(parents=True, exist_ok=True)
+                up = start_unix_http_server(sock, _TestUpstream)
+
+                # Mid-stream drop -> NB-4 converts IncompleteRead/OSError to ApiTestError -> 502 upstream (NOT 500!)
+                drop_midstream[0] = True
+                st502, b502 = self._req(
+                    p, "POST", "/api/gateway/test", body={"served_name": "qwen3-8b"}
+                )
+                self.assertEqual(st502, 502)
+                err502 = ErrorResponse.model_validate_json(b502).error
+                self.assertEqual(err502.code, "upstream")
+                self.assertIn("流式读取中断", err502.message)
+
+                # Healthy streaming response -> 200 LlmTestResult
+                drop_midstream[0] = False
+                st200, b200 = self._req(
+                    p, "POST", "/api/gateway/test", body={"served_name": "qwen3-8b"}
+                )
+                self.assertEqual(st200, 200)
+                res = LlmTestResult.model_validate_json(b200)
+                self.assertEqual(res.reply, "接口正常")
+            finally:
+                srv.stop()
+                app.gateway.stop()
+                if up is not None:
+                    up.close()
+
+    def test_update_idle_and_catalog_reload_error_todo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            runner = FakeRunner()
+            app, srv, _ = _build_app(base, runner=runner)
+            _seed_account(app, "a1@example.test")
+            from manager.contract import PresetDraft
+            pid = app.presets.create(
+                PresetDraft.model_validate(
+                    {
+                        "name": "测试",
+                        "idle_minutes": 30,
+                        "machines": [
+                            {"account": "a1@example.test", "gpu": "G4", "models": ["qwen3-8b-fp8"]}
+                        ],
+                    }
+                )
+            )
+            mid = app.deploy.start_preset(pid)[0]
+            assigned = _mk_assign("m-s-idle1", "G4")
+            app.deploy.apply_allocation_result(
+                mid,
+                AllocationResult(ok=True, assignment=assigned, assignments_after=(assigned,)),
+            )
+            srv.start()
+            try:
+                p = srv.bound_port
+                # Idle update succeeds (200)
+                st200, _ = self._req(p, "PUT", f"/api/machines/{mid}/idle", body={"idle_minutes": 60})
+                self.assertEqual(st200, 200)
+                self.assertEqual(app.deploy.get_record(mid).idle_minutes, 60)
+
+                # Corrupt models.json & reload -> keeps last valid models + adds catalog_error todo
+                app.config.catalog_path.write_text("{corrupt", encoding="utf-8")
+                st_cat, b_cat = self._req(p, "POST", "/api/catalog/reload", body={})
+                self.assertEqual(st_cat, 200)
+                cat_json = json.loads(b_cat)
+                self.assertIsNotNone(cat_json["error"])
+                self.assertGreater(len(cat_json["models"]), 0)
+
+                _, b_state = self._req(p, "GET", "/api/state")
+                state = StateView.model_validate_json(b_state)
+                self.assertTrue(any(t.kind == TodoKind.catalog_error for t in state.todo))
+            finally:
+                srv.stop()
+
+    def test_cli_entry_key_single_instance_and_port_in_use_exit_1(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg = _make_config(base, manager_port=0, gateway_port=0)
+
+            # 1. `python -m manager key` prints current key and exits 0.
+            out_key = io.StringIO()
+            rc_key = cli_main.main(["key"], config=cfg, stdout=out_key, install_signals=False)
+            self.assertEqual(rc_key, 0)
+            self.assertTrue(out_key.getvalue().strip().startswith("sk-colab-"))
+
+            # 2. `--print-url` starts once, writes pid file, blocks duplicate instance cleanly.
+            stop_ev = threading.Event()
+            out_srv = io.StringIO()
+            err_srv = io.StringIO()
+            started = threading.Event()
+
+            def _app_factory(c: Config) -> ManagerApp:
+                app, _, _ = _build_app(base / "run1", gateway_port=0)
+                return app
+
+            def _srv_factory(a: ManagerApp) -> ManagerServer:
+                srv = ManagerServer(a, host="127.0.0.1", port=0)
+                orig_start = srv.start
+
+                def _wrapped_start() -> None:
+                    orig_start()
+                    started.set()
+
+                srv.start = _wrapped_start  # type: ignore[method-assign]
+                return srv
+
+            t = threading.Thread(
+                target=cli_main.main,
+                args=(["--print-url"],),
+                kwargs={
+                    "config": cfg,
+                    "app_factory": _app_factory,
+                    "server_factory": _srv_factory,
+                    "stop_event": stop_ev,
+                    "stdout": out_srv,
+                    "stderr": err_srv,
+                    "install_signals": False,
+                },
+                daemon=True,
+            )
+            t.start()
+            self.assertTrue(started.wait(timeout=3.0), "manager server did not start")
+            self.assertTrue(cfg.pid_path.is_file())
+            self.assertEqual(int(cfg.pid_path.read_text().strip()), os.getpid())
+
+            # Second invocation sees flock held -> returns 0 immediately without starting a second server.
+            out_dup = io.StringIO()
+            called_second = []
+            dup_stop = threading.Event()
+            dup_stop.set()
+            rc_dup = cli_main.main(
+                ["--print-url"],
+                config=cfg,
+                app_factory=lambda _c: (called_second.append(1), _app_factory(_c))[1],
+                stop_event=dup_stop,
+                stdout=out_dup,
+                install_signals=False,
+            )
+            self.assertEqual(rc_dup, 0)
+            self.assertEqual(called_second, [])
+            self.assertIn("http://127.0.0.1:", out_dup.getvalue())
+
+            stop_ev.set()
+            t.join(timeout=3.0)
+            self.assertIn("http://127.0.0.1:", out_srv.getvalue())
+
+            # 3. Port in use on manager port -> exits 1 and prints port holder to stderr.
+            blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            blocker.bind(("127.0.0.1", 0))
+            blocker.listen(1)
+            busy_port = blocker.getsockname()[1]
+            try:
+                cfg_busy = _make_config(base / "busy", manager_port=busy_port, gateway_port=0)
+                err_busy = io.StringIO()
+                rc_busy = cli_main.main(
+                    [],
+                    config=cfg_busy,
+                    app_factory=lambda _c: _build_app(base / "busy_app", gateway_port=0)[0],
+                    server_factory=lambda a: ManagerServer(
+                        a,
+                        host="127.0.0.1",
+                        port=busy_port,
+                        port_holder_fn=lambda p, **_kw: PortHolder(
+                            pid=4321, cmdline="python old.py", description="pid 4321 python old.py"
+                        ),
+                    ),
+                    stderr=err_busy,
+                    install_signals=False,
+                )
+                self.assertEqual(rc_busy, 1)
+                self.assertIn("pid 4321 python old.py", err_busy.getvalue())
+            finally:
+                blocker.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

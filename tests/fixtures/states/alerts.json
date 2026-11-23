@@ -1,0 +1,429 @@
+{
+  "catalog": {
+    "path": "models.json",
+    "error": null,
+    "gpus": [
+      {
+        "id": "G4",
+        "vram_gib": 96.0,
+        "disk_gib": 235.0,
+        "disk_estimated": true
+      },
+      {
+        "id": "A100",
+        "vram_gib": 40.0,
+        "disk_gib": 166.0,
+        "disk_estimated": true
+      },
+      {
+        "id": "L4",
+        "vram_gib": 24.0,
+        "disk_gib": 166.0,
+        "disk_estimated": true
+      },
+      {
+        "id": "T4",
+        "vram_gib": 15.0,
+        "disk_gib": 78.0,
+        "disk_estimated": true
+      },
+      {
+        "id": "H100",
+        "vram_gib": 80.0,
+        "disk_gib": 166.0,
+        "disk_estimated": true
+      }
+    ],
+    "models": [
+      {
+        "id": "qwen3.8-27b-uc-1m",
+        "name": "Qwen3.8-27B 无审查版",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3.8-27b",
+        "route_prefix": "/v1",
+        "vram_gib": 65.0,
+        "disk_gib": 31.0,
+        "note": "1M 上下文"
+      },
+      {
+        "id": "qwen3.8-27b-official-1m",
+        "name": "Qwen3.8-27B 官方版",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3.8-27b-official",
+        "route_prefix": "/v1",
+        "vram_gib": 65.0,
+        "disk_gib": 31.0,
+        "note": "1M 上下文"
+      },
+      {
+        "id": "qwen3-8b-fp8",
+        "name": "Qwen3-8B FP8",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3-8b",
+        "route_prefix": "/v1",
+        "vram_gib": 18.0,
+        "disk_gib": 10.0,
+        "note": "官方 FP8 小模型"
+      }
+    ],
+    "max_machines_per_account": 1
+  },
+  "accounts": [
+    {
+      "email_masked": "a1***@example.test",
+      "email": "acct1@example.test",
+      "auth": "ok",
+      "balance": 167.46,
+      "rate_hourly": 8.71,
+      "hours_left": 19.2,
+      "threshold": 20.0,
+      "action": "remind",
+      "below_threshold": false,
+      "gpus": [
+        {
+          "id": "G4",
+          "eligible": true,
+          "vram_gib": 96.0
+        },
+        {
+          "id": "A100",
+          "eligible": true,
+          "vram_gib": 40.0
+        },
+        {
+          "id": "L4",
+          "eligible": true,
+          "vram_gib": 24.0
+        },
+        {
+          "id": "T4",
+          "eligible": true,
+          "vram_gib": 15.0
+        },
+        {
+          "id": "H100",
+          "eligible": false,
+          "vram_gib": 80.0
+        }
+      ],
+      "machines_count": 1,
+      "deletable": false,
+      "delete_reason": "有运行中的机器，先释放"
+    },
+    {
+      "email_masked": "a2***@example.test",
+      "email": "acct2@example.test",
+      "auth": "ok",
+      "balance": 52.1,
+      "rate_hourly": 8.71,
+      "hours_left": 6.0,
+      "threshold": 10.0,
+      "action": "release",
+      "below_threshold": false,
+      "gpus": [
+        {
+          "id": "G4",
+          "eligible": true,
+          "vram_gib": 96.0
+        },
+        {
+          "id": "L4",
+          "eligible": true,
+          "vram_gib": 24.0
+        },
+        {
+          "id": "T4",
+          "eligible": true,
+          "vram_gib": 15.0
+        },
+        {
+          "id": "A100",
+          "eligible": false,
+          "vram_gib": 40.0
+        },
+        {
+          "id": "H100",
+          "eligible": false,
+          "vram_gib": 80.0
+        }
+      ],
+      "machines_count": 1,
+      "deletable": false,
+      "delete_reason": "有运行中的机器，先释放"
+    }
+  ],
+  "presets": [
+    {
+      "id": "p1",
+      "name": "日常对话",
+      "idle_minutes": 30,
+      "status": "attention",
+      "machines": [
+        {
+          "index": 0,
+          "account": "acct1@example.test",
+          "gpu": "G4",
+          "models": [
+            "qwen3.8-27b-uc-1m",
+            "qwen3-8b-fp8"
+          ],
+          "machine_id": "p1-m1"
+        }
+      ],
+      "fit": {
+        "ok": true,
+        "reasons": [],
+        "machines": [
+          {
+            "ok": true,
+            "vram": {
+              "need": 83.0,
+              "have": 96.0
+            },
+            "disk": {
+              "need": 53.0,
+              "have": 235.0,
+              "estimated": true
+            },
+            "reasons": []
+          }
+        ]
+      },
+      "deploy": {
+        "allowed": false,
+        "reason": "所有机器都在运行中",
+        "starts": []
+      },
+      "edit": {
+        "allowed": false,
+        "reason": "有未结束的机器，先停止"
+      }
+    }
+  ],
+  "machines": [
+    {
+      "id": "p1-m1",
+      "preset_id": "p1",
+      "preset_name": "日常对话",
+      "index": 0,
+      "account": "acct1@example.test",
+      "gpu": "G4",
+      "session_name": "cm-p1-m1-a1b2c3d4",
+      "phase": "running",
+      "alert": {
+        "kind": "forward_reconnecting",
+        "message": "SSH 主连接断开，正在核实会话并重连转发"
+      },
+      "allocating": null,
+      "steps": [],
+      "instances": [
+        {
+          "entry_id": "qwen3.8-27b-uc-1m",
+          "name": "Qwen3.8-27B 无审查版",
+          "kind": "llm",
+          "served_name": "qwen3.8-27b",
+          "state": "ready",
+          "progress": null,
+          "error": null
+        },
+        {
+          "entry_id": "qwen3-8b-fp8",
+          "name": "Qwen3-8B FP8",
+          "kind": "llm",
+          "served_name": "qwen3-8b",
+          "state": "ready",
+          "progress": null,
+          "error": null
+        }
+      ],
+      "resources": {
+        "vram_used_gib": 82.4,
+        "vram_total_gib": 96.0,
+        "ram_used_gib": 41.2,
+        "ram_total_gib": 180.0,
+        "disk_used_gib": 56.8,
+        "disk_total_gib": 235.0,
+        "at": 1795420795.0
+      },
+      "idle": {
+        "minutes": 30,
+        "idle_seconds": 720.0,
+        "release_at": 1795421880.0,
+        "busy": false
+      },
+      "started_at": 1795414680.0,
+      "data_at": 1795420795.0,
+      "spend": {
+        "value": 14.81,
+        "includes_others": false,
+        "final": false
+      },
+      "failure": null,
+      "release_error": null,
+      "ended": null
+    },
+    {
+      "id": "p2-m1",
+      "preset_id": "p1",
+      "preset_name": "日常对话",
+      "index": 0,
+      "account": "acct2@example.test",
+      "gpu": "G4",
+      "session_name": "cm-p1-m1-a1b2c3d4",
+      "phase": "running",
+      "alert": {
+        "kind": "task_lost",
+        "message": "VM 代理心跳超时超过 90 秒，不自动重拉，请停止并释放"
+      },
+      "allocating": null,
+      "steps": [],
+      "instances": [
+        {
+          "entry_id": "qwen3.8-27b-uc-1m",
+          "name": "Qwen3.8-27B 无审查版",
+          "kind": "llm",
+          "served_name": "qwen3.8-27b",
+          "state": "ready",
+          "progress": null,
+          "error": null
+        },
+        {
+          "entry_id": "qwen3-8b-fp8",
+          "name": "Qwen3-8B FP8",
+          "kind": "llm",
+          "served_name": "qwen3-8b",
+          "state": "ready",
+          "progress": null,
+          "error": null
+        }
+      ],
+      "resources": {
+        "vram_used_gib": 82.4,
+        "vram_total_gib": 96.0,
+        "ram_used_gib": 41.2,
+        "ram_total_gib": 180.0,
+        "disk_used_gib": 56.8,
+        "disk_total_gib": 235.0,
+        "at": 1795420795.0
+      },
+      "idle": {
+        "minutes": 30,
+        "idle_seconds": 720.0,
+        "release_at": 1795421880.0,
+        "busy": false
+      },
+      "started_at": 1795414680.0,
+      "data_at": 1795420795.0,
+      "spend": {
+        "value": 14.81,
+        "includes_others": false,
+        "final": false
+      },
+      "failure": null,
+      "release_error": null,
+      "ended": null
+    },
+    {
+      "id": "p3-m1",
+      "preset_id": "p1",
+      "preset_name": "日常对话",
+      "index": 0,
+      "account": "acct2@example.test",
+      "gpu": "G4",
+      "session_name": "cm-p1-m1-a1b2c3d4",
+      "phase": "running",
+      "alert": {
+        "kind": "vm_unreachable",
+        "message": "探测 VM 状态暂时失败，稍后重试"
+      },
+      "allocating": null,
+      "steps": [],
+      "instances": [
+        {
+          "entry_id": "qwen3.8-27b-uc-1m",
+          "name": "Qwen3.8-27B 无审查版",
+          "kind": "llm",
+          "served_name": "qwen3.8-27b",
+          "state": "ready",
+          "progress": null,
+          "error": null
+        },
+        {
+          "entry_id": "qwen3-8b-fp8",
+          "name": "Qwen3-8B FP8",
+          "kind": "llm",
+          "served_name": "qwen3-8b",
+          "state": "ready",
+          "progress": null,
+          "error": null
+        }
+      ],
+      "resources": {
+        "vram_used_gib": 82.4,
+        "vram_total_gib": 96.0,
+        "ram_used_gib": 41.2,
+        "ram_total_gib": 180.0,
+        "disk_used_gib": 56.8,
+        "disk_total_gib": 235.0,
+        "at": 1795420795.0
+      },
+      "idle": {
+        "minutes": 30,
+        "idle_seconds": 720.0,
+        "release_at": 1795421880.0,
+        "busy": false
+      },
+      "started_at": 1795414680.0,
+      "data_at": 1795420795.0,
+      "spend": {
+        "value": 14.81,
+        "includes_others": false,
+        "final": false
+      },
+      "failure": null,
+      "release_error": null,
+      "ended": null
+    }
+  ],
+  "gateway": {
+    "lan_url": "http://192.0.2.20:8000",
+    "local_url": "http://127.0.0.1:8000",
+    "key_masked": "sk-colab-••••••••••••••••3f9a",
+    "base_urls": {
+      "llm": "http://192.0.2.20:8000/v1",
+      "image": "http://192.0.2.20:8000/image",
+      "video": "http://192.0.2.20:8000/video"
+    },
+    "routes": [
+      {
+        "prefix": "/v1",
+        "served_name": "qwen3.8-27b",
+        "kind": "llm",
+        "machine_id": "p1-m1",
+        "machine_label": "机器 1 · G4 · a1***",
+        "state": "reconnecting",
+        "detail": null
+      },
+      {
+        "prefix": "/v1",
+        "served_name": "qwen3-8b",
+        "kind": "llm",
+        "machine_id": "p2-m1",
+        "machine_label": "机器 2 · G4 · a2***",
+        "state": "available",
+        "detail": null
+      }
+    ]
+  },
+  "unmanaged": [],
+  "todo": [
+    {
+      "kind": "task_lost",
+      "message": "机器 2 任务丢失（心跳过期 >90s），请停止并释放",
+      "anchor": "#m-p2-m1"
+    }
+  ]
+}

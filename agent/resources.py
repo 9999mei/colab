@@ -1,0 +1,160 @@
+"""Whole-machine resource sampling (GPU VRAM, RAM, disk) and preflight checks (stdlib only)."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from agent.plan import MachinePlan
+
+
+def parse_nvidia_smi(output: str) -> tuple[float, float]:
+    """Parse `nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits`.
+
+    Returns (vram_used_gib, vram_total_gib).
+    """
+    used_mib = 0.0
+    total_mib = 0.0
+    found = False
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            raise ValueError(f"unexpected nvidia-smi line: {line!r}")
+        used_mib += float(parts[0])
+        total_mib += float(parts[1])
+        found = True
+    if not found:
+        raise ValueError("empty nvidia-smi output")
+    return round(used_mib / 1024.0, 2), round(total_mib / 1024.0, 2)
+
+
+def parse_meminfo(text: str) -> tuple[float, float]:
+    """Parse /proc/meminfo and return (ram_used_gib, ram_total_gib)."""
+    values_kib: dict[str, float] = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        tokens = rest.strip().split()
+        if not tokens:
+            continue
+        try:
+            values_kib[key.strip()] = float(tokens[0])
+        except ValueError:
+            continue
+    if "MemTotal" not in values_kib:
+        raise ValueError("MemTotal missing from /proc/meminfo")
+    total_kib = values_kib["MemTotal"]
+    avail_kib = values_kib.get("MemAvailable", values_kib.get("MemFree", 0.0))
+    used_kib = max(0.0, total_kib - avail_kib)
+    return round(used_kib / (1024.0 * 1024.0), 2), round(total_kib / (1024.0 * 1024.0), 2)
+
+
+def sample_disk(path: str | Path = "/content") -> tuple[float, float, float]:
+    """Return (disk_used_gib, disk_total_gib, disk_free_gib) for path."""
+    usage = shutil.disk_usage(path)
+    gib = float(1024**3)
+    return (
+        round(usage.used / gib, 2),
+        round(usage.total / gib, 2),
+        round(usage.free / gib, 2),
+    )
+
+
+def query_nvidia_smi() -> tuple[float, float]:
+    proc = subprocess.run(
+        [
+            "nvidia-smi",
+            "--query-gpu=memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    return parse_nvidia_smi(proc.stdout)
+
+
+def sample_resources(
+    *,
+    vram_fn: Callable[[], tuple[float, float]] = query_nvidia_smi,
+    meminfo_path: str | Path = "/proc/meminfo",
+    disk_path: str | Path = "/content",
+    clock_fn: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    vram_used, vram_total = vram_fn()
+    ram_used, ram_total = parse_meminfo(Path(meminfo_path).read_text(encoding="utf-8"))
+    disk_used, disk_total, _ = sample_disk(disk_path)
+    return {
+        "vram_used_gib": vram_used,
+        "vram_total_gib": vram_total,
+        "ram_used_gib": ram_used,
+        "ram_total_gib": ram_total,
+        "disk_used_gib": disk_used,
+        "disk_total_gib": disk_total,
+        "at": float(clock_fn()),
+    }
+
+
+def check_preflight(
+    plan: MachinePlan,
+    *,
+    disk_free_gib: float,
+    vram_total_gib: float | None = None,
+) -> str | None:
+    """Verify actual VM disk free space and GPU total VRAM before installing engines.
+
+    Returns a deterministic error message on failure, or None when checks pass.
+    CPU plans skip the GPU VRAM check.
+    """
+    if disk_free_gib < plan.disk_need_gib:
+        return (
+            f"磁盘可用空间不足：当前剩余 {disk_free_gib:.1f} GiB，"
+            f"方案需要 {plan.disk_need_gib:.1f} GiB"
+        )
+    if plan.is_cpu:
+        return None
+    if vram_total_gib is None:
+        return f"无法获取 GPU 显存总量（方案要求 {plan.gpu.id} {plan.gpu.vram_gib:.1f} GiB）"
+    if vram_total_gib < plan.gpu.vram_gib:
+        return (
+            f"GPU 显存总量不足：实测 {vram_total_gib:.1f} GiB，"
+            f"方案要求 {plan.gpu.id} ({plan.gpu.vram_gib:.1f} GiB)"
+        )
+    return None
+
+
+def run_preflight(
+    plan: MachinePlan,
+    *,
+    disk_fn: Callable[[], tuple[float, float, float]],
+    vram_fn: Callable[[], tuple[float, float]],
+) -> str | None:
+    """Execute disk preflight first, then GPU VRAM preflight (skipped on CPU plans).
+
+    Any probe failure (e.g. missing nvidia-smi on a GPU plan) is converted into a
+    deterministic failure message instead of crashing the agent.
+    """
+    try:
+        _, _, disk_free_gib = disk_fn()
+    except Exception as exc:  # noqa: BLE001
+        return f"无法检查磁盘可用空间：{exc}"
+
+    disk_err = check_preflight(plan, disk_free_gib=disk_free_gib, vram_total_gib=plan.gpu.vram_gib)
+    if disk_err is not None:
+        return disk_err
+    if plan.is_cpu:
+        return None
+
+    try:
+        _, vram_total_gib = vram_fn()
+    except Exception as exc:  # noqa: BLE001
+        return f"无法获取 GPU 显存信息（nvidia-smi 失败）：{exc}"
+    return check_preflight(plan, disk_free_gib=disk_free_gib, vram_total_gib=vram_total_gib)

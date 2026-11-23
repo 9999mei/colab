@@ -1,0 +1,200 @@
+"""Unit tests for VM resource parsing (nvidia-smi, /proc/meminfo) and preflight checks."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from agent.main import run_agent
+from agent.plan import parse_plan
+from agent.resources import check_preflight, parse_meminfo, parse_nvidia_smi, run_preflight
+from manager.catalog import load_catalog
+from manager.placement import instance_plan
+from tests.fixtures.catalog import REAL_CATALOG_PATH
+from tests.fixtures.fakes import FakeClock
+
+
+class TestAgentResources(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.catalog = load_catalog(REAL_CATALOG_PATH)
+
+    def _plan(self):
+        return parse_plan(
+            instance_plan(
+                machine_id="p1-m1",
+                deployment_id="dep1",
+                gpu=self.catalog.gpus["G4"],
+                entries=[self.catalog.models["qwen3.8-27b-uc-1m"]],
+                engines=self.catalog.engines,
+                idle_minutes=30,
+            )
+        )
+
+    def test_parse_nvidia_smi_and_meminfo(self) -> None:
+        used, total = parse_nvidia_smi("86630, 98304\n")
+        self.assertAlmostEqual(used, 84.6, places=1)
+        self.assertAlmostEqual(total, 96.0, places=1)
+
+        meminfo = (
+            "MemTotal:       188743680 kB\n"
+            "MemFree:         20000000 kB\n"
+            "MemAvailable:   146800640 kB\n"
+        )
+        ram_used, ram_total = parse_meminfo(meminfo)
+        self.assertAlmostEqual(ram_total, 180.0, places=1)
+        self.assertAlmostEqual(ram_used, 40.0, places=1)
+
+    def test_preflight_passes_when_disk_and_vram_sufficient(self) -> None:
+        plan = self._plan()
+        self.assertIsNone(check_preflight(plan, disk_free_gib=120.0, vram_total_gib=96.0))
+
+    def test_preflight_deterministic_failure_on_low_disk_or_vram(self) -> None:
+        plan = self._plan()
+        # Plan disk_need_gib = 12 + 31 = 43 GiB
+        err_disk = check_preflight(plan, disk_free_gib=30.0, vram_total_gib=96.0)
+        self.assertIsNotNone(err_disk)
+        self.assertIn("磁盘", err_disk)
+
+        err_vram = check_preflight(plan, disk_free_gib=120.0, vram_total_gib=15.0)
+        self.assertIsNotNone(err_vram)
+        self.assertIn("显存", err_vram)
+
+    def test_run_preflight_cpu_skips_vram_and_wraps_nvidia_smi_error(self) -> None:
+        raw_cpu = instance_plan(
+            machine_id="cpu-m1",
+            deployment_id="dep-cpu",
+            gpu=self.catalog.gpus["G4"],
+            entries=[self.catalog.models["qwen3-8b-fp8"]],
+            engines=self.catalog.engines,
+            idle_minutes=15,
+        )
+        raw_cpu["gpu"] = {"id": "CPU", "vram_gib": 0}
+        cpu_plan = parse_plan(raw_cpu)
+        self.assertTrue(cpu_plan.is_cpu)
+
+        def broken_nvidia_smi():
+            raise FileNotFoundError("nvidia-smi not found")
+
+        # 1. CPU plan skips nvidia-smi completely when disk is sufficient.
+        self.assertIsNone(
+            run_preflight(
+                cpu_plan,
+                disk_fn=lambda: (10.0, 100.0, 90.0),
+                vram_fn=broken_nvidia_smi,
+            )
+        )
+
+        # 2. Disk is checked before nvidia-smi (e.g. R1-7 oversized disk on CPU VM).
+        gpu_plan = self._plan()
+        err_disk_first = run_preflight(
+            gpu_plan,
+            disk_fn=lambda: (90.0, 100.0, 10.0),
+            vram_fn=broken_nvidia_smi,
+        )
+        self.assertIsNotNone(err_disk_first)
+        self.assertIn("磁盘", err_disk_first or "")
+
+        # 3. On GPU plan with enough disk, nvidia-smi error becomes deterministic failure (no crash).
+        err_smi = run_preflight(
+            gpu_plan,
+            disk_fn=lambda: (10.0, 200.0, 190.0),
+            vram_fn=broken_nvidia_smi,
+        )
+        self.assertIsNotNone(err_smi)
+        self.assertIn("nvidia-smi", err_smi or "")
+
+        # 4. End-to-end run_agent records deterministic=True in status.json instead of crashing.
+        with tempfile.TemporaryDirectory() as td:
+            agent_dir = Path(td)
+            plan_p = agent_dir / "plan.json"
+            raw_gpu = instance_plan(
+                machine_id="p1-m1",
+                deployment_id="dep-gpu",
+                gpu=self.catalog.gpus["G4"],
+                entries=[self.catalog.models["qwen3-8b-fp8"]],
+                engines=self.catalog.engines,
+                idle_minutes=15,
+            )
+            plan_p.write_text(json.dumps(raw_gpu), encoding="utf-8")
+            stop = threading.Event()
+            clock = FakeClock()
+
+            def stop_on_sleep(_dt: float) -> None:
+                stop.set()
+
+            rc = run_agent(
+                plan_p,
+                agent_dir=agent_dir,
+                disk_fn=lambda: (10.0, 200.0, 190.0),
+                vram_fn=broken_nvidia_smi,
+                resources_fn=lambda: {
+                    "vram_used_gib": 0.0, "vram_total_gib": 0.0,
+                    "ram_used_gib": 1.0, "ram_total_gib": 16.0,
+                    "disk_used_gib": 10.0, "disk_total_gib": 200.0, "at": clock.now(),
+                },
+                clock_fn=clock.now,
+                sleep_fn=stop_on_sleep,
+                stop_event=stop,
+                heartbeat_interval_s=0.01,
+            )
+            self.assertEqual(rc, 1)
+            st = json.loads((agent_dir / "status.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["phase"], "failed")
+            self.assertTrue(st["deterministic"])
+            self.assertIn("nvidia-smi", st["error"])
+
+    def test_run_agent_joins_heartbeat_thread_before_returning(self) -> None:
+        """Regression B-1: hb_thread must exit before run_agent returns so temp dirs never race."""
+        for _ in range(5):
+            with tempfile.TemporaryDirectory() as td:
+                agent_dir = Path(td)
+                plan_p = agent_dir / "plan.json"
+                raw_gpu = instance_plan(
+                    machine_id="p1-m1",
+                    deployment_id="dep-join",
+                    gpu=self.catalog.gpus["G4"],
+                    entries=[self.catalog.models["qwen3-8b-fp8"]],
+                    engines=self.catalog.engines,
+                    idle_minutes=15,
+                )
+                plan_p.write_text(json.dumps(raw_gpu), encoding="utf-8")
+                stop = threading.Event()
+                clock = FakeClock()
+                hb_entered = threading.Event()
+
+                def slow_resources() -> dict[str, float]:
+                    hb_entered.set()
+                    time.sleep(0.05)
+                    return {
+                        "vram_used_gib": 0.0, "vram_total_gib": 0.0,
+                        "ram_used_gib": 1.0, "ram_total_gib": 16.0,
+                        "disk_used_gib": 10.0, "disk_total_gib": 200.0, "at": clock.now(),
+                    }
+
+                def stop_on_sleep(_dt: float) -> None:
+                    hb_entered.wait(timeout=1.0)
+                    stop.set()
+
+                rc = run_agent(
+                    plan_p,
+                    agent_dir=agent_dir,
+                    disk_fn=lambda: (10.0, 200.0, 190.0),
+                    vram_fn=lambda: (_ for _ in ()).throw(FileNotFoundError("no smi")),
+                    resources_fn=slow_resources,
+                    clock_fn=clock.now,
+                    sleep_fn=stop_on_sleep,
+                    stop_event=stop,
+                    heartbeat_interval_s=0.01,
+                )
+                self.assertEqual(rc, 1)
+                alive_hb = [t for t in threading.enumerate() if t.name == "agent-heartbeat" and t.is_alive()]
+                self.assertEqual(alive_hb, [], "agent-heartbeat thread still alive after run_agent returned!")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,181 @@
+"""Shared helpers for real Colab verification chains (R0-R3; NOT run by scripts/gate.py)."""
+
+from __future__ import annotations
+
+import shutil
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+from manager import colab_lib
+from manager.accounts import AccountManager, mask_email
+from manager.app import ManagerApp
+from manager.catalog import CatalogStore
+from manager.colab_lib import CcuSnapshot, ServerAssignment
+from manager.config import Config
+from manager.deploy import DeployManager
+from manager.gateway import GatewayKeyStore, GatewayServer
+from manager.monitor import Monitor
+from manager.oauth import OAuthManager, write_credentials_atomic
+from manager.presets import PresetManager
+from manager.server import ManagerServer
+from manager.ssh_link import SshLink
+from manager.store import JsonStore
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+REAL_TMP_BASE = PROJECT_ROOT / ".pp" / "tmp" / "real-test"
+
+
+@contextmanager
+def isolated_real_dir(name: str) -> Iterator[Path]:
+    """Create a fresh isolated directory under .pp/tmp/real-test/<name> and clean it up on exit."""
+    REAL_TMP_BASE.mkdir(parents=True, exist_ok=True)
+    # Keep path short so Unix forward sockets stay well under 100 bytes.
+    run_dir = REAL_TMP_BASE / name
+    if run_dir.exists():
+        shutil.rmtree(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        yield run_dir
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def make_isolated_config(run_dir: Path, *, manager_port: int = 0, gateway_port: int = 0) -> Config:
+    base = Config.from_env(project_root=PROJECT_ROOT)
+    return Config(
+        project_root=PROJECT_ROOT,
+        catalog_path=PROJECT_ROOT / "models.json",
+        config_dir=run_dir / "cfg",
+        cache_dir=run_dir / "c",
+        colab_bin=base.colab_bin,
+        ssh_bin=base.ssh_bin,
+        ss_bin=base.ss_bin,
+        notify_bin=None,  # Avoid noisy desktop popups during automated real tests.
+        manager_port=manager_port,
+        gateway_port=gateway_port,
+    )
+
+
+def seed_keyring_account(cfg: Config) -> tuple[str, Path]:
+    """Export real keyring credentials into isolated cfg and return (email, cred_path)."""
+    store = JsonStore(cfg.state_path)
+    accounts = AccountManager(cfg, store, OAuthManager())
+    email = accounts.import_keyring_once()
+    if not email:
+        raise RuntimeError("No real Colab keyring credentials available; run `colab` auth first.")
+    return email, cfg.account_cred_path(email)
+
+
+def build_real_app(
+    cfg: Config,
+    *,
+    gateway_host: str = "127.0.0.1",
+    spawn_workers: bool = False,
+    async_stop: bool = False,
+    notifications: list[tuple[str, str]] | None = None,
+) -> tuple[ManagerApp, ManagerServer]:
+    cat_store = CatalogStore(cfg.catalog_path)
+    cat_store.reload()
+    store = JsonStore(cfg.state_path)
+    oauth = OAuthManager()
+    accounts = AccountManager(cfg, store, oauth)
+    presets = PresetManager(store)
+    ssh = SshLink()
+    notifs = notifications if notifications is not None else []
+    deploy = DeployManager(
+        config=cfg,
+        store=store,
+        catalog_store=cat_store,
+        accounts=accounts,
+        presets=presets,
+        ssh=ssh,
+        on_notify=lambda t, b: notifs.append((t, b)),
+        spawn_workers=spawn_workers,
+    )
+    key_store = GatewayKeyStore(cfg.gateway_key_path)
+    gateway = GatewayServer(
+        host=gateway_host,
+        port=cfg.gateway_port,
+        key_store=key_store,
+        routes_fn=deploy.routes,
+        catalog_store=cat_store,
+        max_body=cfg.gateway_max_body,
+        ss_bin=cfg.ss_bin,
+    )
+    monitor = Monitor(
+        config=cfg,
+        accounts=accounts,
+        deploy=deploy,
+        ssh=ssh,
+        notify_fn=lambda t, b: notifs.append((t, b)),
+        async_release=async_stop,
+    )
+    app = ManagerApp(
+        config=cfg,
+        catalog_store=cat_store,
+        store=store,
+        oauth=oauth,
+        accounts=accounts,
+        presets=presets,
+        deploy=deploy,
+        key_store=key_store,
+        ssh=ssh,
+        gateway=gateway,
+        monitor=monitor,
+        async_stop=async_stop,
+    )
+    srv = ManagerServer(app, host="127.0.0.1", port=cfg.manager_port)
+    return app, srv
+
+
+def cleanup_all_assignments(cred_path: Path, *, label: str = "cleanup") -> list[ServerAssignment]:
+    """Unassign every active server assignment on this account and verify list is empty."""
+    remaining: list[ServerAssignment] = []
+    for attempt in range(1, 7):
+        try:
+            current = colab_lib.list_assignments(cred_path)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[{label}] attempt {attempt} list_assignments error: {exc}", flush=True)
+            time.sleep(3.0)
+            continue
+        if not current:
+            return []
+        for a in current:
+            print(f"[{label}] unassigning {a.endpoint} ({a.accelerator})...", flush=True)
+            try:
+                colab_lib.unassign(cred_path, a.endpoint)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[{label}] unassign({a.endpoint}) error: {exc}", flush=True)
+        time.sleep(2.0)
+        remaining = colab_lib.list_assignments(cred_path)
+        if not remaining:
+            return []
+    return remaining
+
+
+def format_ccu(snap: CcuSnapshot) -> str:
+    return (
+        f"balance={snap.balance:.4f} rate={snap.rate_hourly:.4f}/h "
+        f"assignments={snap.assignments_count} "
+        f"eligible={list(snap.eligible_gpus)} ineligible={list(snap.ineligible_gpus)}"
+    )
+
+
+def safe_account_label(email: str) -> str:
+    return mask_email(email)
+
+
+__all__ = [
+    "PROJECT_ROOT",
+    "REAL_TMP_BASE",
+    "build_real_app",
+    "cleanup_all_assignments",
+    "format_ccu",
+    "isolated_real_dir",
+    "make_isolated_config",
+    "safe_account_label",
+    "seed_keyring_account",
+    "write_credentials_atomic",
+]

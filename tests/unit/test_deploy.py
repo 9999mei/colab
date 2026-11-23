@@ -1,0 +1,984 @@
+"""Unit tests for manager/deploy.py, manager/allocation.py, and manager/routes.py (15 tests)."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from typing import Any
+
+from manager import allocation
+from manager.accounts import AccountManager
+from manager.catalog import CatalogStore
+from manager.colab_lib import CcuSnapshot, ServerAssignment
+from manager.contract import (
+    ApiError,
+    AuthStatus,
+    ErrorCode,
+    InstanceState,
+    LogSource,
+    MachineAlert,
+    MachinePhase,
+    ModelKind,
+    PresetDraft,
+    PresetMachineDraft,
+    RouteState,
+)
+from manager.deploy import DeployManager, HEARTBEAT_STALE_S
+from manager.oauth import OAuthManager
+from manager.presets import PresetManager
+from manager.ssh_link import SshLink
+from manager.store import JsonStore
+from manager.vm import VmStatus
+from tests.fixtures.catalog import write_catalog_copy
+from tests.fixtures.fakes import CommandResult, FakeClock, FakeRunner, make_test_config
+
+
+class _FakePopen:
+    def __init__(self, rc: int = 0, out: str = "", pid: int = 50001, block_on: threading.Event | None = None):
+        self.returncode: int | None = None if block_on else rc
+        self._final_rc = rc
+        self._out = out
+        self.pid = pid
+        self._block = block_on
+        self.terminated = False
+
+    def poll(self) -> int | None:
+        if self._block is not None and not self._block.is_set() and not self.terminated:
+            return None
+        if self.returncode is None:
+            self.returncode = -15 if self.terminated else self._final_rc
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        self.terminated = True
+
+    def communicate(self, timeout=None):
+        if self.returncode is None:
+            self.returncode = -15 if self.terminated else self._final_rc
+        return self._out, ""
+
+
+class _Env:
+    """Reusable isolated harness wiring real AccountManager, PresetManager, CatalogStore, DeployManager."""
+
+    def __init__(
+        self,
+        td: Path,
+        *,
+        list_fn=None,
+        adopt_fn=None,
+        get_local_fn=None,
+        popen_fn=None,
+        ssh_runner=None,
+        spawn_workers: bool = False,
+        catalog_mutate=None,
+    ) -> None:
+        self.td = td
+        self.cfg = make_test_config(td)
+        self.cat_path = write_catalog_copy(td / "models.json", mutate=catalog_mutate)
+        self.cat_store = CatalogStore(self.cat_path)
+        self.cat_store.reload()
+        self.store = JsonStore(self.cfg.state_path, dict)
+        self.clock = FakeClock(start=1_700_000_000.0)
+        self.oauth = OAuthManager(clock_fn=self.clock.monotonic)
+        self.accounts = AccountManager(self.cfg, self.store, self.oauth, clock_fn=self.clock.now)
+        self.presets = PresetManager(self.store)
+        self.ssh_runner = ssh_runner or FakeRunner()
+        self.ssh = SshLink(self.ssh_runner)
+        self.adopted: list[tuple[str, str]] = []
+        self.notified: list[tuple[str, str]] = []
+        self.popen_calls: list[list[str]] = []
+
+        def _default_adopt(sp: Path, name: str, assign: ServerAssignment) -> None:
+            self.adopted.append((name, assign.endpoint))
+
+        def _default_popen(argv, **_kw):
+            self.popen_calls.append(list(argv))
+            return _FakePopen(rc=0)
+
+        self.deploy = DeployManager(
+            config=self.cfg,
+            store=self.store,
+            catalog_store=self.cat_store,
+            accounts=self.accounts,
+            presets=self.presets,
+            ssh=self.ssh,
+            clock_fn=self.clock.now,
+            list_fn=list_fn or (lambda _p: []),
+            adopt_fn=adopt_fn or _default_adopt,
+            get_local_fn=get_local_fn or (lambda _p, _n: None),
+            remove_local_fn=lambda _p, _n: None,
+            unassign_fn=lambda _p, _ep: None,
+            popen_fn=popen_fn or _default_popen,
+            verify_identity_fn=lambda _s, _n, _m: True,
+            on_notify=lambda t, b: self.notified.append((t, b)),
+            spawn_workers=spawn_workers,
+        )
+
+    def add_ready_account(
+        self,
+        email: str,
+        *,
+        balance: float = 100.0,
+        gpus: tuple[str, ...] = ("G4", "L4", "T4"),
+        assignments: list[ServerAssignment] | None = None,
+    ) -> None:
+        cred = self.cfg.account_cred_path(email)
+        cred.parent.mkdir(parents=True, exist_ok=True)
+        cred.write_text('{"type": "authorized_user"}', encoding="utf-8")
+        self.store.update(
+            lambda d: d.setdefault("accounts", {}).__setitem__(
+                email, {"email": email, "threshold": 10.0, "action": "remind"}
+            )
+        )
+        self.accounts.record_facts(
+            email,
+            ccu=CcuSnapshot(balance, 0.0, len(assignments or []), gpus, ()),
+            assignments=assignments or [],
+        )
+
+
+def _vm_status(dep_id: str, entry_id: str, *, updated_at: float, phase: str = "ready", state: str = "ready") -> VmStatus:
+    return VmStatus(
+        deployment_id=dep_id,
+        updated_at=updated_at,
+        phase=phase,
+        steps=({"key": "install:vllm", "state": "done", "progress": None},),
+        instances=(
+            {
+                "entry_id": entry_id,
+                "port": 8001,
+                "state": state,
+                "error": None,
+                "busy": False,
+                "activity": "idle",
+                "view": {},
+            },
+        ),
+        resources=None,
+        idle={"minutes": 30, "idle_seconds": 0.0, "kind": None, "since": None},
+        error=None,
+        deterministic=False,
+        release_reason=None,
+        release_error=None,
+    )
+
+
+class TestDeploy(unittest.TestCase):
+    def test_concurrent_deploy_same_model_only_one_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td))
+            env.add_ready_account("a1@example.test")
+            env.add_ready_account("a2@example.test")
+            p1 = env.presets.create(
+                PresetDraft(
+                    name="预设1",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            p2 = env.presets.create(
+                PresetDraft(
+                    name="预设2",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a2@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            barrier = threading.Barrier(2)
+            results: list[Any] = []
+
+            def run(pid: str) -> None:
+                barrier.wait()
+                try:
+                    results.append(("ok", env.deploy.start_preset(pid)))
+                except ApiError as exc:
+                    results.append(("err", exc.code))
+
+            t1 = threading.Thread(target=run, args=(p1,))
+            t2 = threading.Thread(target=run, args=(p2,))
+            t1.start(); t2.start(); t1.join(); t2.join()
+
+            oks = [r for r in results if r[0] == "ok"]
+            errs = [r for r in results if r[0] == "err"]
+            self.assertEqual(len(oks), 1)
+            self.assertEqual(errs, [("err", ErrorCode.deploy_refused)])
+
+    def test_concurrent_deploy_same_account_limit_1_only_one_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(
+                Path(td),
+                catalog_mutate=lambda d: d["platform"].__setitem__("max_machines_per_account", 1),
+            )
+            env.add_ready_account("a1@example.test")
+            p1 = env.presets.create(
+                PresetDraft(
+                    name="预设A",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3.8-27b-uc-1m"])],
+                )
+            )
+            p2 = env.presets.create(
+                PresetDraft(
+                    name="预设B",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            barrier = threading.Barrier(2)
+            results: list[Any] = []
+
+            def run(pid: str) -> None:
+                barrier.wait()
+                try:
+                    results.append(("ok", env.deploy.start_preset(pid)))
+                except ApiError as exc:
+                    results.append(("err", exc.code))
+
+            t1 = threading.Thread(target=run, args=(p1,))
+            t2 = threading.Thread(target=run, args=(p2,))
+            t1.start(); t2.start(); t1.join(); t2.join()
+
+            self.assertEqual(len([r for r in results if r[0] == "ok"]), 1)
+            self.assertEqual([r for r in results if r[0] == "err"], [("err", ErrorCode.deploy_refused)])
+
+    def test_partial_preset_redeploy_starts_only_missing_machines(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td))
+            env.add_ready_account("a1@example.test")
+            env.add_ready_account("a2@example.test")
+            pid = env.presets.create(
+                PresetDraft(
+                    name="双机预设",
+                    idle_minutes=30,
+                    machines=[
+                        PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3.8-27b-uc-1m"]),
+                        PresetMachineDraft(account="a2@example.test", gpu="G4", models=["qwen3-8b-fp8"]),
+                    ],
+                )
+            )
+            mids = env.deploy.start_preset(pid)
+            self.assertEqual(len(mids), 2)
+            # Machine 2 fails allocation (terminal); machine 1 stays allocating/running.
+            env.deploy.apply_allocation_result(
+                mids[1], allocation.AllocationResult(ok=False, error="412")
+            )
+            self.assertEqual(env.deploy.get_record(mids[1]).phase, MachinePhase.alloc_failed)
+
+            # Re-deploying the preset starts ONLY machine index 1 (NOT preset_busy, NOT restarting machine 0).
+            restarted = env.deploy.start_preset(pid)
+            self.assertEqual(len(restarted), 1)
+            self.assertEqual(env.deploy.get_record(restarted[0]).index, 1)
+
+    def test_fully_active_preset_returns_409_preset_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td))
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(
+                    name="单机预设",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            env.deploy.start_preset(pid)
+            with self.assertRaises(ApiError) as ctx:
+                env.deploy.start_preset(pid)
+            self.assertEqual(ctx.exception.code, ErrorCode.preset_busy)
+
+    def test_deploy_refused_zero_colab_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td), spawn_workers=True)
+            env.add_ready_account("a1@example.test", balance=5.0)  # Below threshold 10
+            pid = env.presets.create(
+                PresetDraft(
+                    name="余额不足",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            with self.assertRaises(ApiError) as ctx:
+                env.deploy.start_preset(pid)
+            self.assertEqual(ctx.exception.code, ErrorCode.deploy_refused)
+            self.assertEqual(env.popen_calls, [])
+            self.assertEqual(env.deploy.list_records(), [])
+
+    def test_allocation_503_retry_and_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cred = base / "a.json"
+            cred.write_text("{}", encoding="utf-8")
+            cancel = threading.Event()
+            attempts: list[tuple[int, float | None]] = []
+
+            def fake_popen(_argv, **_kw):
+                return _FakePopen(rc=1, out="503 Service Unavailable")
+
+            def on_attempt(n: int, next_at: float | None, _dl: float) -> None:
+                attempts.append((n, next_at))
+                if next_at is not None and n == 2:
+                    cancel.set()
+
+            res = allocation.run_allocation(
+                colab_bin=base / "fake-colab",
+                cred_path=cred,
+                sessions_path=base / "s.json",
+                session_name="cm-p1-m1-12345678",
+                gpu="G4",
+                cancel_event=cancel,
+                list_fn=lambda _p: [],
+                adopt_fn=lambda _p, _n, _a: None,
+                popen_fn=fake_popen,
+                retry_interval_s=0.01,
+                max_window_s=60.0,
+                on_attempt=on_attempt,
+            )
+            self.assertFalse(res.ok)
+            self.assertTrue(res.cancelled)
+            self.assertGreaterEqual(len([a for a in attempts if a[1] is not None]), 2)
+
+    def test_allocation_412_and_400_mark_alloc_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cred = base / "a.json"
+            cred.write_text("{}", encoding="utf-8")
+            for out_msg, expect_substr in (
+                ("412 precondition failed", "412"),
+                ("Backend rejected accelerator 'H100'", "400"),
+            ):
+                res = allocation.run_allocation(
+                    colab_bin=base / "fake-colab",
+                    cred_path=cred,
+                    sessions_path=base / "s.json",
+                    session_name="cm-p1-m1-deadbeef",
+                    gpu="H100",
+                    cancel_event=threading.Event(),
+                    list_fn=lambda _p: [],
+                    adopt_fn=lambda _p, _n, _a: None,
+                    popen_fn=lambda _a, **_kw: _FakePopen(rc=1, out=out_msg),
+                )
+                self.assertFalse(res.ok)
+                self.assertFalse(res.cancelled)
+                self.assertIn(expect_substr, res.error or "")
+
+    def test_snapshot_adopt_single_and_reject_ambiguous_two(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "s.json"
+            adopted: list[str] = []
+            a0 = ServerAssignment("m-old", "T4", "GPU", "STANDARD", "t", "u")
+            a1 = ServerAssignment("m-new-1", "G4", "GPU", "STANDARD", "t", "u")
+            a2 = ServerAssignment("m-new-2", "G4", "GPU", "STANDARD", "t", "u")
+
+            r_ok = allocation.reconcile_snapshot(
+                {"m-old"},
+                [a0, a1],
+                sessions_path=sp,
+                session_name="cm-1",
+                adopt_fn=lambda _p, _n, a: adopted.append(a.endpoint),
+            )
+            self.assertTrue(r_ok.ok)
+            self.assertEqual(adopted, ["m-new-1"])
+
+            adopted.clear()
+            r_amb = allocation.reconcile_snapshot(
+                {"m-old"},
+                [a0, a1, a2],
+                sessions_path=sp,
+                session_name="cm-1",
+                adopt_fn=lambda _p, _n, a: adopted.append(a.endpoint),
+            )
+            self.assertFalse(r_amb.ok)
+            self.assertEqual(adopted, [])  # Neither machine touched!
+
+    def test_restart_allocating_waits_for_live_pid_and_hides_alloc_window_from_unmanaged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            a_new = ServerAssignment("m-new", "G4", "GPU", "STANDARD", "t", "u")
+            env = _Env(base, list_fn=lambda _p: [a_new])
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(
+                    name="重启测试",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            # While machine is allocating with before=[], new endpoint m-new is hidden from unmanaged!
+            env.accounts.record_facts("a1@example.test", assignments=[a_new])
+            self.assertTrue(env.deploy.is_in_allocation_window("a1@example.test", "m-new"))
+            unmanaged = env.accounts.unmanaged_assignments(
+                "a1@example.test",
+                managed_endpoints=set(),
+                in_alloc_window=env.deploy.is_in_allocation_window,
+            )
+            self.assertEqual(unmanaged, [])
+
+            # wait_restarted_allocation waits while PID matches cmdline, then adopts single new machine.
+            checks = iter([True, True, False])
+            res = allocation.wait_restarted_allocation(
+                pid=9999,
+                session_name="cm-p1-m1-abc",
+                before_endpoints=set(),
+                cred_path=env.cfg.account_cred_path("a1@example.test"),
+                sessions_path=env.cfg.account_sessions_path("a1@example.test"),
+                cancel_event=threading.Event(),
+                is_matching_fn=lambda _p, _t: next(checks, False),
+                list_fn=lambda _p: [a_new],
+                adopt_fn=lambda _p, _n, a: env.adopted.append((_n, a.endpoint)),
+                poll_interval_s=0.001,
+            )
+            self.assertTrue(res.ok)
+            self.assertEqual(env.adopted, [("cm-p1-m1-abc", "m-new")])
+
+    def test_routes_snapshot_tracks_lifecycle_and_survives_catalog_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td))
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(
+                    name="路由测试",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            self.assertEqual(
+                env.deploy.routes().lookup(ModelKind.llm, "qwen3-8b").state, RouteState.not_running
+            )
+
+            mid = env.deploy.start_preset(pid)[0]
+            self.assertEqual(
+                env.deploy.routes().lookup(ModelKind.llm, "qwen3-8b").state, RouteState.allocating
+            )
+
+            rec = env.deploy.get_record(mid)
+            env.deploy.apply_allocation_result(
+                mid,
+                allocation.AllocationResult(
+                    ok=True, assignment=ServerAssignment("m-s-1", "G4", "GPU", "STANDARD", "t", "u")
+                ),
+            )
+            self.assertEqual(
+                env.deploy.routes().lookup(ModelKind.llm, "qwen3-8b").state, RouteState.deploying
+            )
+
+            env.deploy.observe_probe(mid, _vm_status(rec.deployment_id, "qwen3-8b-fp8", updated_at=env.clock.now()))
+            r_live = env.deploy.routes().lookup(ModelKind.llm, "qwen3-8b")
+            self.assertEqual(r_live.state, RouteState.available)
+            self.assertTrue(r_live.forwardable)
+
+            # Corrupt models.json and reload -> running route remains available!
+            env.cat_path.write_text("{broken", encoding="utf-8")
+            env.cat_store.reload()
+            env.deploy.refresh_routes()
+            self.assertEqual(
+                env.deploy.routes().lookup(ModelKind.llm, "qwen3-8b").state, RouteState.available
+            )
+
+    def test_startup_adopt_fresh_heartbeat_reuses_without_reexec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            env = _Env(base)
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(
+                    name="接管",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            rec = env.deploy.get_record(mid)
+            env.deploy.apply_allocation_result(
+                mid,
+                allocation.AllocationResult(
+                    ok=True, assignment=ServerAssignment("m-s-1", "G4", "GPU", "STANDARD", "t", "u")
+                ),
+            )
+
+            # Simulate manager restart: SSH check passes, probe returns fresh heartbeat (10s ago).
+            fresh_json = json.dumps(
+                {
+                    "deployment_id": rec.deployment_id,
+                    "updated_at": env.clock.now() - 10.0,
+                    "phase": "ready",
+                    "steps": [],
+                    "instances": [
+                        {
+                            "entry_id": "qwen3-8b-fp8",
+                            "port": 8001,
+                            "state": "ready",
+                            "error": None,
+                            "busy": False,
+                            "activity": "idle",
+                            "view": {},
+                        }
+                    ],
+                    "resources": None,
+                    "idle": {"minutes": 30, "idle_seconds": 0.0, "kind": None, "since": None},
+                    "error": None,
+                    "deterministic": False,
+                    "release_reason": None,
+                    "release_error": None,
+                }
+            )
+            runner = FakeRunner()
+            runner.enqueue(
+                CommandResult(returncode=0),  # ssh -O check
+                CommandResult(returncode=0, stdout=fresh_json),  # vm.probe
+                CommandResult(returncode=0),  # ssh -O forward
+            )
+            env2 = _Env(base, ssh_runner=runner)
+            env2.deploy.startup_adopt()
+
+            self.assertEqual(env2.deploy.get_record(mid).phase, MachinePhase.running)
+            self.assertIsNone(env2.deploy.get_record(mid).alert)
+            # Zero colab exec / upload calls on fresh restart adoption!
+            self.assertEqual(env2.popen_calls, [])
+
+    def test_startup_adopt_stale_heartbeat_marks_task_lost_without_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            env = _Env(base)
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(
+                    name="过期接管",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            rec = env.deploy.get_record(mid)
+            env.deploy.apply_allocation_result(
+                mid,
+                allocation.AllocationResult(
+                    ok=True, assignment=ServerAssignment("m-s-1", "G4", "GPU", "STANDARD", "t", "u")
+                ),
+            )
+
+            stale_json = json.dumps(
+                {
+                    "deployment_id": rec.deployment_id,
+                    "updated_at": env.clock.now() - (HEARTBEAT_STALE_S + 30.0),
+                    "phase": "ready",
+                    "steps": [],
+                    "instances": [],
+                    "resources": None,
+                    "idle": None,
+                    "error": None,
+                    "deterministic": False,
+                    "release_reason": None,
+                    "release_error": None,
+                }
+            )
+            runner = FakeRunner()
+            runner.enqueue(
+                CommandResult(returncode=0),  # ssh -O check
+                CommandResult(returncode=0, stdout=stale_json),  # vm.probe
+            )
+            env2 = _Env(base, ssh_runner=runner)
+            env2.deploy.startup_adopt()
+
+            adopted_rec = env2.deploy.get_record(mid)
+            self.assertIsNotNone(adopted_rec.alert)
+            assert adopted_rec.alert is not None
+            self.assertEqual(adopted_rec.alert.kind, MachineAlert.task_lost)
+            self.assertEqual(len(env2.notified), 1)
+            self.assertEqual(env2.popen_calls, [])
+
+    def test_reconnect_fresh_list_missing_marks_ended_never_calls_open_master(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stale_assign = ServerAssignment("m-s-dead", "G4", "GPU", "STANDARD", "t", "u")
+            list_calls = 0
+
+            def fresh_empty_list(_p: Path) -> list[ServerAssignment]:
+                nonlocal list_calls
+                list_calls += 1
+                return []  # Fresh Google list shows VM already self-released!
+
+            env = _Env(Path(td), list_fn=fresh_empty_list)
+            # 60s monitor cache STILL contains stale_assign!
+            env.add_ready_account("a1@example.test", assignments=[])
+            pid = env.presets.create(
+                PresetDraft(
+                    name="重连测试",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            env.deploy.apply_allocation_result(
+                mid, allocation.AllocationResult(ok=True, assignment=stale_assign)
+            )
+            # Populate stale 60s cache with stale_assign before reconnect runs.
+            env.accounts.record_facts("a1@example.test", assignments=[stale_assign])
+
+            ok = env.deploy.reconnect_machine(mid)
+            self.assertFalse(ok)
+            self.assertEqual(list_calls, 1)  # Must have called fresh list_assignments()!
+            self.assertEqual(env.deploy.get_record(mid).phase, MachinePhase.ended)
+            # ZERO SSH open_master calls against dead VM (NB1 / R1-5)!
+            self.assertEqual(env.ssh_runner.calls, [])
+            # Fresh empty list also handed to accounts.record_facts!
+            self.assertEqual(env.accounts.get_facts("a1@example.test").server_assignments, ())
+
+    def test_reconnect_restores_pruned_local_session_via_adopt_before_open_master(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            live_assign = ServerAssignment("m-s-live", "G4", "GPU", "STANDARD", "t-new", "u-new")
+            order: list[str] = []
+
+            def fake_adopt(_sp: Path, name: str, assign: ServerAssignment) -> None:
+                order.append(f"adopt:{name}:{assign.endpoint}")
+
+            runner = FakeRunner(
+                handler=lambda call: (order.append("ssh:" + call.argv[-1]), CommandResult())[1]
+            )
+            env = _Env(
+                Path(td),
+                list_fn=lambda _p: [live_assign],
+                adopt_fn=fake_adopt,
+                get_local_fn=lambda _p, _n: None,  # Simulate colab_cli pruned local record!
+                ssh_runner=runner,
+            )
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(
+                    name="恢复记录",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            env.deploy.apply_allocation_result(
+                mid, allocation.AllocationResult(ok=True, assignment=live_assign)
+            )
+
+            ok = env.deploy.reconnect_machine(mid)
+            self.assertTrue(ok)
+            self.assertEqual(len(order), 2)
+            self.assertTrue(order[0].startswith("adopt:"))
+            self.assertTrue(order[1].endswith(".colab"))
+
+    def test_spend_balance_diff_freeze_and_includes_others(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td))
+            env.add_ready_account("a1@example.test", balance=100.0)
+            pid = env.presets.create(
+                PresetDraft(
+                    name="花费测试",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            env.deploy.apply_allocation_result(
+                mid,
+                allocation.AllocationResult(
+                    ok=True, assignment=ServerAssignment("m-s-1", "G4", "GPU", "STANDARD", "t", "u")
+                ),
+            )
+            # While running, an unmanaged machine appears on the same account -> includes_others=True.
+            other = ServerAssignment("m-s-unmanaged", "T4", "GPU", "STANDARD", "t", "u")
+            env.accounts.record_facts(
+                "a1@example.test",
+                assignments=[ServerAssignment("m-s-1", "G4", "GPU", "STANDARD", "t", "u"), other],
+            )
+            env.deploy.observe_ccu("a1@example.test", CcuSnapshot(92.5, 8.71, 2, ("G4",), ()))
+            v_run = env.deploy.build_machine_views()[0]
+            self.assertIsNotNone(v_run.spend)
+            assert v_run.spend is not None
+            self.assertAlmostEqual(v_run.spend.value, 7.5)
+            self.assertTrue(v_run.spend.includes_others)
+            self.assertFalse(v_run.spend.final)
+
+            # Machine disappears -> ended; first ccu after end freezes spend at 100 - 88 = 12.0.
+            env.deploy.observe_assignments("a1@example.test", [other])
+            env.deploy.observe_ccu("a1@example.test", CcuSnapshot(88.0, 2.0, 1, ("G4",), ()))
+            # Subsequent ccu drop (from the other machine) MUST NOT alter frozen spend!
+            env.deploy.observe_ccu("a1@example.test", CcuSnapshot(70.0, 2.0, 1, ("G4",), ()))
+            v_end = env.deploy.build_machine_views()[0]
+            assert v_end.spend is not None
+            self.assertAlmostEqual(v_end.spend.value, 12.0)
+            self.assertTrue(v_end.spend.final)
+            self.assertTrue(v_end.spend.includes_others)
+
+    def test_observe_probe_stale_heartbeat_marks_task_lost_without_promoting_or_forwarding(self) -> None:
+        """Regression B-2 & NB-7: stale probe marks task_lost once, never promotes or forwards."""
+        with tempfile.TemporaryDirectory() as td:
+            live_assign = ServerAssignment("m-s-stale", "G4", "GPU", "STANDARD", "t", "u")
+            fwd_calls: list[list[str]] = []
+
+            def _handler(call):
+                if "-O" in call.argv and "forward" in call.argv:
+                    fwd_calls.append(call.argv)
+                if "-O" in call.argv and "check" in call.argv:
+                    return CommandResult(returncode=1)
+                if "cat /content/colab-agent/status.json" in call.argv[-1]:
+                    st_doc = {
+                        "deployment_id": dep_id_box[0],
+                        "updated_at": env.clock.now() - 200.0,
+                        "phase": "ready",
+                        "steps": [],
+                        "instances": [
+                            {
+                                "entry_id": "qwen3-8b-fp8",
+                                "port": 8001,
+                                "state": "ready",
+                                "error": None,
+                                "busy": False,
+                                "activity": "idle",
+                                "view": {},
+                            }
+                        ],
+                        "resources": None,
+                        "idle": {"minutes": 30, "idle_seconds": 0.0, "kind": None, "since": None},
+                        "error": None,
+                        "deterministic": False,
+                        "release_reason": None,
+                        "release_error": None,
+                    }
+                    return CommandResult(returncode=0, stdout=json.dumps(st_doc))
+                return CommandResult(returncode=0)
+
+            dep_id_box = [""]
+            env = _Env(
+                Path(td),
+                list_fn=lambda _p: [live_assign],
+                get_local_fn=lambda _p, _n: live_assign,
+                ssh_runner=FakeRunner(handler=_handler),
+            )
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(
+                    name="心跳超时",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            rec = env.deploy.get_record(mid)
+            dep_id_box[0] = rec.deployment_id
+            env.deploy.apply_allocation_result(
+                mid, allocation.AllocationResult(ok=True, assignment=live_assign)
+            )
+
+            # 1. Runtime stale probe -> marks task_lost, notifies once, does NOT promote or open forwards.
+            stale = _vm_status(rec.deployment_id, "qwen3-8b-fp8", updated_at=env.clock.now() - 150.0)
+            env.deploy.observe_probe(mid, stale)
+            r1 = env.deploy.get_record(mid)
+            self.assertEqual(r1.phase, MachinePhase.deploying)
+            self.assertIsNotNone(r1.alert)
+            assert r1.alert is not None
+            self.assertEqual(r1.alert.kind, MachineAlert.task_lost)
+            self.assertEqual(len(env.notified), 1)
+            self.assertEqual(fwd_calls, [])
+
+            # 2. Second stale probe -> preserves task_lost, does NOT spam notifications or forward.
+            env.deploy.observe_probe(mid, stale)
+            self.assertEqual(len(env.notified), 1)
+            self.assertEqual(fwd_calls, [])
+
+            # 3. Fresh heartbeat clears task_lost and opens forward -> running (mi.state == ready persisted).
+            fresh = _vm_status(rec.deployment_id, "qwen3-8b-fp8", updated_at=env.clock.now())
+            env.deploy.observe_probe(mid, fresh)
+            r3 = env.deploy.get_record(mid)
+            self.assertEqual(r3.phase, MachinePhase.running)
+            self.assertIsNone(r3.alert)
+            self.assertEqual(len(fwd_calls), 1)
+
+            # 4. Restart adopt on previously-ready machine whose master died AND heartbeat went stale (NB-7):
+            #    reconnect_machine(ensure_forwards=False) must NOT open forwards before staleness check!
+            fwd_calls.clear()
+            env.deploy.startup_adopt()
+            self.assertEqual(fwd_calls, [])
+            r4 = env.deploy.get_record(mid)
+            assert r4.alert is not None
+            self.assertEqual(r4.alert.kind, MachineAlert.task_lost)
+            # Subsequent stale observe_probe preserves task_lost and still opens zero forwards.
+            env.deploy.observe_probe(mid, stale)
+            self.assertEqual(fwd_calls, [])
+            r5 = env.deploy.get_record(mid)
+            assert r5.alert is not None
+            self.assertEqual(r5.alert.kind, MachineAlert.task_lost)
+
+    def test_sync_vm_logs_incremental_and_on_failed_transition_with_release_reason(self) -> None:
+        """Regression B-3 & NB-6: incremental VM agent/engine log pull, failure pull, release_reason preserved."""
+        with tempfile.TemporaryDirectory() as td:
+            assign = ServerAssignment("m-s-log", "G4", "GPU", "STANDARD", "t", "u")
+            log_chunks = {
+                "agent.log": ["[10:00:01] agent booted\n", "[10:00:05] preflight failed\n"],
+                "qwen3-8b-fp8.log": ["INFO vllm engine line 1\n", ""],
+            }
+            call_idx = {"agent.log": 0, "qwen3-8b-fp8.log": 0}
+            fail_ssh = [False]
+
+            def _handler(call):
+                if fail_ssh[0]:
+                    return CommandResult(returncode=255, stderr="master gone")
+                cmd = call.argv[-1]
+                for fname in ("agent.log", "qwen3-8b-fp8.log"):
+                    if fname in cmd:
+                        idx = call_idx[fname]
+                        chunk = log_chunks[fname][idx] if idx < len(log_chunks[fname]) else ""
+                        call_idx[fname] = idx + 1
+                        nxt = sum(len(s.encode("utf-8")) for s in log_chunks[fname][: idx + 1])
+                        return CommandResult(returncode=0, stdout=json.dumps({"text": chunk, "next": nxt}))
+                return CommandResult(returncode=0)
+
+            env = _Env(Path(td), ssh_runner=FakeRunner(handler=_handler))
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(
+                    name="日志测试",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            rec = env.deploy.get_record(mid)
+            env.deploy.apply_allocation_result(mid, allocation.AllocationResult(ok=True, assignment=assign))
+
+            # Incremental pull #1 reads agent.log + engine log and updates offsets.
+            env.deploy.sync_vm_logs(mid)
+            view1 = env.deploy.logbook(mid).read(after=0)
+            srcs1 = {(ln.src, ln.tag, ln.text) for ln in view1.lines}
+            self.assertIn((LogSource.agent, "agent", "[10:00:01] agent booted"), srcs1)
+            self.assertIn((LogSource.engine, "qwen3-8b", "INFO vllm engine line 1"), srcs1)
+
+            # Transition to failed automatically pulls VM logs once AND records release_reason (NB-6).
+            failed_st = VmStatus(
+                deployment_id=rec.deployment_id,
+                updated_at=env.clock.now(),
+                phase="failed",
+                steps=(),
+                instances=(
+                    {"entry_id": "qwen3-8b-fp8", "port": 8001, "state": "failed", "error": "OOM", "busy": False, "activity": None, "view": {}},
+                ),
+                resources=None,
+                idle={"minutes": 30, "idle_seconds": 5.0, "kind": "not_serving", "since": env.clock.now() - 5.0},
+                error="磁盘不足",
+                deterministic=True,
+                release_reason="deterministic_failure",
+                release_error=None,
+            )
+            env.deploy.observe_probe(mid, failed_st)
+            view2 = env.deploy.logbook(mid).read(after=view1.next)
+            self.assertTrue(any("preflight failed" in ln.text for ln in view2.lines))
+
+            # MasterMissing during sync_vm_logs is swallowed cleanly (never raises).
+            fail_ssh[0] = True
+            env.deploy.sync_vm_logs(mid)
+
+            # When endpoint disappears after VM self-release, ended.reason keeps deterministic_failure (NB-6).
+            env.deploy.observe_assignments("a1@example.test", [])
+            mv = env.deploy.build_machine_views()[0]
+            self.assertEqual(mv.phase, MachinePhase.ended)
+            assert mv.ended is not None
+            self.assertEqual(mv.ended.reason, "deterministic_failure")
+
+    def test_failure_auto_release_at_fixed_deterministic_nondeterministic_zero_and_nb2_spend(self) -> None:
+        """Regression B-4 & NB-2: fixed countdown from idle.since, non-det countdown, N=0 -> None, allocating spend=None."""
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td))
+            env.add_ready_account("a1@example.test", balance=100.0)
+            pid = env.presets.create(
+                PresetDraft(
+                    name="失败倒计时",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            # NB-2: while allocating, spend MUST be None.
+            self.assertIsNone(env.deploy.build_machine_views()[0].spend)
+
+            rec = env.deploy.get_record(mid)
+            assign = ServerAssignment("m-s-f1", "G4", "GPU", "STANDARD", "t", "u")
+            env.deploy.apply_allocation_result(mid, allocation.AllocationResult(ok=True, assignment=assign))
+
+            t0 = env.clock.now()
+            # 1. Deterministic failure with N=30 -> since + 30s; does NOT shift on next heartbeat!
+            det1 = VmStatus(
+                deployment_id=rec.deployment_id,
+                updated_at=t0,
+                phase="failed",
+                steps=(),
+                instances=(),
+                resources=None,
+                idle={"minutes": 30, "idle_seconds": 0.0, "kind": "not_serving", "since": t0},
+                error="显存不足",
+                deterministic=True,
+                release_reason=None,
+                release_error=None,
+            )
+            env.deploy.observe_probe(mid, det1)
+            mv1 = env.deploy.build_machine_views()[0]
+            assert mv1.failure is not None
+            self.assertEqual(mv1.failure.auto_release_at, t0 + 30.0)
+
+            env.clock.advance(15.0)
+            det2 = VmStatus(
+                deployment_id=rec.deployment_id,
+                updated_at=env.clock.now(),
+                phase="failed",
+                steps=(),
+                instances=(),
+                resources=None,
+                idle={"minutes": 30, "idle_seconds": 15.0, "kind": "not_serving", "since": t0},
+                error="显存不足",
+                deterministic=True,
+                release_reason=None,
+                release_error=None,
+            )
+            env.deploy.observe_probe(mid, det2)
+            mv2 = env.deploy.build_machine_views()[0]
+            assert mv2.failure is not None
+            self.assertEqual(mv2.failure.auto_release_at, t0 + 30.0)
+
+            # 2. Non-deterministic failure with N=30 -> since + 1800s (NOT None!).
+            nondet = VmStatus(
+                deployment_id=rec.deployment_id,
+                updated_at=env.clock.now(),
+                phase="failed",
+                steps=(),
+                instances=(),
+                resources=None,
+                idle={"minutes": 30, "idle_seconds": 15.0, "kind": "not_serving", "since": t0},
+                error="下载失败",
+                deterministic=False,
+                release_reason=None,
+                release_error=None,
+            )
+            env.deploy.observe_probe(mid, nondet)
+            mv3 = env.deploy.build_machine_views()[0]
+            assert mv3.failure is not None
+            self.assertEqual(mv3.failure.auto_release_at, t0 + 30 * 60.0)
+
+            # 3. N=0 -> auto_release_at is None.
+            n_zero = VmStatus(
+                deployment_id=rec.deployment_id,
+                updated_at=env.clock.now(),
+                phase="failed",
+                steps=(),
+                instances=(),
+                resources=None,
+                idle={"minutes": 0, "idle_seconds": None, "kind": None, "since": None},
+                error="下载失败",
+                deterministic=False,
+                release_reason=None,
+                release_error=None,
+            )
+            env.deploy.observe_probe(mid, n_zero)
+            mv4 = env.deploy.build_machine_views()[0]
+            assert mv4.failure is not None
+            self.assertIsNone(mv4.failure.auto_release_at)
+
+
+if __name__ == "__main__":
+    unittest.main()

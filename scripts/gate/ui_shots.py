@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless Chrome UI screenshot sweep (all 13 fixtures) + real ManagerServer live-wiring check.
+"""Headless Chrome UI screenshot sweep (5 tabs x key fixtures) + real ManagerServer live-wiring check.
 
 Usage:
     python3 scripts/gate/ui_shots.py
@@ -23,13 +23,14 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_T0_MS = 1795420800000  # Matches scripts/gate/ui_fixtures.py:_T0 (2026-11-23T08:00:00Z)
 DESKTOP_WIDTH = 1280
 MOBILE_WIDTH = 375
+ALL_TABS = ("overview", "presets", "accounts", "gateway", "catalog")
 
 
 def _find_colab_python() -> Path | None:
@@ -242,7 +243,33 @@ class _CdpClient:
             desc=f"app ready on {url}",
         )
 
+    def reload_and_wait_ready(self, width: int) -> None:
+        self.reset_errors()
+        self.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": width < 500},
+        )
+        self.call("Page.reload", {"ignoreCache": True})
+        self.wait_event("Page.loadEventFired")
+        self.eval_js("document.fonts.ready")
+        self.wait_until(
+            '!document.getElementById("app").hasAttribute("aria-busy")',
+            timeout=10.0,
+            desc="app ready after reload",
+        )
+
+    def select_tab(self, tab: str) -> None:
+        self.eval_js(f'document.getElementById("tab-btn-{tab}").click()')
+        self.wait_until(
+            f'!document.getElementById("{tab}").hidden && document.getElementById("tab-btn-{tab}").getAttribute("aria-selected") === "true"',
+            desc=f"tab {tab} active",
+        )
+
     def screenshot(self, out_path: Path, width: int) -> tuple[int, int]:
+        self.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": width < 500},
+        )
         metrics = self.call("Page.getLayoutMetrics")
         full_h = max(400, int(metrics["cssContentSize"]["height"]) + 1)
         self.call(
@@ -333,7 +360,7 @@ class _HeadlessChrome:
             shutil.rmtree(self.work_dir, ignore_errors=True)
 
 
-# ---------- Part A: Fixture server + 13-fixture screenshot & layout verification ----------
+# ---------- Part A: Fixture server + 5-tab screenshot & layout verification ----------
 
 
 class _FixtureServer:
@@ -343,6 +370,7 @@ class _FixtureServer:
         self.web_dir = web_dir
         self.fixtures = fixtures
         self.current_name = next(iter(fixtures))
+        self.state_requests = 0
         self._httpd: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -364,13 +392,13 @@ class _FixtureServer:
                 self.wfile.write(body)
 
             def do_GET(self) -> None:
-                split = urlsplit(self.path)
-                p = split.path
+                p = urlsplit(self.path).path
                 if p == "/":
                     self._send(200, "text/html; charset=utf-8", (parent.web_dir / "index.html").read_bytes())
                 elif p == "/app.js":
                     self._send(200, "application/javascript; charset=utf-8", (parent.web_dir / "app.js").read_bytes())
                 elif p == "/api/state":
+                    parent.state_requests += 1
                     data = parent.fixtures[parent.current_name]
                     self._send(200, "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False).encode("utf-8"))
                 elif p.startswith("/api/machines/") and p.endswith("/log"):
@@ -435,7 +463,7 @@ _DOM_HEALTH_JS = """(() => {
   }
   const barMisalign = [];
   for (const meters of document.querySelectorAll(".meters")) {
-    if (meters.hidden || getComputedStyle(meters).display === "none") continue;
+    if (meters.offsetParent === null) continue;
     const rects = [...meters.querySelectorAll(".bar")].map((b) => b.getBoundingClientRect());
     for (let i = 1; i < rects.length; i++) {
       if (Math.abs(rects[i].left - rects[0].left) > 0.5 || Math.abs(rects[i].right - rects[0].right) > 0.5) {
@@ -443,7 +471,51 @@ _DOM_HEALTH_JS = """(() => {
       }
     }
   }
-  return { hiddenLeaks, overflowX, brokenAnchors, barMisalign };
+  const visibleViews = [...document.querySelectorAll("section.view")].filter((v) => !v.hidden).map((v) => v.dataset.view);
+  return { hiddenLeaks, overflowX, brokenAnchors, barMisalign, visibleViews };
+})()"""
+
+_NAV_SHIFT_CHECK_JS = """(() => {
+  const tabs = [...document.querySelectorAll(".nav-item[data-tab]")];
+  const base = tabs.map((t) => t.getBoundingClientRect());
+  const foot0 = document.querySelector(".nav-foot").getBoundingClientRect();
+  const shifts = [];
+  for (let round = 0; round < 3; round++) {
+    for (const tab of tabs) {
+      tab.click();
+      tabs.forEach((t, idx) => {
+        const r = t.getBoundingClientRect();
+        if (Math.abs(r.left - base[idx].left) > 0.5 || Math.abs(r.top - base[idx].top) > 0.5 || Math.abs(r.width - base[idx].width) > 0.5) {
+          shifts.push({ ctrl: "nav-tab", target: tab.dataset.tab, idx, dx: r.left - base[idx].left, dy: r.top - base[idx].top, dw: r.width - base[idx].width });
+        }
+      });
+      const fr = document.querySelector(".nav-foot").getBoundingClientRect();
+      if (Math.abs(fr.top - foot0.top) > 0.5 || Math.abs(fr.left - foot0.left) > 0.5) {
+        shifts.push({ ctrl: "nav-foot", target: tab.dataset.tab, dx: fr.left - foot0.left, dy: fr.top - foot0.top });
+      }
+    }
+  }
+  tabs[0].click();
+  return shifts;
+})()"""
+
+_PRESET_SWITCH_SHIFT_JS = """(() => {
+  const btns = [...document.querySelectorAll('.plist-btn')];
+  if (btns.length < 2) return [];
+  const base = btns.map((b) => b.getBoundingClientRect());
+  const shifts = [];
+  for (let round = 0; round < 3; round++) {
+    for (const btn of btns) {
+      btn.click();
+      btns.forEach((b, idx) => {
+        const r = b.getBoundingClientRect();
+        if (Math.abs(r.left - base[idx].left) > 0.5 || Math.abs(r.top - base[idx].top) > 0.5 || Math.abs(r.height - base[idx].height) > 0.5) {
+          shifts.push({ ctrl: "plist-item", round, idx, dx: r.left - base[idx].left, dy: r.top - base[idx].top, dh: r.height - base[idx].height });
+        }
+      });
+    }
+  }
+  return shifts;
 })()"""
 
 _EDITOR_SHIFT_CHECK_JS = """(() => {
@@ -487,6 +559,37 @@ _EDITOR_SHIFT_CHECK_JS = """(() => {
 })()"""
 
 
+def _assert_health(label: str, health: dict[str, Any], console_errors: list[str], page_errors: list[str]) -> None:
+    if console_errors:
+        raise AssertionError(f"[{label}] console errors: {console_errors}")
+    if page_errors:
+        raise AssertionError(f"[{label}] uncaught page errors: {page_errors}")
+    if health["hiddenLeaks"]:
+        raise AssertionError(f"[{label}] [hidden] display leaks: {health['hiddenLeaks']}")
+    if health["overflowX"] > 0:
+        raise AssertionError(f"[{label}] horizontal overflow: {health['overflowX']}px")
+    if health["brokenAnchors"]:
+        raise AssertionError(f"[{label}] broken #todo anchors: {health['brokenAnchors']}")
+    if health["barMisalign"]:
+        raise AssertionError(f"[{label}] meter bar misalignment: {health['barMisalign']}")
+    if len(health["visibleViews"]) != 1:
+        raise AssertionError(f"[{label}] expected exactly 1 visible tab view, got {health['visibleViews']}")
+
+
+def _capture_shot(
+    cdp: _CdpClient,
+    out_dir: Path,
+    name: str,
+    width: int,
+    records: list[dict[str, Any]],
+) -> None:
+    health = cdp.eval_js(_DOM_HEALTH_JS)
+    shot_path = out_dir / f"shot-{name}.png"
+    w, h = cdp.screenshot(shot_path, width)
+    _assert_health(name, health, cdp.console_errors, cdp.page_errors)
+    records.append({"name": name, "path": str(shot_path), "size": f"{w}x{h}"})
+
+
 def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
     fixtures_dir = PROJECT_ROOT / "tests" / "fixtures" / "states"
     fixture_files = sorted(fixtures_dir.glob("*.json"))
@@ -502,28 +605,79 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
     # Freeze Date.now() to fixture _T0 so countdowns & elapsed durations are deterministic.
     clock_script = cdp.call(
         "Page.addScriptToEvaluateOnNewDocument",
-        {"source": f"Date.now = () => {FIXTURE_T0_MS};"},
+        {"source": f"window.__nowMs = {FIXTURE_T0_MS}; Date.now = () => window.__nowMs;"},
     )
     script_id = clock_script["identifier"]
 
     try:
+        # 1. Sweep all 13 fixtures on overview + dedicated tab shots for key states.
         for name in sorted(fixtures):
             srv.current_name = name
-            cdp.navigate_and_wait_ready(f"{base}/?fixture={name}", DESKTOP_WIDTH)
-            health = cdp.eval_js(_DOM_HEALTH_JS)
-            shot_path = out_dir / f"shot-{name}.png"
-            w, h = cdp.screenshot(shot_path, DESKTOP_WIDTH)
-            _assert_health(name, health, cdp.console_errors, cdp.page_errors)
-            records.append({"name": name, "path": str(shot_path), "size": f"{w}x{h}"})
+            cdp.navigate_and_wait_ready(f"{base}/?fixture={name}#tab=overview", DESKTOP_WIDTH)
+            _capture_shot(cdp, out_dir, name, DESKTOP_WIDTH, records)
 
-            if name == "refuse":
+            if name == "empty":
+                # Verify 3-step onboarding card is shown on empty overview.
+                onboard_vis = cdp.eval_js('!document.querySelector(\'[data-slot="onboarding-card"]\').hidden')
+                if not onboard_vis:
+                    raise AssertionError("[empty] onboarding 3-step guide should be visible")
+
+            elif name == "run":
+                # Verify 3x tab-switch zero layout shift on desktop.
+                nav_shifts = cdp.eval_js(_NAV_SHIFT_CHECK_JS)
+                if nav_shifts:
+                    raise AssertionError(f"[run] desktop nav tab-switch shifts: {nav_shifts}")
+
+                # Capture all 5 tabs on `run` fixture + verify preset selection zero-shift & 2s poll stability.
+                for tab in ("presets", "accounts", "gateway", "catalog"):
+                    cdp.select_tab(tab)
+                    if tab == "presets":
+                        p_shifts = cdp.eval_js(_PRESET_SWITCH_SHIFT_JS)
+                        if p_shifts:
+                            raise AssertionError(f"[run-presets] preset selection shifts: {p_shifts}")
+                        # Select 2nd preset, wait for a real 2s /api/state poll, verify neither tab nor selection resets.
+                        cdp.eval_js('document.querySelectorAll(".plist-btn")[1].click()')
+                        sel_before = cdp.eval_js('document.querySelector(\'[data-slot="pd-name"]\').textContent')
+                        req_before = srv.state_requests
+                        deadline = time.monotonic() + 5.0
+                        while srv.state_requests <= req_before:
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("Timed out waiting for 2s /api/state poll on presets tab")
+                            time.sleep(0.05)
+                        cdp.wait_until("true", desc="flush frame after poll")
+                        if cdp.eval_js('document.getElementById("presets").hidden') or cdp.eval_js("location.hash") != "#tab=presets":
+                            raise AssertionError("[run-presets] active tab reset after 2s /api/state poll")
+                        sel_after = cdp.eval_js('document.querySelector(\'[data-slot="pd-name"]\').textContent')
+                        if sel_after != sel_before:
+                            raise AssertionError(f"[run-presets] preset selection reset across poll: {sel_before!r} -> {sel_after!r}")
+                        cdp.eval_js('document.querySelector(".plist-btn").click()')
+                    _capture_shot(cdp, out_dir, f"run-{tab}", DESKTOP_WIDTH, records)
+
+                # Mobile 375px check: zero horizontal overflow + 3x tab-switch zero shift.
+                cdp.navigate_and_wait_ready(f"{base}/?fixture=run&mobile=1#tab=overview", MOBILE_WIDTH)
+                mob_nav_shifts = cdp.eval_js(_NAV_SHIFT_CHECK_JS)
+                if mob_nav_shifts:
+                    raise AssertionError(f"[run-mobile] mobile nav tab-switch shifts: {mob_nav_shifts}")
+                _capture_shot(cdp, out_dir, "run-mobile", MOBILE_WIDTH, records)
+                cdp.select_tab("accounts")
+                _capture_shot(cdp, out_dir, "run-mobile-accounts", MOBILE_WIDTH, records)
+
+            elif name == "refuse":
+                cdp.select_tab("presets")
                 cdp.eval_js(
                     """(() => {
-                      const presets = [...document.querySelectorAll('#presets .preset')];
-                      const target = presets.find((p) => p.textContent.includes('超限演示')) || presets[presets.length - 1];
-                      target.querySelector('[data-action="edit-preset"]').click();
+                      const items = [...document.querySelectorAll('#presets .plist-item')];
+                      const target = items.find((p) => p.textContent.includes('超限演示')) || items[items.length - 1];
+                      target.querySelector('.plist-btn').click();
                     })()"""
                 )
+                cdp.wait_until(
+                    'document.querySelector(\'[data-slot="pd-name"]\').textContent.includes("超限演示")',
+                    desc="refuse preset selected in split detail",
+                )
+                _capture_shot(cdp, out_dir, "refuse-presets", DESKTOP_WIDTH, records)
+
+                cdp.eval_js('document.querySelector(\'[data-slot="preset-detail"] [data-action="edit-preset"]\').click()')
                 cdp.wait_until(
                     '(!document.getElementById("preset-editor").hidden) && document.querySelectorAll("#preset-editor .verdict-no").length > 0',
                     desc="refuse preset editor populated",
@@ -531,39 +685,41 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
                 shifts = cdp.eval_js(_EDITOR_SHIFT_CHECK_JS)
                 if shifts:
                     raise AssertionError(f"refuse-editor layout shifts detected: {shifts}")
-                ed_health = cdp.eval_js(_DOM_HEALTH_JS)
-                _assert_health("refuse-editor", ed_health, cdp.console_errors, cdp.page_errors)
-                ed_path = out_dir / "shot-refuse-editor.png"
-                ew, eh = cdp.screenshot(ed_path, DESKTOP_WIDTH)
-                records.append({"name": "refuse-editor", "path": str(ed_path), "size": f"{ew}x{eh}", "shifts": 0})
+                _capture_shot(cdp, out_dir, "refuse-editor", DESKTOP_WIDTH, records)
 
-            if name == "run":
-                cdp.navigate_and_wait_ready(f"{base}/?fixture=run&mobile=1", MOBILE_WIDTH)
-                mob_health = cdp.eval_js(_DOM_HEALTH_JS)
-                _assert_health("run-mobile", mob_health, cdp.console_errors, cdp.page_errors)
-                mob_path = out_dir / "shot-run-mobile.png"
-                mw, mh = cdp.screenshot(mob_path, MOBILE_WIDTH)
-                records.append({"name": "run-mobile", "path": str(mob_path), "size": f"{mw}x{mh}"})
+            elif name == "low":
+                cdp.select_tab("accounts")
+                _capture_shot(cdp, out_dir, "low-accounts", DESKTOP_WIDTH, records)
+
+            elif name == "auth":
+                cdp.select_tab("accounts")
+                _capture_shot(cdp, out_dir, "auth-accounts", DESKTOP_WIDTH, records)
+
+            elif name == "catalog":
+                cdp.select_tab("catalog")
+                _capture_shot(cdp, out_dir, "catalog-tab", DESKTOP_WIDTH, records)
+
+            elif name == "ended":
+                # Verify NB-1: ended machine duration stays frozen at (data_at - started_at) even as Date.now() advances across polls.
+                elapsed_before = cdp.eval_js('document.querySelector(\'[data-slot="meta-elapsed"]\').textContent')
+                if "1 小时 41 分" not in elapsed_before:
+                    raise AssertionError(f"[ended] unexpected frozen duration: {elapsed_before!r}")
+                req_before = srv.state_requests
+                cdp.eval_js(f"window.__nowMs = {FIXTURE_T0_MS + 600_000};")
+                deadline = time.monotonic() + 5.0
+                while srv.state_requests <= req_before:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Timed out waiting for next 2s /api/state poll in ended NB-1 check")
+                    time.sleep(0.05)
+                cdp.wait_until("true", desc="flush frame")
+                elapsed_after = cdp.eval_js('document.querySelector(\'[data-slot="meta-elapsed"]\').textContent')
+                if elapsed_after != elapsed_before:
+                    raise AssertionError(f"[ended] NB-1 regression: elapsed ticked from {elapsed_before!r} to {elapsed_after!r}")
     finally:
         cdp.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": script_id})
         srv.stop()
 
     return records
-
-
-def _assert_health(label: str, health: dict[str, Any], console_errors: list[str], page_errors: list[str]) -> None:
-    if console_errors:
-        raise AssertionError(f"[{label}] console errors: {console_errors}")
-    if page_errors:
-        raise AssertionError(f"[{label}] uncaught page errors: {page_errors}")
-    if health["hiddenLeaks"]:
-        raise AssertionError(f"[{label}] [hidden] display leaks: {health['hiddenLeaks']}")
-    if health["overflowX"] > 0:
-        raise AssertionError(f"[{label}] horizontal overflow: {health['overflowX']}px")
-    if health["brokenAnchors"]:
-        raise AssertionError(f"[{label}] broken #todo anchors: {health['brokenAnchors']}")
-    if health["barMisalign"]:
-        raise AssertionError(f"[{label}] meter bar misalignment: {health['barMisalign']}")
 
 
 # ---------- Part B: Real ManagerServer live-wiring verification ----------
@@ -607,7 +763,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         ss_bin=Path("/usr/sbin/ss"),
         notify_bin=None,
         manager_port=0,
-        gateway_port=8000,
+        gateway_port=18000,
     )
     cat_store = CatalogStore(cfg.catalog_path)
     cat_store.reload()
@@ -768,14 +924,26 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         url = f"http://127.0.0.1:{srv.bound_port}/"
         cdp.navigate_and_wait_ready(url, DESKTOP_WIDTH)
 
-        # 1. Initial hydration + todo anchor verification
+        # 1. Initial hydration on overview + summary strip + no per-machine hourly rate
         health = cdp.eval_js(_DOM_HEALTH_JS)
         _assert_health("live-init", health, cdp.console_errors, cdp.page_errors)
         has_um = cdp.eval_js('!document.getElementById("unmanaged").hidden && document.querySelectorAll(".unmanaged-row").length === 1')
         if not has_um:
             raise AssertionError("live-init: unmanaged row not rendered")
+        machine_meta = cdp.eval_js('document.querySelector(".machine-meta").textContent')
+        if "/ 小时" in machine_meta or "/ 时" in machine_meta:
+            raise AssertionError(f"live-init: per-machine hourly burn rate must not appear: {machine_meta!r}")
 
-        # 2. On-demand log polling when <details> opens (+ single-line log-span check)
+        # 2. Tab persistence across URL hash reload + zero shift
+        cdp.select_tab("presets")
+        if cdp.eval_js("location.hash") != "#tab=presets":
+            raise AssertionError(f"expected #tab=presets, got {cdp.eval_js('location.hash')!r}")
+        cdp.reload_and_wait_ready(DESKTOP_WIDTH)
+        if cdp.eval_js('document.getElementById("presets").hidden') or cdp.eval_js("location.hash") != "#tab=presets":
+            raise AssertionError("URL hash #tab=presets did not persist on reload")
+        cdp.select_tab("overview")
+
+        # 3. On-demand log polling when <details> opens (+ single-line log-span check)
         cdp.eval_js('document.querySelector(\'details[data-slot="log-details"] summary\').click()')
         cdp.wait_until(
             'document.querySelector(\'[data-slot="log-pre"]\').textContent.includes("实时接线测试日志行 1")',
@@ -785,7 +953,37 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         if log_time_display != "inline":
             raise AssertionError(f"log-time span must stay inline (got display={log_time_display!r})")
 
-        # 3. Gateway key reveal + 3x toggle zero-shift check + regenerate
+        # 4. Unmanaged release -> 502 upstream inline error on overview + screenshot
+        cdp.eval_js('document.querySelector(\'[data-action="release-unmanaged"]\').click()')
+        cdp.wait_until(
+            '!document.querySelector(\'[data-slot="um-error"]\').hidden && document.querySelector(\'[data-slot="um-error"]\').textContent.includes("google 502 boom") && !document.querySelector(\'[data-action="release-unmanaged"]\').disabled',
+            desc="unmanaged 502 inline error",
+        )
+        shot_502 = out_dir / "shot-unmanaged-502.png"
+        w502, h502 = cdp.screenshot(shot_502, DESKTOP_WIDTH)
+
+        # 5. Unmanaged release -> 200 {released: true} immediate refresh removes row
+        unmanaged_fail[0] = False
+        cdp.eval_js('document.querySelector(\'[data-action="release-unmanaged"]\').click()')
+        cdp.wait_until('document.getElementById("unmanaged").hidden', desc="unmanaged block hidden after 200")
+
+        # 6. Machine idle update on overview
+        cdp.eval_js(
+            """(() => {
+              const sel = document.querySelector('[data-action="set-idle"]');
+              sel.value = "60";
+              sel.dispatchEvent(new Event("change", { bubbles: true }));
+            })()"""
+        )
+        cdp.wait_until(
+            '!document.querySelector(\'[data-action="set-idle"]\').disabled && document.querySelector(\'[data-action="set-idle"]\').value === "60"',
+            desc="machine idle updated and unlocked",
+        )
+        if app.deploy.get_record(mid).idle_minutes != 60:
+            raise AssertionError("backend idle_minutes did not update to 60")
+
+        # 7. Gateway tab: key reveal + 3x toggle zero-shift check + regenerate + LLM route test
+        cdp.select_tab("gateway")
         regen_left_0 = cdp.eval_js('document.querySelector(\'[data-action="regen-gw-key"]\').getBoundingClientRect().left')
         for _ in range(3):
             cdp.eval_js('document.querySelector(\'[data-action="toggle-gw-key"]\').click()')
@@ -809,29 +1007,14 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
             f'(() => {{ const k = document.querySelector(\'[data-slot="gw-key"]\').textContent; return k.startsWith("sk-colab-") && !k.includes("•") && k !== {json.dumps(key_before)}; }})()',
             desc="regenerated gateway key",
         )
-
-        # 4. Gateway route test
         cdp.eval_js('document.querySelector(\'[data-action="test-route"]\').click()')
         cdp.wait_until(
             '!document.querySelector(\'[data-slot="gw-test-result"]\').hidden && document.querySelector(\'[data-slot="gw-test-result"]\').textContent.includes("接口正常")',
             desc="gateway route test result",
         )
 
-        # 5. Unmanaged release -> 502 upstream inline error on row + screenshot
-        cdp.eval_js('document.querySelector(\'[data-action="release-unmanaged"]\').click()')
-        cdp.wait_until(
-            '!document.querySelector(\'[data-slot="um-error"]\').hidden && document.querySelector(\'[data-slot="um-error"]\').textContent.includes("google 502 boom") && !document.querySelector(\'[data-action="release-unmanaged"]\').disabled',
-            desc="unmanaged 502 inline error",
-        )
-        shot_502 = out_dir / "shot-unmanaged-502.png"
-        w502, h502 = cdp.screenshot(shot_502, DESKTOP_WIDTH)
-
-        # 6. Unmanaged release -> 200 {released: true} immediate refresh removes row
-        unmanaged_fail[0] = False
-        cdp.eval_js('document.querySelector(\'[data-action="release-unmanaged"]\').click()')
-        cdp.wait_until('document.getElementById("unmanaged").hidden', desc="unmanaged block hidden after 200")
-
-        # 7. Preset editor: new preset -> debounced check -> save (POST) -> delete (DELETE with JSON Content-Type)
+        # 8. Presets tab: new preset -> debounced check -> save -> detail selected -> 3x selection zero-shift -> delete
+        cdp.select_tab("presets")
         cdp.eval_js('document.querySelector(\'[data-slot="btn-new-preset"]\').click()')
         cdp.wait_until('!document.getElementById("preset-editor").hidden', desc="preset editor opened")
         cdp.eval_js(
@@ -847,21 +1030,48 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         )
         cdp.eval_js('document.querySelector(\'[data-action="save-preset"]\').click()')
         cdp.wait_until(
-            'document.getElementById("preset-editor").hidden && document.querySelector(\'[data-slot="presets-list"]\').textContent.includes("新测试预设")',
-            desc="saved preset appears in list",
+            'document.getElementById("preset-editor").hidden && document.querySelector(\'[data-slot="pd-name"]\').textContent === "新测试预设"',
+            desc="saved preset selected in detail pane",
         )
+        p_shifts = cdp.eval_js(_PRESET_SWITCH_SHIFT_JS)
+        if p_shifts:
+            raise AssertionError(f"live preset selection shifts: {p_shifts}")
         cdp.eval_js(
             """(() => {
-              const p = [...document.querySelectorAll('#presets .preset')].find((x) => x.textContent.includes("新测试预设"));
-              p.querySelector('[data-action="delete-preset"]').click();
+              const item = [...document.querySelectorAll('#presets .plist-item')].find((x) => x.textContent.includes("新测试预设"));
+              item.querySelector('.plist-btn').click();
             })()"""
         )
+        cdp.wait_until('document.querySelector(\'[data-slot="pd-name"]\').textContent === "新测试预设"', desc="reselect new preset")
+        cdp.eval_js('document.querySelector(\'[data-slot="preset-detail"] [data-action="delete-preset"]\').click()')
         cdp.wait_until(
             '!document.querySelector(\'[data-slot="presets-list"]\').textContent.includes("新测试预设")',
             desc="deleted preset removed",
         )
 
-        # 8. Account threshold update + machine idle update + catalog reload
+        # 9. Accounts tab: raise threshold to trigger real #todo item -> cross-tab jump from overview to accounts -> restore threshold
+        cdp.select_tab("accounts")
+        cdp.eval_js(
+            """(() => {
+              const inp = document.querySelector('[data-slot="threshold-input"]');
+              inp.value = "150";
+              inp.dispatchEvent(new Event("change", { bubbles: true }));
+            })()"""
+        )
+        cdp.wait_until(
+            '!document.querySelector(\'[data-slot="threshold-input"]\').disabled && Number(document.querySelector(\'[data-slot="threshold-input"]\').value) === 150',
+            desc="threshold updated to 150",
+        )
+        cdp.select_tab("overview")
+        cdp.wait_until(
+            'Boolean(document.querySelector(\'#todo a[href="#acct-a1"]\'))',
+            desc="todo low_balance anchor rendered on overview",
+        )
+        cdp.eval_js('document.querySelector(\'#todo a[href="#acct-a1"]\').click()')
+        cdp.wait_until(
+            '!document.getElementById("accounts").hidden && location.hash === "#tab=accounts"',
+            desc="cross-tab #todo click switched to accounts tab",
+        )
         cdp.eval_js(
             """(() => {
               const inp = document.querySelector('[data-slot="threshold-input"]');
@@ -871,25 +1081,13 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         )
         cdp.wait_until(
             '!document.querySelector(\'[data-slot="threshold-input"]\').disabled && Number(document.querySelector(\'[data-slot="threshold-input"]\').value) === 25',
-            desc="threshold updated and unlocked",
+            desc="threshold restored to 25",
         )
         if app.accounts.get_config(email).threshold != 25.0:
             raise AssertionError("backend threshold did not update to 25.0")
 
-        cdp.eval_js(
-            """(() => {
-              const sel = document.querySelector('[data-action="set-idle"]');
-              sel.value = "60";
-              sel.dispatchEvent(new Event("change", { bubbles: true }));
-            })()"""
-        )
-        cdp.wait_until(
-            '!document.querySelector(\'[data-action="set-idle"]\').disabled && document.querySelector(\'[data-action="set-idle"]\').value === "60"',
-            desc="machine idle updated and unlocked",
-        )
-        if app.deploy.get_record(mid).idle_minutes != 60:
-            raise AssertionError("backend idle_minutes did not update to 60")
-
+        # 10. Catalog tab: reload catalog
+        cdp.select_tab("catalog")
         cdp.eval_js('document.querySelector(\'[data-action="reload-catalog"]\').click()')
         cdp.wait_until('!document.querySelector(\'[data-action="reload-catalog"]\').disabled', desc="catalog reload completed")
 
@@ -902,14 +1100,16 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
             "console_errors": len(cdp.console_errors),
             "page_errors": len(cdp.page_errors),
             "checks": [
-                "initial_state_and_todo_anchors",
+                "initial_overview_and_no_machine_rate",
+                "tab_hash_persistence_on_reload",
                 "on_demand_machine_log",
-                "gateway_key_reveal_3x_zero_shift_and_regen",
-                "gateway_route_test",
                 "unmanaged_release_502_inline_error",
                 "unmanaged_release_200_immediate_refresh",
-                "preset_editor_check_create_delete",
-                "account_threshold_and_machine_idle_and_catalog_reload",
+                "machine_idle_update",
+                "gateway_key_reveal_3x_zero_shift_regen_and_route_test",
+                "preset_split_editor_check_create_select_zero_shift_delete",
+                "cross_tab_todo_anchor_jump_and_account_threshold",
+                "catalog_reload",
             ],
         }
     finally:

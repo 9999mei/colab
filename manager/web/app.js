@@ -7,6 +7,8 @@
   const POLL_MS = 2000;
   const CHECK_DEBOUNCE_MS = 180;
   const KIND_ORDER = ["llm", "image", "video"];
+  const TABS = ["overview", "presets", "accounts", "gateway", "catalog"];
+  const TERMINAL_PHASES = new Set(["alloc_failed", "ended"]);
 
   /* ---------- Authoritative UI label maps (unknown keys pass through verbatim) ---------- */
 
@@ -23,9 +25,9 @@
   };
 
   const AUTH_META = {
-    ok: { text: "授权正常", cls: "tag-ok" },
-    reauth_required: { text: "授权已过期", cls: "tag-danger" },
-    unknown: { text: "状态未刷新", cls: "tag-muted" },
+    ok: { text: "正常", cls: "tag-ok" },
+    reauth_required: { text: "已过期", cls: "tag-danger" },
+    unknown: { text: "未刷新", cls: "tag-muted" },
   };
 
   const PRESET_STATUS_META = {
@@ -100,6 +102,7 @@
     el.className = cls ? `tag ${cls}` : "tag";
   };
   const nowSec = () => Date.now() / 1000;
+  const isRouteAvailable = (r) => r.state === "available" || r.state === "available_unknown";
 
   function fmtNum(val) {
     if (val == null || Number.isNaN(Number(val))) return "—";
@@ -150,6 +153,14 @@
 
   function formatLogSrc(src, tag) {
     return src === "engine" && tag ? `[${tag}]` : `[${enumLabel(LOG_SOURCE_LABELS, src)}]`;
+  }
+
+  function presetStatusBadge(preset) {
+    if (preset.status === "undeployed" && preset.fit && !preset.fit.ok) {
+      const hasOver = (preset.fit.reasons || []).some((r) => r.code === "vram_over" || r.code === "disk_over");
+      return { text: hasOver ? "放不下" : "不能部署", cls: "tag-danger" };
+    }
+    return enumMeta(PRESET_STATUS_META, preset.status);
   }
 
   function applyMeter(barEl, fillEl, meterEl, used, total) {
@@ -285,6 +296,10 @@
 
   const ui = {
     state: null,
+    activeTab: "overview",
+    pendingScrollId: null,
+    selectedPresetId: null,
+    pendingSelectPresetId: null,
     pollInFlight: false,
     pollPending: false,
     pollTimer: null,
@@ -319,6 +334,52 @@
     },
   };
 
+  /* ---------- Tab navigation & URL hash persistence ---------- */
+
+  function parseRouteHash(hash) {
+    const raw = String(hash || "").replace(/^#/, "");
+    if (!raw) return { tab: "overview", anchor: null };
+    const m = /^tab=([a-z]+)(?:&|$)/.exec(raw);
+    if (m && TABS.includes(m[1])) return { tab: m[1], anchor: null };
+    if (TABS.includes(raw)) return { tab: raw, anchor: raw };
+    if (raw.startsWith("acct-")) return { tab: "accounts", anchor: raw };
+    if (raw === "unmanaged" || raw.startsWith("m-")) return { tab: "overview", anchor: raw };
+    return { tab: "overview", anchor: null };
+  }
+
+  function switchTab(tab, opts) {
+    const o = opts || {};
+    const next = TABS.includes(tab) ? tab : "overview";
+    ui.activeTab = next;
+
+    for (const btn of document.querySelectorAll('.nav-item[data-tab]')) {
+      const active = btn.dataset.tab === next;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    }
+    for (const view of document.querySelectorAll("section.view[data-view]")) {
+      view.hidden = view.dataset.view !== next;
+    }
+
+    if (!o.skipHash) {
+      const targetHash = `#tab=${next}`;
+      if (location.hash !== targetHash) {
+        history.replaceState(null, "", targetHash);
+      }
+    }
+
+    if (o.scrollId) {
+      const el = document.getElementById(o.scrollId);
+      if (el) el.scrollIntoView({ block: "nearest" });
+      else ui.pendingScrollId = o.scrollId;
+    }
+  }
+
+  function navigateToAnchor(anchorHref) {
+    const parsed = parseRouteHash(anchorHref);
+    switchTab(parsed.tab, { scrollId: parsed.anchor });
+  }
+
   /* ---------- Top-level render ---------- */
 
   function renderAll(state) {
@@ -329,14 +390,194 @@
     const gpuMap = new Map(state.catalog.gpus.map((g) => [g.id, g]));
     const modelMap = new Map(state.catalog.models.map((m) => [m.id, m]));
 
-    slot(document, "header-gateway-url").textContent = state.gateway.lan_url || state.gateway.local_url || "—";
-    renderTodo(state.todo);
+    renderNav(state);
+    renderOverview(state, accountMap, gpuMap);
+    renderPresets(state, accountMap, gpuMap, modelMap);
     renderAccounts(state.accounts);
-    renderPresets(state, accountMap, modelMap);
-    renderMachines(state.machines, accountMap, gpuMap);
-    renderUnmanaged(state.unmanaged, accountMap);
     renderGateway(state.gateway);
     renderCatalog(state.catalog);
+
+    if (ui.pendingScrollId) {
+      const el = document.getElementById(ui.pendingScrollId);
+      if (el) {
+        el.scrollIntoView({ block: "nearest" });
+        ui.pendingScrollId = null;
+      }
+    }
+  }
+
+  /* ---------- Sidebar Navigation Badges ---------- */
+
+  function renderNav(state) {
+    const gwUrl = state.gateway.lan_url || state.gateway.local_url || "—";
+    slot(document, "nav-gateway-addr").textContent = gwUrl.replace(/^https?:\/\//, "");
+
+    const runningCount = state.machines.filter((m) => m.phase === "running").length;
+    const nonTermCount = state.machines.filter((m) => !TERMINAL_PHASES.has(m.phase)).length;
+    const ovBadge = slot(document, "nav-badge-overview");
+    if (state.todo.length > 0) {
+      setTag(ovBadge, `需处理 ${state.todo.length}`, "tag-warn num");
+      setVis(ovBadge, true);
+    } else if (runningCount > 0) {
+      setTag(ovBadge, `${runningCount} 台`, "tag-ok num");
+      setVis(ovBadge, true);
+    } else if (nonTermCount > 0) {
+      setTag(ovBadge, `${nonTermCount} 台`, "num");
+      setVis(ovBadge, true);
+    } else {
+      setVis(ovBadge, false);
+    }
+
+    const prBadge = slot(document, "nav-badge-presets");
+    const refusedCount = state.presets.filter((p) => p.fit && !p.fit.ok).length;
+    const activePresetCount = state.presets.filter((p) => p.status !== "undeployed").length;
+    if (state.catalog.error) {
+      setTag(prBadge, "不可用", "tag-danger");
+      setVis(prBadge, true);
+    } else if (state.presets.length === 0) {
+      setVis(prBadge, false);
+    } else if (refusedCount > 0 && activePresetCount === 0) {
+      setTag(prBadge, `放不下 ${refusedCount}`, "tag-danger num");
+      setVis(prBadge, true);
+    } else {
+      setTag(prBadge, String(state.presets.length), "tag-muted num");
+      setVis(prBadge, true);
+    }
+
+    const acBadge = slot(document, "nav-badge-accounts");
+    const reauthCount = state.accounts.filter((a) => a.auth === "reauth_required").length;
+    const lowCount = state.accounts.filter((a) => a.below_threshold).length;
+    if (reauthCount > 0) {
+      setTag(acBadge, `过期 ${reauthCount}`, "tag-danger num");
+      setVis(acBadge, true);
+    } else if (lowCount > 0) {
+      setTag(acBadge, `低余额 ${lowCount}`, "tag-warn num");
+      setVis(acBadge, true);
+    } else if (state.accounts.length > 0) {
+      setTag(acBadge, String(state.accounts.length), "tag-muted num");
+      setVis(acBadge, true);
+    } else {
+      setVis(acBadge, false);
+    }
+
+    const routes = state.gateway.routes || [];
+    const availRoutes = routes.filter(isRouteAvailable).length;
+    const gwBadge = slot(document, "nav-badge-gateway");
+    if (routes.length > 0) {
+      setTag(gwBadge, `${availRoutes} / ${routes.length}`, "tag-muted num");
+      setVis(gwBadge, true);
+    } else {
+      setVis(gwBadge, false);
+    }
+
+    const catBadge = slot(document, "nav-badge-catalog");
+    if (state.catalog.error) {
+      setTag(catBadge, "出错", "tag-danger");
+      setVis(catBadge, true);
+    } else {
+      setTag(catBadge, String(state.catalog.models.length), "tag-muted num");
+      setVis(catBadge, true);
+    }
+  }
+
+  /* ---------- Overview ---------- */
+
+  function renderOverview(state, accountMap, gpuMap) {
+    setVis(slot(document, "overview-loading"), false);
+
+    const noAccounts = state.accounts.length === 0;
+    const pureEmpty = noAccounts && state.presets.length === 0 && state.machines.length === 0;
+    const showOnboarding = noAccounts || (state.presets.length === 0 && state.machines.length === 0);
+
+    setVis(slot(document, "overview-summary"), !pureEmpty);
+    if (!pureEmpty) renderOverviewSummary(state);
+
+    renderTodo(state.todo);
+
+    setVis(slot(document, "onboarding-card"), showOnboarding);
+    if (showOnboarding) renderOnboarding(state);
+
+    const showMachinesSec = !showOnboarding;
+    setVis(slot(document, "machines-section"), showMachinesSec);
+    renderMachines(state.machines, accountMap, gpuMap);
+
+    renderUnmanaged(state.unmanaged, accountMap);
+
+    const showOvRoutes = !pureEmpty;
+    setVis(slot(document, "overview-routes-card"), showOvRoutes);
+    if (showOvRoutes) renderOverviewRoutes(state.gateway.routes || []);
+  }
+
+  function renderOverviewSummary(state) {
+    const runningCount = state.machines.filter((m) => m.phase === "running").length;
+    slot(document, "sum-running").textContent = String(runningCount);
+
+    const extraParts = [];
+    for (const [phase, label] of [
+      ["allocating", "申请中"],
+      ["deploying", "部署中"],
+      ["releasing", "释放中"],
+      ["failed", "部署失败"],
+      ["release_failed", "释放失败"],
+    ]) {
+      const n = state.machines.filter((m) => m.phase === phase).length;
+      if (n > 0) extraParts.push(`${n} 台${label}`);
+    }
+    const extraEl = slot(document, "sum-running-extra");
+    extraEl.textContent = extraParts.length ? `（${extraParts.join("、")}）` : "";
+    setVis(extraEl, extraParts.length > 0);
+
+    // Sum account-level burn rates only (never sum overlapping per-machine spends).
+    const hasReauth = state.accounts.some((a) => a.auth === "reauth_required");
+    const knownRates = state.accounts.filter((a) => a.auth !== "reauth_required" && a.rate_hourly != null);
+    const rateEl = slot(document, "sum-rate");
+    const totalRate = knownRates.reduce((acc, a) => acc + Number(a.rate_hourly), 0);
+    if ((state.accounts.length > 0 && knownRates.length === 0) || (hasReauth && totalRate === 0)) {
+      rateEl.textContent = "—";
+      rateEl.title = hasReauth ? "存在授权过期账号，实际速率未知" : "";
+    } else {
+      rateEl.textContent = hasReauth ? `${totalRate.toFixed(2)}+` : totalRate.toFixed(2);
+      rateEl.title = hasReauth ? "未计入授权过期账号的速率" : "";
+    }
+
+    const routes = state.gateway.routes || [];
+    const availRoutes = routes.filter(isRouteAvailable).length;
+    slot(document, "sum-routes").textContent = `${availRoutes} / ${routes.length}`;
+
+    const todoEl = slot(document, "sum-todo");
+    todoEl.textContent = String(state.todo.length);
+    todoEl.classList.toggle("summary-warn", state.todo.length > 0);
+  }
+
+  function renderOnboarding(state) {
+    const hasAccounts = state.accounts.length > 0;
+    const hasPresets = state.presets.length > 0;
+    const canCreatePreset = !state.catalog.error && hasAccounts && state.catalog.models.length > 0;
+
+    const liAcct = slot(document, "step-add-account");
+    const btnAcct = slot(document, "btn-step-account");
+    liAcct.classList.toggle("is-done", hasAccounts);
+    slot(document, "step-add-account-desc").textContent = hasAccounts
+      ? `· 已添加 ${state.accounts.length} 个账号`
+      : "· 至少一个开通付费套餐的 Google 账号";
+    btnAcct.textContent = hasAccounts ? "查看账号" : "去添加";
+    btnAcct.className = hasAccounts ? "btn btn-sm" : "btn btn-primary";
+
+    const liPreset = slot(document, "step-create-preset");
+    const btnPreset = slot(document, "btn-step-preset");
+    liPreset.classList.toggle("is-done", hasPresets);
+    btnPreset.disabled = !canCreatePreset;
+    btnPreset.textContent = !hasAccounts
+      ? "先添加账号"
+      : state.catalog.error
+      ? "目录出错"
+      : "去建预设";
+    btnPreset.className = hasAccounts && !hasPresets && canCreatePreset ? "btn btn-primary" : "btn";
+
+    const btnDeploy = slot(document, "btn-step-deploy");
+    btnDeploy.disabled = !hasPresets;
+    btnDeploy.textContent = hasPresets ? "前往部署" : "先建预设";
+    btnDeploy.className = hasPresets ? "btn btn-primary" : "btn";
   }
 
   function renderTodo(todos) {
@@ -362,255 +603,33 @@
     }
   }
 
-  /* ---------- Accounts ---------- */
-
-  function renderAccounts(accounts) {
-    setVis(slot(document, "accounts-loading"), false);
-    setVis(slot(document, "accounts-empty"), accounts.length === 0);
-    const listEl = slot(document, "accounts-list");
-    setVis(listEl, accounts.length > 0);
-    pruneMapKeys(ui.accountErrors, new Set(accounts.map((a) => a.email)));
-
-    const keys = accounts.map((acct) => {
-      let node = ui.accountNodes.get(acct.email);
-      if (!node) {
-        node = cloneTemplate("tpl-account");
-        ui.accountNodes.set(acct.email, node);
-      }
-      patchAccountNode(node, acct);
-      return acct.email;
-    });
-    syncKeyedChildren(listEl, ui.accountNodes, keys);
+  function renderOverviewRoutes(routes) {
+    setVis(slot(document, "ov-routes-empty"), routes.length === 0);
+    setVis(slot(document, "ov-routes-wrap"), routes.length > 0);
+    const tbody = slot(document, "ov-routes-body");
+    tbody.textContent = "";
+    for (const r of routes) {
+      const tr = cloneTemplate("tpl-ov-route-row");
+      slot(tr, "ovr-prefix").textContent = r.prefix;
+      slot(tr, "ovr-model").textContent = r.served_name;
+      const tgt = slot(tr, "ovr-target");
+      tgt.textContent = r.machine_label || "—";
+      tgt.classList.toggle("muted", !r.machine_label);
+      const rMeta = enumMeta(ROUTE_STATE_META, r.state);
+      const stTag = slot(tr, "ovr-state");
+      setTag(stTag, rMeta.text, rMeta.cls);
+      stTag.title = r.detail || "";
+      tbody.appendChild(tr);
+    }
   }
 
-  function patchAccountNode(node, acct) {
-    node.id = accountAnchorId(acct.email);
-    node.dataset.account = acct.email;
-    const busy = ui.accountBusy.has(acct.email);
-
-    slot(node, "email-masked").textContent = acct.email_masked;
-    const authMeta = enumMeta(AUTH_META, acct.auth);
-    setTag(slot(node, "auth-tag"), authMeta.text, authMeta.cls);
-
-    const balEl = slot(node, "balance-text");
-    const belowTag = slot(node, "below-threshold-tag");
-    if (acct.balance == null) {
-      balEl.textContent = "余额 —";
-      balEl.classList.add("muted");
-      setVis(belowTag, false);
-    } else {
-      balEl.textContent = `余额 ${acct.balance.toFixed(2)}`;
-      balEl.classList.remove("muted");
-      setVis(belowTag, Boolean(acct.below_threshold));
-      if (acct.below_threshold) {
-        setTag(belowTag, `低于 ${fmtNum(acct.threshold)}`, acct.action === "release" ? "tag-danger" : "tag-warn");
-      }
-    }
-
-    const rateEl = slot(node, "rate-text");
-    if (acct.auth === "reauth_required" || acct.rate_hourly == null) {
-      rateEl.textContent = "消耗 —";
-      rateEl.classList.add("muted");
-    } else if (acct.rate_hourly > 0) {
-      rateEl.textContent = `${acct.rate_hourly.toFixed(2)} / 小时`;
-      rateEl.classList.remove("muted");
-    } else {
-      rateEl.textContent = acct.machines_count > 0 ? "申请中，未计费" : "未运行";
-      rateEl.classList.add("muted");
-    }
-
-    const hoursEl = slot(node, "hours-left-text");
-    hoursEl.textContent = acct.hours_left != null ? `约 ${acct.hours_left.toFixed(1)} 小时` : "—";
-    hoursEl.classList.toggle("muted", acct.hours_left == null);
-
-    const reauthBtn = qs(node, '.acct-actions [data-action="reauth-account"]');
-    const delBtn = qs(node, '[data-action="delete-account"]');
-    setVis(reauthBtn, acct.auth === "reauth_required");
-    reauthBtn.disabled = busy;
-    delBtn.disabled = busy || !acct.deletable;
-    delBtn.title = acct.delete_reason || "";
-
-    const gpusEl = slot(node, "gpus");
-    gpusEl.textContent = "";
-    if (!acct.gpus || acct.gpus.length === 0) {
-      const span = document.createElement("span");
-      span.className = "muted";
-      span.textContent = "—";
-      gpusEl.appendChild(span);
-    } else {
-      for (const g of acct.gpus) {
-        const gNode = cloneTemplate("tpl-account-gpu");
-        gNode.textContent = g.eligible && g.vram_gib != null ? `${g.id} ${fmtNum(g.vram_gib)} GB` : g.id;
-        gNode.className = g.eligible ? "gpu" : "gpu is-no";
-        gNode.title = g.eligible ? "" : "此账号无资格";
-        gpusEl.appendChild(gNode);
-      }
-    }
-
-    const thInput = slot(node, "threshold-input");
-    const thSelect = slot(node, "threshold-action");
-    thInput.disabled = busy;
-    thSelect.disabled = busy;
-    if (document.activeElement !== thInput && !busy) thInput.value = String(acct.threshold);
-    if (document.activeElement !== thSelect && !busy) thSelect.value = acct.action;
-    setVis(qs(node, '[data-action="save-threshold"]'), false);
-    slot(node, "machines-count").textContent = `运行 ${acct.machines_count} 台`;
-
-    const alertEl = slot(node, "account-alert");
-    const alertReauth = slot(node, "account-alert-reauth");
-    if (acct.auth === "reauth_required") {
-      alertEl.className = "alert alert-danger";
-      slot(node, "account-alert-text").textContent =
-        "授权已过期：读不到余额、可申请 GPU 和这个账号下的机器状态。机器可能仍在运行并计费。";
-      setVis(alertReauth, true);
-      alertReauth.disabled = busy;
-      setVis(alertEl, true);
-    } else if (acct.below_threshold && acct.balance != null) {
-      alertEl.className = "alert";
-      const actText = acct.action === "release" ? "按设置自动释放这个账号的机器。" : "按设置只提醒，机器继续运行。";
-      slot(node, "account-alert-text").textContent =
-        `余额 ${acct.balance.toFixed(2)} 低于阈值 ${fmtNum(acct.threshold)}：${actText}`;
-      setVis(alertReauth, false);
-      setVis(alertEl, true);
-    } else {
-      setVis(alertEl, false);
-    }
-
-    showError(slot(node, "account-error"), ui.accountErrors.get(acct.email));
-  }
-
-  /* ---------- Presets ---------- */
-
-  function renderPresets(state, accountMap, modelMap) {
-    setVis(slot(document, "presets-loading"), false);
-    const catErr = state.catalog.error;
-    setVis(slot(document, "presets-catalog-alert"), Boolean(catErr));
-
-    const canCreate = !catErr && state.accounts.length > 0 && state.catalog.models.length > 0;
-    const createReason = catErr
-      ? "模型目录读取失败"
-      : state.accounts.length === 0
-      ? "先添加账号"
-      : state.catalog.models.length === 0
-      ? "模型目录为空"
-      : "";
-
-    for (const sName of ["btn-new-preset", "btn-empty-new-preset"]) {
-      const b = slot(document, sName);
-      b.disabled = !canCreate;
-      b.title = createReason;
-    }
-    showError(slot(document, "presets-empty-hint"), createReason);
-
-    const listEl = slot(document, "presets-list");
-    setVis(slot(document, "presets-empty"), state.presets.length === 0);
-    setVis(listEl, state.presets.length > 0);
-    pruneMapKeys(ui.presetErrors, new Set(state.presets.map((p) => p.id)));
-
-    const keys = state.presets.map((preset) => {
-      let node = ui.presetNodes.get(preset.id);
-      if (!node) {
-        node = cloneTemplate("tpl-preset");
-        ui.presetNodes.set(preset.id, node);
-      }
-      patchPresetNode(node, preset, accountMap, modelMap);
-      return preset.id;
-    });
-    syncKeyedChildren(listEl, ui.presetNodes, keys);
-  }
-
-  function patchPresetNode(node, preset, accountMap, modelMap) {
-    node.dataset.presetId = preset.id;
-    const busy = ui.presetBusy.has(preset.id);
-
-    slot(node, "preset-name").textContent = preset.name;
-    const statusTag = slot(node, "preset-status-tag");
-    if (preset.status === "undeployed" && preset.fit && !preset.fit.ok) {
-      const hasOver = (preset.fit.reasons || []).some((r) => r.code === "vram_over" || r.code === "disk_over");
-      setTag(statusTag, hasOver ? "放不下" : "不能部署", "tag-danger");
-    } else {
-      const stMeta = enumMeta(PRESET_STATUS_META, preset.status);
-      setTag(statusTag, stMeta.text, stMeta.cls);
-    }
-
-    slot(node, "preset-idle").textContent =
-      preset.idle_minutes === 0 ? "关闭空闲释放" : `空闲 ${preset.idle_minutes} 分钟释放`;
-
-    const editBtn = qs(node, '[data-action="edit-preset"]');
-    const deployBtn = qs(node, '[data-action="deploy-preset"]');
-    const stopBtn = qs(node, '[data-action="stop-preset"]');
-    const delBtn = qs(node, '[data-action="delete-preset"]');
-
-    editBtn.disabled = busy || !preset.edit.allowed;
-    editBtn.title = preset.edit.reason || "";
-
-    const showDeploy =
-      preset.status === "undeployed" ||
-      preset.status === "partial" ||
-      Boolean(preset.deploy && preset.deploy.starts && preset.deploy.starts.length > 0);
-    setVis(deployBtn, showDeploy);
-    deployBtn.textContent = preset.status === "partial" ? "补起未运行" : "部署";
-    deployBtn.disabled = busy || !preset.deploy.allowed;
-    deployBtn.title = preset.deploy.reason || "";
-
-    setVis(stopBtn, preset.status !== "undeployed");
-    stopBtn.disabled = busy;
-    setVis(delBtn, preset.status === "undeployed");
-    delBtn.disabled = busy;
-
-    const planEl = slot(node, "preset-plan");
-    planEl.textContent = "";
-    const fitMachines = (preset.fit && preset.fit.machines) || [];
-    preset.machines.forEach((pm, idx) => {
-      const li = cloneTemplate("tpl-preset-machine");
-      slot(li, "pm-head").textContent = `机器 ${pm.index + 1} · ${pm.gpu} · ${shortAccount(pm.account, accountMap)}`;
-      slot(li, "pm-models").textContent = pm.models.map((id) => (modelMap.get(id) ? modelMap.get(id).name : id)).join("、");
-      patchPresetFitCell(li, fitMachines[idx]);
-      planEl.appendChild(li);
-    });
-
-    const reasons = preset.fit && !preset.fit.ok ? preset.fit.reasons || [] : [];
-    showError(slot(node, "preset-hint"), reasons.length ? `不能部署：${reasons.map((r) => r.message).join("；")}。` : "");
-    showError(slot(node, "preset-error"), ui.presetErrors.get(preset.id));
-  }
-
-  function patchPresetFitCell(li, mf) {
-    const fitEl = slot(li, "pm-fit");
-    const fitText = slot(li, "pm-fit-text");
-    const estBadge = slot(li, "pm-disk-estimated");
-    if (!mf) {
-      fitEl.className = "fitsum num muted";
-      fitText.textContent = "—";
-      setVis(estBadge, false);
-      return;
-    }
-    if (mf.ok) {
-      fitEl.className = "fitsum num verdict-ok";
-      fitText.textContent = `显存 ${fmtNum(mf.vram.need)} / ${fmtNum(mf.vram.have)} GB · 磁盘 ${fmtNum(mf.disk.need)} / ${fmtNum(mf.disk.have)} GB ✓`;
-      setVis(estBadge, Boolean(mf.disk.estimated));
-      return;
-    }
-    fitEl.className = "fitsum num verdict-no";
-    const reasons = mf.reasons || [];
-    const hasOver = reasons.some((r) => r.code === "vram_over" || r.code === "disk_over");
-    if (!hasOver && reasons.length > 0) {
-      fitText.textContent = `${reasons[0].message} ✗`;
-      setVis(estBadge, false);
-      return;
-    }
-    const vMark = mf.vram.have != null && mf.vram.need > mf.vram.have ? " ✗" : "";
-    const dMark = mf.disk.have != null && mf.disk.need > mf.disk.have ? " ✗" : "";
-    fitText.textContent = `显存 ${fmtNum(mf.vram.need)} / ${fmtNum(mf.vram.have)} GB${vMark} · 磁盘 ${fmtNum(mf.disk.need)} / ${fmtNum(mf.disk.have)} GB${dMark}`;
-    setVis(estBadge, Boolean(mf.disk.estimated));
-  }
-
-  /* ---------- Machines (no per-machine burn rate; includes_others & all extended states) ---------- */
+  /* ---------- Machines (no per-machine burn rate; NB-1 frozen ended duration) ---------- */
 
   function renderMachines(machines, accountMap, gpuMap) {
-    setVis(slot(document, "machines-loading"), false);
     setVis(slot(document, "machines-empty"), machines.length === 0);
     const listEl = slot(document, "machines-list");
     setVis(listEl, machines.length > 0);
+    listEl.classList.toggle("is-single", machines.length === 1);
 
     const activeIds = new Set(machines.map((m) => m.id));
     pruneMapKeys(ui.machineActionErrors, activeIds);
@@ -658,8 +677,10 @@
 
     const elapsedEl = slot(node, "meta-elapsed");
     if (m.phase !== "allocating" && m.phase !== "alloc_failed" && m.started_at != null) {
+      // NB-1: Freeze ended session duration at (data_at ?? now) - started_at across polls.
+      const endTs = m.phase === "ended" ? (m.data_at ?? now) : now;
       const prefix = m.phase === "deploying" || m.phase === "failed" ? "已用 " : m.phase === "ended" ? "运行 " : "已运行 ";
-      elapsedEl.textContent = ` · ${prefix}${fmtDuration(now - m.started_at)}`;
+      elapsedEl.textContent = ` · ${prefix}${fmtDuration(endTs - m.started_at)}`;
       setVis(elapsedEl, true);
     } else {
       setVis(elapsedEl, false);
@@ -686,7 +707,6 @@
   }
 
   function patchMachineStatusBoxes(node, m, now) {
-    // Allocating retry countdown
     const showAlloc = m.phase === "allocating" && Boolean(m.allocating);
     setVis(slot(node, "alloc-box"), showAlloc);
     if (showAlloc) {
@@ -696,13 +716,11 @@
         `正在申请 ${m.gpu}：暂时没货，每 3 分钟自动重试。已重试 第 ${m.allocating.attempt} 次${retryStr}（最多重试 2 小时）。`;
     }
 
-    // Alloc failed
     setVis(slot(node, "alloc-failed-box"), m.phase === "alloc_failed");
     if (m.phase === "alloc_failed") {
       slot(node, "alloc-failed-text").textContent = `申请失败：${(m.failure && m.failure.message) || "未申请到可用 GPU"}`;
     }
 
-    // Deployment steps
     const showSteps = Boolean(m.steps && m.steps.length > 0 && (m.phase === "deploying" || m.phase === "failed"));
     setVis(slot(node, "steps-box"), showSteps);
     if (showSteps) {
@@ -721,7 +739,6 @@
       }
     }
 
-    // Machine-level alert / releasing banner
     const alertBox = slot(node, "machine-alert");
     const alertReauth = slot(node, "machine-alert-reauth");
     if (m.alert) {
@@ -740,7 +757,6 @@
       setVis(alertBox, false);
     }
 
-    // Deploy failed (distinguish deterministic auto-release vs N=0 no auto-release)
     setVis(slot(node, "failure-box"), m.phase === "failed");
     if (m.phase === "failed") {
       const f = m.failure;
@@ -762,17 +778,13 @@
         policyEl.textContent = "空闲自动释放已设为关闭：部署失败后也不会自动释放，机器可能仍在计费，请手动停止并释放。";
       }
       setVis(policyEl, true);
-      setVis(slot(node, "failure-log-tail"), false);
     }
 
-    // Release failed
     setVis(slot(node, "release-error-box"), m.phase === "release_failed");
     if (m.phase === "release_failed") {
       slot(node, "release-error-text").textContent = `释放失败：${m.release_error || "停止 Colab 会话失败"}。机器可能仍在运行并计费。`;
-      setVis(slot(node, "release-error-log"), false);
     }
 
-    // Ended summary ("会话已结束 + 本次花费")
     setVis(slot(node, "ended-box"), m.phase === "ended");
     if (m.phase === "ended") {
       const reasonTxt = m.ended ? enumLabel(ENDED_REASON_LABELS, m.ended.reason) : "已结束";
@@ -791,28 +803,25 @@
     const stale = Boolean(m.alert && (m.alert.kind === "status_unknown" || m.alert.kind === "task_lost"));
     const activeBody = m.phase !== "allocating" && m.phase !== "alloc_failed" && m.phase !== "ended";
 
-    // Instances table
-    const instWrap = slot(node, "instances-wrap");
+    const instList = slot(node, "instances-list");
     const showInst = activeBody && Boolean(m.instances && m.instances.length > 0);
-    setVis(instWrap, showInst);
+    setVis(instList, showInst);
     if (showInst) {
-      instWrap.className = stale ? "tbl-wrap stale" : "tbl-wrap";
-      const tbody = slot(node, "instances-body");
-      tbody.textContent = "";
+      instList.className = stale ? "mlist stale" : "mlist";
+      instList.textContent = "";
       for (const inst of m.instances) {
-        const tr = cloneTemplate("tpl-machine-instance");
-        slot(tr, "inst-name").textContent = inst.name;
-        slot(tr, "inst-kind").textContent = enumLabel(MODEL_KIND_LABELS, inst.kind);
-        slot(tr, "inst-served").textContent = inst.served_name;
+        const li = cloneTemplate("tpl-machine-instance");
+        slot(li, "inst-name").textContent = inst.name;
+        slot(li, "inst-kind").textContent = `· ${enumLabel(MODEL_KIND_LABELS, inst.kind)}`;
+        slot(li, "inst-served").textContent = inst.served_name;
         const iMeta = enumMeta(INSTANCE_STATE_META, inst.state);
-        const stTag = slot(tr, "inst-state");
+        const stTag = slot(li, "inst-state");
         setTag(stTag, inst.progress ? `${iMeta.text} ${inst.progress}` : iMeta.text, iMeta.cls);
         stTag.title = inst.error || "";
-        tbody.appendChild(tr);
+        instList.appendChild(li);
       }
     }
 
-    // Real-time resource meters
     const metersBox = slot(node, "meters-box");
     const showMeters = activeBody && m.resources != null;
     setVis(metersBox, showMeters);
@@ -827,10 +836,8 @@
         applyMeter(slot(node, `${k}-bar`), slot(node, `${k}-fill`), slot(node, `meter-${k}`), u, t);
         slot(node, `${k}-text`).textContent = `${u.toFixed(1)} / ${fmtNum(t)} GB`;
       }
-      setVis(slot(node, "disk-estimated"), Boolean(r.disk_estimated));
     }
 
-    // Idle auto-release control
     const idleBox = slot(node, "idle-box");
     const showIdle = m.idle != null && m.phase === "running" && !stale;
     setVis(idleBox, showIdle);
@@ -855,7 +862,6 @@
       showError(slot(node, "idle-error"), ui.idleErrors.get(m.id));
     }
 
-    // Action buttons
     const actionsEl = slot(node, "machine-actions");
     const btnStop = slot(node, "btn-stop");
     const btnReleasing = slot(node, "btn-releasing");
@@ -913,6 +919,301 @@
     syncKeyedChildren(listEl, ui.unmanagedNodes, keys);
   }
 
+  /* ---------- Presets (Template B split master-detail + editor) ---------- */
+
+  function renderPresets(state, accountMap, gpuMap, modelMap) {
+    setVis(slot(document, "presets-loading"), false);
+    const catErr = state.catalog.error;
+    setVis(slot(document, "presets-catalog-alert"), Boolean(catErr));
+
+    const canCreate = !catErr && state.accounts.length > 0 && state.catalog.models.length > 0;
+    const createReason = catErr
+      ? "模型目录读取失败"
+      : state.accounts.length === 0
+      ? "先在「账号」页添加账号。"
+      : state.catalog.models.length === 0
+      ? "模型目录为空"
+      : "";
+
+    for (const sName of ["btn-new-preset", "btn-empty-new-preset"]) {
+      const b = slot(document, sName);
+      b.disabled = !canCreate;
+      b.title = createReason;
+    }
+    showError(slot(document, "presets-empty-hint"), createReason);
+    setVis(slot(document, "btn-empty-goto-accounts"), state.accounts.length === 0);
+
+    const presets = state.presets || [];
+    pruneMapKeys(ui.presetErrors, new Set(presets.map((p) => p.id)));
+
+    if (ui.pendingSelectPresetId && presets.some((p) => p.id === ui.pendingSelectPresetId)) {
+      ui.selectedPresetId = ui.pendingSelectPresetId;
+      ui.pendingSelectPresetId = null;
+    }
+    if (!presets.some((p) => p.id === ui.selectedPresetId)) {
+      ui.selectedPresetId = presets.length > 0 ? presets[0].id : null;
+    }
+
+    const showSplit = presets.length > 0 || ui.editor.open;
+    setVis(slot(document, "presets-empty"), !showSplit);
+    const splitEl = slot(document, "presets-split");
+    setVis(splitEl, showSplit);
+    splitEl.classList.toggle("is-solo", presets.length === 0 && ui.editor.open);
+
+    const listEl = slot(document, "presets-list");
+    setVis(listEl, presets.length > 0);
+    const keys = presets.map((preset) => {
+      let node = ui.presetNodes.get(preset.id);
+      if (!node) {
+        node = cloneTemplate("tpl-preset-list-item");
+        ui.presetNodes.set(preset.id, node);
+      }
+      patchPresetListItem(node, preset, accountMap);
+      return preset.id;
+    });
+    syncKeyedChildren(listEl, ui.presetNodes, keys);
+
+    const detailEl = slot(document, "preset-detail");
+    const selectedPreset = presets.find((p) => p.id === ui.selectedPresetId) || null;
+    const showDetail = !ui.editor.open && selectedPreset != null;
+    setVis(detailEl, showDetail);
+    if (showDetail) {
+      renderPresetDetail(detailEl, selectedPreset, accountMap, gpuMap, modelMap);
+    }
+    setVis(slot(document, "preset-editor"), ui.editor.open);
+  }
+
+  function patchPresetListItem(node, preset, accountMap) {
+    node.dataset.presetId = preset.id;
+    const btn = qs(node, ".plist-btn");
+    const isSel = ui.editor.open ? ui.editor.presetId === preset.id : ui.selectedPresetId === preset.id;
+    btn.classList.toggle("is-sel", isSel);
+    btn.setAttribute("aria-current", isSel ? "true" : "false");
+
+    slot(node, "pl-name").textContent = preset.name;
+    const badge = presetStatusBadge(preset);
+    setTag(slot(node, "pl-status-tag"), badge.text, badge.cls);
+
+    const accts = Array.from(new Set(preset.machines.map((m) => shortAccount(m.account, accountMap)))).join("、");
+    const modelCount = preset.machines.reduce((acc, m) => acc + (m.models ? m.models.length : 0), 0);
+    slot(node, "pl-sub").textContent = `${preset.machines.length} 台 · ${accts} · ${modelCount} 个模型`;
+  }
+
+  function renderPresetDetail(detailEl, preset, accountMap, gpuMap, modelMap) {
+    detailEl.dataset.presetId = preset.id;
+    const busy = ui.presetBusy.has(preset.id);
+
+    slot(detailEl, "pd-name").textContent = preset.name;
+    const badge = presetStatusBadge(preset);
+    setTag(slot(detailEl, "pd-status-tag"), badge.text, badge.cls);
+
+    const idleTxt = preset.idle_minutes === 0 ? "关闭空闲释放" : `空闲 ${preset.idle_minutes} 分钟释放`;
+    slot(detailEl, "pd-meta").textContent = `${idleTxt} · 放置核算由后端按模型目录和显卡表给出`;
+
+    const deployBtn = qs(detailEl, '[data-action="deploy-preset"]');
+    const stopBtn = qs(detailEl, '[data-action="stop-preset"]');
+    const editBtn = qs(detailEl, '[data-action="edit-preset"]');
+    const delBtn = qs(detailEl, '[data-action="delete-preset"]');
+
+    const showDeploy =
+      preset.status === "undeployed" ||
+      preset.status === "partial" ||
+      Boolean(preset.deploy && preset.deploy.starts && preset.deploy.starts.length > 0);
+    setVis(deployBtn, showDeploy);
+    deployBtn.textContent = preset.status === "partial" ? "补起未运行" : "部署";
+    deployBtn.disabled = busy || !preset.deploy.allowed;
+    deployBtn.title = preset.deploy.reason || "";
+
+    setVis(stopBtn, preset.status !== "undeployed");
+    stopBtn.disabled = busy;
+
+    editBtn.disabled = busy || !preset.edit.allowed;
+    editBtn.title = preset.edit.reason || "";
+
+    setVis(delBtn, preset.status === "undeployed");
+    delBtn.disabled = busy;
+
+    const reasons = preset.fit && !preset.fit.ok ? preset.fit.reasons || [] : [];
+    showError(slot(detailEl, "pd-hint"), reasons.length ? `不能部署：${reasons.map((r) => r.message).join("；")}。` : "");
+    showError(slot(detailEl, "pd-error"), ui.presetErrors.get(preset.id));
+
+    const machinesWrap = slot(detailEl, "pd-machines");
+    machinesWrap.textContent = "";
+    const fitMachines = (preset.fit && preset.fit.machines) || [];
+
+    preset.machines.forEach((pm, idx) => {
+      const block = cloneTemplate("tpl-preset-detail-machine");
+      const gpuInfo = gpuMap.get(pm.gpu);
+      slot(block, "pdm-head").textContent =
+        `机器 ${pm.index + 1} · ${pm.gpu}${gpuInfo ? ` ${fmtNum(gpuInfo.vram_gib)} GB` : ""} · ${shortAccount(pm.account, accountMap)}`;
+
+      const mList = slot(block, "pdm-models");
+      for (const mid of pm.models) {
+        const li = cloneTemplate("tpl-preset-detail-model");
+        const mInfo = modelMap.get(mid);
+        slot(li, "pdmm-name").textContent = mInfo ? mInfo.name : mid;
+        slot(li, "pdmm-need").textContent = mInfo ? `显存 ${fmtNum(mInfo.vram_gib)} · 磁盘 ${fmtNum(mInfo.disk_gib)} GB` : "";
+        mList.appendChild(li);
+      }
+
+      const mf = fitMachines[idx];
+      const verdictEl = slot(block, "pdm-verdict");
+      if (mf) {
+        applyMeter(slot(block, "pdm-vram-bar"), slot(block, "pdm-vram-fill"), slot(block, "pdm-vram-meter"), mf.vram.need, mf.vram.have);
+        slot(block, "pdm-vram-text").textContent = `${fmtNum(mf.vram.need)} / ${fmtNum(mf.vram.have)} GB`;
+        applyMeter(slot(block, "pdm-disk-bar"), slot(block, "pdm-disk-fill"), slot(block, "pdm-disk-meter"), mf.disk.need, mf.disk.have);
+        slot(block, "pdm-disk-text").textContent = `${fmtNum(mf.disk.need)} / ${fmtNum(mf.disk.have)} GB`;
+        setVis(slot(block, "pdm-disk-estimated"), Boolean(mf.disk.estimated));
+        verdictEl.className = mf.ok ? "verdict verdict-ok" : "verdict verdict-no";
+        verdictEl.textContent = mf.ok ? "✓ 放得下" : `✗ ${(mf.reasons || []).map((r) => r.message).join("；") || "检查未通过"}`;
+        setVis(verdictEl, true);
+      } else {
+        setVis(slot(block, "pdm-meters"), false);
+        setVis(verdictEl, false);
+      }
+      machinesWrap.appendChild(block);
+    });
+  }
+
+  /* ---------- Accounts (Template B wide table + alerts + OAuth drawer) ---------- */
+
+  function renderAccounts(accounts) {
+    setVis(slot(document, "accounts-loading"), false);
+    setVis(slot(document, "accounts-empty"), accounts.length === 0);
+    setVis(slot(document, "accounts-table-wrap"), accounts.length > 0);
+    setVis(slot(document, "accounts-note"), accounts.length > 0);
+    pruneMapKeys(ui.accountErrors, new Set(accounts.map((a) => a.email)));
+
+    const tbody = slot(document, "accounts-list");
+    const keys = accounts.map((acct) => {
+      let row = ui.accountNodes.get(acct.email);
+      if (!row) {
+        row = cloneTemplate("tpl-account-row");
+        ui.accountNodes.set(acct.email, row);
+      }
+      patchAccountRow(row, acct);
+      return acct.email;
+    });
+    syncKeyedChildren(tbody, ui.accountNodes, keys);
+    renderAccountAlerts(accounts);
+  }
+
+  function patchAccountRow(row, acct) {
+    row.id = accountAnchorId(acct.email);
+    row.dataset.account = acct.email;
+    const busy = ui.accountBusy.has(acct.email);
+
+    slot(row, "email-masked").textContent = acct.email_masked;
+    const authMeta = enumMeta(AUTH_META, acct.auth);
+    setTag(slot(row, "auth-tag"), authMeta.text, authMeta.cls);
+
+    const balEl = slot(row, "balance-text");
+    const belowTag = slot(row, "below-threshold-tag");
+    if (acct.balance == null) {
+      balEl.textContent = "—";
+      balEl.classList.add("muted");
+      setVis(belowTag, false);
+    } else {
+      balEl.textContent = acct.balance.toFixed(2);
+      balEl.classList.remove("muted");
+      setVis(belowTag, Boolean(acct.below_threshold));
+      if (acct.below_threshold) {
+        setTag(belowTag, `低于 ${fmtNum(acct.threshold)}`, acct.action === "release" ? "tag-danger" : "tag-warn");
+      }
+    }
+
+    const rateEl = slot(row, "rate-text");
+    if (acct.auth === "reauth_required" || acct.rate_hourly == null) {
+      rateEl.textContent = "—";
+      rateEl.classList.add("muted");
+    } else if (acct.rate_hourly > 0) {
+      rateEl.textContent = `${acct.rate_hourly.toFixed(2)} / 时`;
+      rateEl.classList.remove("muted");
+    } else {
+      rateEl.textContent = acct.machines_count > 0 ? "申请中" : "未运行";
+      rateEl.classList.add("muted");
+    }
+
+    const hoursEl = slot(row, "hours-left-text");
+    hoursEl.textContent = acct.hours_left != null ? `${acct.hours_left.toFixed(1)} 时` : "—";
+    hoursEl.classList.toggle("muted", acct.hours_left == null);
+
+    const thInput = slot(row, "threshold-input");
+    const thSelect = slot(row, "threshold-action");
+    thInput.disabled = busy;
+    thSelect.disabled = busy;
+    if (document.activeElement !== thInput && !busy) thInput.value = String(acct.threshold);
+    if (document.activeElement !== thSelect && !busy) thSelect.value = acct.action;
+
+    const gpusEl = slot(row, "gpus");
+    gpusEl.textContent = "";
+    if (!acct.gpus || acct.gpus.length === 0) {
+      const span = document.createElement("span");
+      span.className = "muted";
+      span.textContent = "—";
+      gpusEl.appendChild(span);
+    } else {
+      for (const g of acct.gpus) {
+        const gNode = cloneTemplate("tpl-account-gpu");
+        gNode.textContent = g.id;
+        gNode.className = g.eligible ? "gpu" : "gpu is-no";
+        gNode.title = g.eligible ? (g.vram_gib != null ? `${g.id} ${fmtNum(g.vram_gib)} GB` : g.id) : "此账号无资格";
+        gpusEl.appendChild(gNode);
+      }
+    }
+
+    slot(row, "machines-count").textContent = String(acct.machines_count);
+
+    const reauthBtn = qs(row, '[data-action="reauth-account"]');
+    const delBtn = qs(row, '[data-action="delete-account"]');
+    setVis(reauthBtn, acct.auth === "reauth_required");
+    reauthBtn.disabled = busy;
+    delBtn.disabled = busy || !acct.deletable;
+    delBtn.title = acct.delete_reason || "";
+  }
+
+  function renderAccountAlerts(accounts) {
+    const wrap = slot(document, "accounts-alerts");
+    wrap.textContent = "";
+    let count = 0;
+
+    for (const acct of accounts) {
+      if (acct.auth === "reauth_required") {
+        const p = cloneTemplate("tpl-account-alert");
+        p.className = "alert alert-danger";
+        slot(p, "aa-text").textContent =
+          `${acct.email_masked} 授权已过期：读不到余额、可申请 GPU 和这个账号下的机器状态，机器可能仍在运行并计费。`;
+        const btn = slot(p, "aa-reauth");
+        btn.dataset.account = acct.email;
+        btn.dataset.masked = acct.email_masked;
+        btn.disabled = ui.accountBusy.has(acct.email);
+        setVis(btn, true);
+        wrap.appendChild(p);
+        count += 1;
+      } else if (acct.below_threshold && acct.balance != null) {
+        const p = cloneTemplate("tpl-account-alert");
+        p.className = "alert";
+        const actText = acct.action === "release" ? "按设置自动释放这个账号的机器。" : "按设置只提醒，机器继续运行。";
+        slot(p, "aa-text").textContent =
+          `${acct.email_masked} 余额 ${acct.balance.toFixed(2)} 低于阈值 ${fmtNum(acct.threshold)}：${actText}`;
+        setVis(slot(p, "aa-reauth"), false);
+        wrap.appendChild(p);
+        count += 1;
+      }
+
+      const err = ui.accountErrors.get(acct.email);
+      if (err) {
+        const p = document.createElement("p");
+        p.className = "fail-line";
+        p.setAttribute("role", "alert");
+        p.textContent = `${acct.email_masked}：${err}`;
+        wrap.appendChild(p);
+        count += 1;
+      }
+    }
+    setVis(wrap, count > 0);
+  }
+
   /* ---------- Gateway & Catalog ---------- */
 
   function renderGateway(gw) {
@@ -962,7 +1263,7 @@
       stTag.title = r.detail || "";
 
       const testBtn = qs(tr, '[data-action="test-route"]');
-      setVis(testBtn, r.kind === "llm" && (r.state === "available" || r.state === "available_unknown"));
+      setVis(testBtn, r.kind === "llm" && isRouteAvailable(r));
       testBtn.disabled = ui.gateway.testingModel === r.served_name;
       rtBody.appendChild(tr);
     }
@@ -985,21 +1286,20 @@
         `models.json 读取失败：${loc}${cat.error.message}。改好后点「重新读取」。`;
     }
 
-    const gpusBox = slot(document, "catalog-gpus-box");
-    const hasGpus = Boolean(cat.gpus && cat.gpus.length > 0);
-    setVis(gpusBox, hasGpus);
-    if (hasGpus) {
-      const gpusEl = slot(document, "catalog-gpus");
-      gpusEl.textContent = "";
-      for (const g of cat.gpus) {
-        const item = cloneTemplate("tpl-catalog-gpu");
-        slot(item, "cg-text").textContent = `${g.id} ${fmtNum(g.vram_gib)} GB / 磁盘 ${fmtNum(g.disk_gib)} GB`;
-        setVis(slot(item, "cg-disk-estimated"), Boolean(g.disk_estimated));
-        gpusEl.appendChild(item);
+    const gpus = cat.gpus || [];
+    setVis(slot(document, "catalog-gpus-card"), gpus.length > 0);
+    if (gpus.length > 0) {
+      slot(document, "catalog-concurrency").textContent = `单账号并发上限 ${cat.max_machines_per_account} 台`;
+      const gBody = slot(document, "catalog-gpus");
+      gBody.textContent = "";
+      for (const g of gpus) {
+        const tr = cloneTemplate("tpl-catalog-gpu-row");
+        slot(tr, "cg-id").textContent = g.id;
+        slot(tr, "cg-vram").textContent = `${fmtNum(g.vram_gib)} GB`;
+        slot(tr, "cg-disk").textContent = `${fmtNum(g.disk_gib)} GB`;
+        setVis(slot(tr, "cg-disk-estimated"), Boolean(g.disk_estimated));
+        gBody.appendChild(tr);
       }
-      const concEl = slot(document, "catalog-concurrency");
-      concEl.textContent = ` · 单账号并发上限 ${cat.max_machines_per_account} 台`;
-      setVis(concEl, true);
     }
 
     const models = cat.models || [];
@@ -1022,7 +1322,6 @@
         slot(tr, "cm-served").textContent = m.served_name;
         slot(tr, "cm-vram").textContent = `${fmtNum(m.vram_gib)} GB`;
         slot(tr, "cm-disk").textContent = `${fmtNum(m.disk_gib)} GB`;
-        setVis(slot(tr, "cm-disk-estimated"), Boolean(m.disk_estimated));
         tbody.appendChild(tr);
       }
     }
@@ -1040,6 +1339,16 @@
     return { account, gpu, models: firstModel ? [firstModel] : [] };
   }
 
+  function rerenderPresets() {
+    if (!ui.state) return;
+    renderPresets(
+      ui.state,
+      new Map(ui.state.accounts.map((a) => [a.email, a])),
+      new Map(ui.state.catalog.gpus.map((g) => [g.id, g])),
+      new Map(ui.state.catalog.models.map((m) => [m.id, m]))
+    );
+  }
+
   function openPresetEditor(preset) {
     if (!ui.state) return;
     clearTimeout(ui.editor.checkTimer);
@@ -1055,17 +1364,17 @@
         : [makeDefaultEditorMachine()],
       fit: preset ? preset.fit || null : null,
     });
-    const form = slot(document, "preset-editor");
-    setVis(form, true);
+    if (preset) ui.selectedPresetId = preset.id;
+    rerenderPresets();
     renderEditor();
     scheduleEditorCheck(true);
-    form.scrollIntoView({ block: "nearest" });
   }
 
   function closePresetEditor() {
     clearTimeout(ui.editor.checkTimer);
     Object.assign(ui.editor, { open: false, presetId: null, fit: null, error: null });
-    setVis(slot(document, "preset-editor"), false);
+    if (ui.state) rerenderPresets();
+    else setVis(slot(document, "preset-editor"), false);
   }
 
   function renderEditor() {
@@ -1130,7 +1439,7 @@
         radio.disabled = ineligible;
         if (ineligible) choice.classList.add("is-disabled");
         slot(choice, "gpu-text").textContent = ineligible
-          ? `${gid} · 此账号无资格`
+          ? `${gid} · 无资格`
           : `${gid}${cg ? ` · ${fmtNum(cg.vram_gib)} GB` : ""}`;
         gpusWrap.appendChild(choice);
       }
@@ -1152,7 +1461,6 @@
           noteEl.textContent = m.note ? `· ${m.note}` : "";
           setVis(noteEl, Boolean(m.note));
           slot(row, "model-need").textContent = `显存 ${fmtNum(m.vram_gib)} · 磁盘 ${fmtNum(m.disk_gib)} GB`;
-          setVis(slot(row, "model-disk-estimated"), Boolean(m.disk_estimated));
           grpItems.appendChild(row);
         }
         modelsWrap.appendChild(grp);
@@ -1270,11 +1578,13 @@
         presetId = created.id;
         ui.editor.presetId = presetId;
       }
+      ui.pendingSelectPresetId = presetId;
       if (andDeploy) {
         await apiFetch("POST", `/api/presets/${encodeURIComponent(presetId)}/deploy`, {});
       }
       ui.editor.saving = false;
-      closePresetEditor();
+      clearTimeout(ui.editor.checkTimer);
+      Object.assign(ui.editor, { open: false, presetId: null, fit: null, error: null });
       await pollState(true);
     } catch (err) {
       ui.editor.saving = false;
@@ -1450,13 +1760,12 @@
 
   /* ---------- Action handlers (no optimistic state; await server truth) ---------- */
 
-  async function runAccountMutation(acctNode, fn) {
-    const email = acctNode.dataset.account;
+  async function runAccountMutation(acctRow, fn) {
+    const email = acctRow.dataset.account;
     if (!email || ui.accountBusy.has(email)) return;
-    const prev = ui.state && ui.state.accounts.find((a) => a.email === email);
     ui.accountErrors.delete(email);
     ui.accountBusy.add(email);
-    if (prev) patchAccountNode(acctNode, prev);
+    if (ui.state) renderAccounts(ui.state.accounts);
     try {
       await fn(email);
       ui.accountBusy.delete(email);
@@ -1464,31 +1773,28 @@
     } catch (err) {
       ui.accountBusy.delete(email);
       ui.accountErrors.set(email, err.message);
-      if (prev) patchAccountNode(acctNode, prev);
+      if (ui.state) renderAccounts(ui.state.accounts);
     }
   }
 
-  function handleAccountThresholdSave(acctNode) {
-    const rawVal = Number(slot(acctNode, "threshold-input").value);
-    const action = slot(acctNode, "threshold-action").value;
+  function handleAccountThresholdSave(acctRow) {
+    const rawVal = Number(slot(acctRow, "threshold-input").value);
+    const action = slot(acctRow, "threshold-action").value;
     if (Number.isNaN(rawVal) || rawVal < 0) {
-      const email = acctNode.dataset.account;
-      ui.accountErrors.set(email, "阈值必须是大于等于 0 的数字");
-      const prev = ui.state && ui.state.accounts.find((a) => a.email === email);
-      if (prev) patchAccountNode(acctNode, prev);
+      ui.accountErrors.set(acctRow.dataset.account, "阈值必须是大于等于 0 的数字");
+      if (ui.state) renderAccounts(ui.state.accounts);
       return;
     }
-    runAccountMutation(acctNode, (email) =>
+    runAccountMutation(acctRow, (email) =>
       apiFetch("PUT", `/api/accounts/${encodeURIComponent(email)}/threshold`, { threshold: rawVal, action })
     );
   }
 
-  function handleAccountDelete(acctNode) {
-    runAccountMutation(acctNode, (email) => apiFetch("DELETE", `/api/accounts/${encodeURIComponent(email)}`, {}));
+  function handleAccountDelete(acctRow) {
+    runAccountMutation(acctRow, (email) => apiFetch("DELETE", `/api/accounts/${encodeURIComponent(email)}`, {}));
   }
 
-  async function handlePresetAction(presetNode, action) {
-    const pid = presetNode.dataset.presetId;
+  async function handlePresetAction(pid, action) {
     if (!pid || ui.presetBusy.has(pid)) return;
     ui.presetErrors.delete(pid);
     ui.presetBusy.add(pid);
@@ -1641,21 +1947,57 @@
   /* ---------- Event delegation ---------- */
 
   function openReauth(email, masked) {
+    switchTab("accounts");
     const oauthDetails = slot(document, "oauth-details");
     oauthDetails.open = true;
     startOAuthFlow(email, masked);
     oauthDetails.scrollIntoView({ block: "nearest" });
   }
 
+  function currentDetailPresetId() {
+    const detailEl = slot(document, "preset-detail");
+    return (detailEl && detailEl.dataset.presetId) || ui.selectedPresetId;
+  }
+
   const CLICK_ACTIONS = {
+    "select-tab": (btn) => switchTab(btn.dataset.tab),
+    "goto-tab": (btn) => switchTab(btn.dataset.targetTab),
+    "todo-jump": (btn, ev) => {
+      ev.preventDefault();
+      navigateToAnchor(btn.getAttribute("href"));
+    },
+    "onboarding-add-account": () => {
+      switchTab("accounts");
+      if (ui.state && ui.state.accounts.length === 0) {
+        const oauthDetails = slot(document, "oauth-details");
+        oauthDetails.open = true;
+        if (!ui.oauth.flowId && !ui.oauth.loading) startOAuthFlow(null, null);
+        oauthDetails.scrollIntoView({ block: "nearest" });
+      }
+    },
+    "onboarding-new-preset": () => {
+      switchTab("presets");
+      openPresetEditor(null);
+    },
+    "select-preset": (btn) => {
+      const li = btn.closest(".plist-item");
+      if (!li) return;
+      ui.pendingSelectPresetId = null;
+      ui.selectedPresetId = li.dataset.presetId;
+      if (ui.editor.open) closePresetEditor();
+      else rerenderPresets();
+    },
     "oauth-open": () => ui.oauth.url && window.open(ui.oauth.url, "_blank", "noopener,noreferrer"),
     "oauth-copy": (btn) => copyString(ui.oauth.url, btn),
     "oauth-refresh": () => startOAuthFlow(ui.oauth.reauthEmail, ui.oauth.reauthMasked),
     "oauth-submit": () => submitOAuthCode(),
     "oauth-cancel": () => resetOAuthDrawer(),
     "reauth-account": (btn) => {
-      const n = btn.closest(".acct");
-      if (n) openReauth(n.dataset.account, slot(n, "email-masked").textContent);
+      const row = btn.closest(".acct");
+      if (row) openReauth(row.dataset.account, slot(row, "email-masked").textContent);
+    },
+    "reauth-alert-account": (btn) => {
+      if (btn.dataset.account) openReauth(btn.dataset.account, btn.dataset.masked || btn.dataset.account);
     },
     "reauth-machine-account": (btn) => {
       const n = btn.closest(".machine");
@@ -1665,16 +2007,15 @@
       openReauth(m.account, acct ? acct.email_masked : m.account);
     },
     "delete-account": (btn) => btn.closest(".acct") && handleAccountDelete(btn.closest(".acct")),
-    "save-threshold": (btn) => btn.closest(".acct") && handleAccountThresholdSave(btn.closest(".acct")),
     "new-preset": () => openPresetEditor(null),
-    "edit-preset": (btn) => {
-      const n = btn.closest(".preset");
-      const p = n && ui.state && ui.state.presets.find((x) => x.id === n.dataset.presetId);
+    "edit-preset": () => {
+      const pid = currentDetailPresetId();
+      const p = pid && ui.state && ui.state.presets.find((x) => x.id === pid);
       if (p) openPresetEditor(p);
     },
-    "deploy-preset": (btn) => btn.closest(".preset") && handlePresetAction(btn.closest(".preset"), "deploy-preset"),
-    "stop-preset": (btn) => btn.closest(".preset") && handlePresetAction(btn.closest(".preset"), "stop-preset"),
-    "delete-preset": (btn) => btn.closest(".preset") && handlePresetAction(btn.closest(".preset"), "delete-preset"),
+    "deploy-preset": () => handlePresetAction(currentDetailPresetId(), "deploy-preset"),
+    "stop-preset": () => handlePresetAction(currentDetailPresetId(), "stop-preset"),
+    "delete-preset": () => handlePresetAction(currentDetailPresetId(), "delete-preset"),
     "add-editor-machine": () => {
       ui.editor.machines.push(makeDefaultEditorMachine());
       renderEditor();
@@ -1708,6 +2049,11 @@
     const appEl = document.getElementById("app");
     const oauthDetails = slot(document, "oauth-details");
 
+    window.addEventListener("hashchange", () => {
+      const parsed = parseRouteHash(location.hash);
+      switchTab(parsed.tab, { skipHash: location.hash === `#tab=${parsed.tab}`, scrollId: parsed.anchor });
+    });
+
     oauthDetails.addEventListener("toggle", () => {
       if (oauthDetails.open && !ui.oauth.flowId && !ui.oauth.loading) {
         startOAuthFlow(ui.oauth.reauthEmail, ui.oauth.reauthMasked);
@@ -1730,18 +2076,18 @@
     );
 
     appEl.addEventListener("click", (ev) => {
-      const btn = ev.target.closest("[data-action]");
-      if (!btn || btn.disabled) return;
-      const fn = CLICK_ACTIONS[btn.dataset.action];
-      if (fn) fn(btn);
+      const el = ev.target.closest("[data-action]");
+      if (!el || el.disabled) return;
+      const fn = CLICK_ACTIONS[el.dataset.action];
+      if (fn) fn(el, ev);
     });
 
     appEl.addEventListener("change", (ev) => {
       const target = ev.target;
       if (!target) return;
       if (target.matches('[data-slot="threshold-input"], [data-slot="threshold-action"]')) {
-        const acctNode = target.closest(".acct");
-        if (acctNode) handleAccountThresholdSave(acctNode);
+        const acctRow = target.closest(".acct");
+        if (acctRow) handleAccountThresholdSave(acctRow);
         return;
       }
       if (target.matches('[data-action="set-idle"]')) {
@@ -1791,6 +2137,9 @@
   /* ---------- Bootstrap ---------- */
 
   function init() {
+    const initial = parseRouteHash(location.hash);
+    ui.pendingScrollId = initial.anchor;
+    switchTab(initial.tab, { skipHash: !location.hash || location.hash === `#tab=${initial.tab}` });
     bindEvents();
     pollState(true);
     ui.pollTimer = setInterval(() => pollState(false), POLL_MS);

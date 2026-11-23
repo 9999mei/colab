@@ -35,8 +35,11 @@
     --sp-5: 24px;
     --radius: 8px;
     --radius-sm: 5px;
-    --page-width: 880px;
-    --log-height: 220px;
+    --nav-width: 200px;
+    --main-width: 1100px;
+    --card-min: 420px;
+    --list-width: 300px;
+    --log-height: 200px;
     --bar-height: 8px;
     --meter-label: 4em;
     --dim: 0.5;
@@ -50,9 +53,9 @@
     font: var(--fs-md)/1.6 var(--font-sans);
   }
   code, pre { font-family: var(--font-mono); font-size: var(--fs-sm); }
-  h1 { margin: 0; font-size: var(--fs-xl); }
-  h2 { margin: 0 0 var(--sp-3); font-size: var(--fs-lg); }
-  h3 { margin: 0; font-size: var(--fs-md); }
+  h1 { margin: 0; font-size: var(--fs-xl); line-height: 1.3; }
+  h2 { margin: 0 0 var(--sp-3); font-size: var(--fs-lg); line-height: 1.3; }
+  h3 { margin: 0; font-size: var(--fs-md); line-height: 1.4; }
   .muted { color: var(--c-muted); }
   .num { font-variant-numeric: tabular-nums; }
 
@@ -61,9 +64,79 @@
     outline-offset: 2px;
   }
 
-  .page { max-width: var(--page-width); margin: 0 auto; padding: var(--sp-5) var(--sp-4); }
-  .head { margin-bottom: var(--sp-4); }
-  .head p { margin: var(--sp-1) 0 0; overflow-wrap: anywhere; }
+  /* 外壳：左固定导航 + 右内容 */
+  .shell {
+    display: grid;
+    grid-template-columns: var(--nav-width) minmax(0, 1fr);
+    min-height: 100vh;
+  }
+  .nav {
+    background: var(--c-surface);
+    border-right: 1px solid var(--c-border);
+  }
+  .nav-inner {
+    position: sticky;
+    top: 0;
+    max-height: 100vh;
+    overflow-y: auto;
+    padding: var(--sp-4) var(--sp-3);
+  }
+  .nav-title {
+    margin: 0 var(--sp-2) var(--sp-4);
+    font-weight: 600;
+    font-size: var(--fs-lg);
+    line-height: 1.3;
+  }
+  .nav-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+  }
+  .nav-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: var(--sp-2);
+    width: 100%;
+    padding: var(--sp-2) var(--sp-3);
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--c-text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .nav-item:hover { background: var(--c-bg); }
+  .nav-item.is-active {
+    background: var(--c-primary-weak);
+    color: var(--c-primary);
+    text-shadow: 0.25px 0 0 currentColor, -0.25px 0 0 currentColor;
+  }
+  .nav-item .tag { margin-left: 0; text-shadow: none; }
+  .nav-foot {
+    margin: var(--sp-5) var(--sp-2) 0;
+    font-size: var(--fs-xs);
+    color: var(--c-muted);
+    overflow-wrap: anywhere;
+  }
+  .nav-foot code { font-size: var(--fs-xs); }
+
+  .main {
+    min-width: 0;
+    padding: var(--sp-5);
+    max-width: var(--main-width);
+  }
+  .page-head {
+    display: flex;
+    gap: var(--sp-3);
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    margin-bottom: var(--sp-4);
+  }
+  .page-head-meta { font-size: var(--fs-sm); overflow-wrap: anywhere; }
 
   .card {
     background: var(--c-surface);
@@ -73,144 +146,185 @@
     margin-bottom: var(--sp-4);
   }
   .card-head {
-    display: flex; gap: var(--sp-3); align-items: baseline; justify-content: space-between;
-    flex-wrap: wrap; margin-bottom: var(--sp-3);
+    display: flex;
+    gap: var(--sp-3);
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    margin-bottom: var(--sp-3);
   }
   .card-head h2 { margin: 0; }
+  .card-warn { border-color: var(--c-warn); }
 
   .btn {
     display: inline-block;
-    font: inherit; cursor: pointer; text-decoration: none; white-space: nowrap;
+    font: inherit;
+    cursor: pointer;
+    text-decoration: none;
+    white-space: nowrap;
     padding: var(--sp-1) var(--sp-4);
-    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
-    background: var(--c-surface); color: var(--c-text);
+    border: 1px solid var(--c-border);
+    border-radius: var(--radius-sm);
+    background: var(--c-surface);
+    color: var(--c-text);
   }
+  .btn:hover:not(:disabled) { background: var(--c-bg); }
   .btn-sm { padding: 0 var(--sp-3); font-size: var(--fs-sm); }
   .btn-primary { background: var(--c-primary); border-color: var(--c-primary); color: var(--c-surface); }
+  .btn-primary:hover:not(:disabled) { background: var(--c-primary); opacity: 0.92; }
   .btn-danger { background: var(--c-danger); border-color: var(--c-danger); color: var(--c-surface); }
+  .btn-danger:hover:not(:disabled) { background: var(--c-danger); opacity: 0.92; }
   .btn-link { border-color: transparent; background: none; color: var(--c-primary); padding-left: 0; padding-right: 0; }
+  .btn-link:hover:not(:disabled) { background: none; text-decoration: underline; }
   .btn:disabled { cursor: not-allowed; color: var(--c-disabled); background: var(--c-bg); border-color: var(--c-border); }
 
   .tag {
-    display: inline-block; padding: 0 var(--sp-2); margin-left: var(--sp-2);
-    border-radius: var(--radius-sm); font-size: var(--fs-xs); white-space: nowrap;
-    background: var(--c-primary-weak); color: var(--c-primary); font-weight: normal;
+    display: inline-block;
+    padding: 0 var(--sp-2);
+    margin-left: var(--sp-2);
+    border-radius: var(--radius-sm);
+    font-size: var(--fs-xs);
+    white-space: nowrap;
+    background: var(--c-primary-weak);
+    color: var(--c-primary);
+    font-weight: normal;
   }
   .tag-ok { background: var(--c-ok-weak); color: var(--c-ok); }
   .tag-warn { background: var(--c-warn-weak); color: var(--c-warn); }
   .tag-danger { background: var(--c-danger-weak); color: var(--c-danger); }
   .tag-muted { background: var(--c-log-bg); color: var(--c-muted); }
-  .hint { margin: var(--sp-2) 0; font-size: var(--fs-sm); color: var(--c-warn); }
+  .hint { margin: var(--sp-2) 0; font-size: var(--fs-sm); color: var(--c-warn); overflow-wrap: anywhere; }
   .note { margin: var(--sp-2) 0 0; font-size: var(--fs-sm); color: var(--c-muted); overflow-wrap: anywhere; }
 
   .alert {
-    margin: var(--sp-2) 0; padding: var(--sp-2) var(--sp-3);
-    border-radius: var(--radius-sm); background: var(--c-warn-weak);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-1) var(--sp-2);
+    margin: var(--sp-2) 0;
+    padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--radius-sm);
+    background: var(--c-warn-weak);
     overflow-wrap: anywhere;
   }
   .alert-danger { background: var(--c-danger-weak); color: var(--c-danger); }
   .alert-muted { background: var(--c-log-bg); color: var(--c-text); }
-  .alert .btn { margin-left: var(--sp-2); }
+
+  .empty:not(.card) { padding: var(--sp-2) 0; }
+  .empty p { margin: 0 0 var(--sp-2); }
+  .empty p:last-child { margin-bottom: 0; }
+
+  /* 总览：汇总、需要处理、三步引导、机器网格 */
+  .summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2) var(--sp-5);
+    align-items: baseline;
+    margin-bottom: var(--sp-4);
+  }
+  .summary b { font-size: var(--fs-lg); }
+  .summary-warn { color: var(--c-warn); }
+
   .todo {
-    margin: 0 0 var(--sp-4); padding: var(--sp-3) var(--sp-4);
-    border: 1px solid var(--c-warn); border-radius: var(--radius);
+    margin: 0 0 var(--sp-4);
+    padding: var(--sp-3) var(--sp-4);
+    border: 1px solid var(--c-warn);
+    border-radius: var(--radius);
     background: var(--c-warn-weak);
   }
   .todo ul { margin: var(--sp-1) 0 0; padding-left: var(--sp-5); }
   .todo li { overflow-wrap: anywhere; }
-  .todo a { color: inherit; }
+  .todo a { color: inherit; text-underline-offset: 2px; }
+  .todo a:hover { color: var(--c-primary); }
 
-  .empty { padding: var(--sp-4) 0; }
-  .empty p { margin: 0 0 var(--sp-2); }
-  .empty p:last-child { margin-bottom: 0; }
+  .start { counter-reset: s; margin: 0; padding: 0; list-style: none; }
+  .start li {
+    display: flex;
+    gap: var(--sp-3);
+    align-items: center;
+    flex-wrap: wrap;
+    padding: var(--sp-3) 0;
+    border-bottom: 1px solid var(--c-border);
+  }
+  .start li:last-child { border-bottom: 0; padding-bottom: 0; }
+  .start li::before {
+    counter-increment: s;
+    content: counter(s);
+    flex-shrink: 0;
+    width: 1.6em;
+    height: 1.6em;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: var(--c-primary-weak);
+    color: var(--c-primary);
+    font-weight: 600;
+    font-size: var(--fs-sm);
+  }
+  .start li.is-done::before {
+    content: "✓";
+    background: var(--c-ok-weak);
+    color: var(--c-ok);
+  }
+  .start li > span { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
 
-  /* 账号 */
-  .acct { padding: var(--sp-3) 0; border-bottom: 1px solid var(--c-border); }
-  .acct:first-child { padding-top: 0; }
-  .acct-main {
-    display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, max-content) max-content;
-    gap: var(--sp-4); align-items: baseline;
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--card-min)), 1fr));
+    gap: var(--sp-4);
+    margin-bottom: var(--sp-4);
   }
-  .acct-email { min-width: 0; overflow-wrap: anywhere; }
-  .acct-main .num { text-align: right; }
-  .acct-actions { display: inline-flex; gap: var(--sp-2); align-items: center; }
-  .acct-sub {
-    display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-5);
-    align-items: center; margin-top: var(--sp-1); font-size: var(--fs-sm);
+  .grid.is-single {
+    grid-template-columns: minmax(0, 680px);
   }
-  .acct-threshold { display: inline-flex; flex-wrap: wrap; gap: var(--sp-1); align-items: center; }
-  .gpus { display: inline-flex; flex-wrap: wrap; gap: var(--sp-1); }
-  .gpu { padding: 0 var(--sp-2); border: 1px solid var(--c-border); border-radius: var(--radius-sm); font-size: var(--fs-xs); }
-  .gpu.is-no { color: var(--c-disabled); text-decoration: line-through; }
-  .inline-input {
-    width: 5em; font: inherit; padding: 0 var(--sp-1);
-    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
-    background: var(--c-surface); color: var(--c-text);
-  }
-  select {
-    font: inherit; padding: 0 var(--sp-1);
-    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
-    background: var(--c-surface); color: var(--c-text);
-  }
+  .grid .card { margin-bottom: 0; min-width: 0; }
 
-  details.add { margin-top: var(--sp-3); }
-  details summary { cursor: pointer; color: var(--c-primary); }
-  .steps { margin: var(--sp-3) 0 0; padding-left: var(--sp-5); }
-  .steps li { margin-bottom: var(--sp-3); }
-  .copyline { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; margin-top: var(--sp-1); }
-  .copyline code {
-    flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere;
-    padding: var(--sp-1) var(--sp-2); border-radius: var(--radius-sm); background: var(--c-bg);
+  /* 预设：双栏清单 + 详情/编辑 */
+  .split {
+    display: grid;
+    grid-template-columns: var(--list-width) minmax(0, 1fr);
+    gap: var(--sp-4);
+    align-items: start;
   }
-  textarea, input[type="text"] {
-    display: block; width: 100%; margin-top: var(--sp-1); padding: var(--sp-2);
-    font: var(--fs-sm) var(--font-mono);
-    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
-    background: var(--c-surface); color: var(--c-text);
+  .split.is-solo { grid-template-columns: minmax(0, 1fr); }
+  .preset-pane { min-width: 0; }
+  .plist { margin: 0; padding: 0; list-style: none; min-width: 0; }
+  .plist-item { margin-bottom: var(--sp-2); }
+  .plist-btn {
+    display: block;
+    width: 100%;
+    padding: var(--sp-3);
+    border: 1px solid var(--c-border);
+    border-radius: var(--radius-sm);
+    background: var(--c-surface);
+    color: var(--c-text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
   }
+  .plist-btn:hover { background: var(--c-bg); }
+  .plist-btn.is-sel {
+    border-color: var(--c-primary);
+    background: var(--c-primary-weak);
+  }
+  .plist-head {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-1);
+    flex-wrap: wrap;
+  }
+  .plist-head b { min-width: 0; overflow-wrap: anywhere; }
+  .plist .sub {
+    display: block;
+    margin-top: var(--sp-1);
+    font-size: var(--fs-sm);
+    color: var(--c-muted);
+    overflow-wrap: anywhere;
+  }
+  .pd-machine { padding-top: var(--sp-3); margin-top: var(--sp-3); border-top: 1px solid var(--c-border); }
+  .pd-machine:first-child { padding-top: 0; margin-top: var(--sp-2); border-top: 0; }
 
-  /* 预设清单 */
-  .preset { padding: var(--sp-3) 0; border-bottom: 1px solid var(--c-border); }
-  .preset:first-child { padding-top: 0; }
-  .preset-head { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; }
-  .preset-head h3 { margin-right: auto; min-width: 0; overflow-wrap: anywhere; }
-  .plan { margin: var(--sp-1) 0 0; padding: 0; list-style: none; font-size: var(--fs-sm); }
-  .plan li { display: flex; gap: var(--sp-3); flex-wrap: wrap; align-items: baseline; }
-  .plan li > span { min-width: 0; overflow-wrap: anywhere; }
-  .plan .fitsum { margin-left: auto; }
-
-  /* 预设编辑 */
-  .editor { margin-top: var(--sp-4); padding: var(--sp-4); border: 1px solid var(--c-primary); border-radius: var(--radius); }
-  .field { margin-bottom: var(--sp-4); }
-  .field:last-child { margin-bottom: 0; }
-  .label { display: block; margin-bottom: var(--sp-1); font-weight: 600; }
-  .label .muted { font-weight: normal; font-size: var(--fs-sm); }
-  .choices { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
-  .choice {
-    display: inline-flex; gap: var(--sp-1); align-items: center; cursor: pointer;
-    padding: var(--sp-1) var(--sp-3);
-    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
-  }
-  .choice:has(input:checked) { border-color: var(--c-primary); background: var(--c-primary-weak); }
-  .choice.is-disabled { cursor: not-allowed; color: var(--c-disabled); background: var(--c-bg); }
-  .machine-edit { margin-bottom: var(--sp-3); padding: var(--sp-3); border: 1px solid var(--c-border); border-radius: var(--radius-sm); }
-  .machine-edit.is-refused { border-color: var(--c-danger); }
-  .machine-edit-head { display: flex; gap: var(--sp-3); align-items: center; flex-wrap: wrap; margin-bottom: var(--sp-2); }
-  .machine-edit-head h3 { margin-right: auto; }
-  .em-account { display: inline-flex; gap: var(--sp-1); align-items: center; font-size: var(--fs-sm); }
-  .group-title { margin: var(--sp-2) 0 var(--sp-1); font-size: var(--fs-sm); color: var(--c-muted); }
-  .model {
-    display: flex; gap: var(--sp-3); align-items: baseline; cursor: pointer;
-    padding: var(--sp-1) var(--sp-3); margin-bottom: var(--sp-1);
-    border: 1px solid var(--c-border); border-radius: var(--radius-sm);
-  }
-  .model:has(input:checked) { border-color: var(--c-primary); }
-  .model-body { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
-  .model .need { font-size: var(--fs-sm); color: var(--c-muted); white-space: nowrap; }
-  .field-gap { margin-top: var(--sp-4); }
-  .actions { display: flex; gap: var(--sp-3); align-items: center; flex-wrap: wrap; margin-top: var(--sp-2); }
-
-  /* 用量条：核算（需要 / 可用）与实时占用共用；subgrid 对齐每行进度条右端 */
+  /* 用量条：核算与实时占用共用；subgrid 对齐所有进度条右端 */
   .meters {
     display: grid;
     grid-template-columns: var(--meter-label) minmax(0, 1fr) max-content;
@@ -225,7 +339,7 @@
     font-size: var(--fs-sm);
   }
   .meter > span:first-child { color: var(--c-muted); }
-  .meter > .num { text-align: right; }
+  .meter > .num { text-align: right; white-space: nowrap; }
   .bar { height: var(--bar-height); border-radius: var(--radius-sm); background: var(--c-log-bg); overflow: hidden; }
   .bar > i { display: block; height: 100%; width: var(--v, 0%); max-width: 100%; background: var(--c-primary); }
   .bar.is-high > i { background: var(--c-warn); }
@@ -235,75 +349,190 @@
   .verdict-ok { color: var(--c-ok); }
   .verdict-no { color: var(--c-danger); }
 
-  /* 机器 */
-  .machine { padding: var(--sp-3) 0 var(--sp-4); border-bottom: 1px solid var(--c-border); }
-  .machine:first-of-type { padding-top: 0; }
-  .machine:last-of-type { border-bottom: 0; padding-bottom: 0; }
-  .machine-head { display: flex; gap: var(--sp-2); align-items: baseline; flex-wrap: wrap; }
+  /* 机器卡片 */
+  .machine-head { display: flex; gap: var(--sp-1); align-items: baseline; flex-wrap: wrap; }
   .machine-head h3 { font-size: var(--fs-lg); min-width: 0; overflow-wrap: anywhere; }
-  .machine-meta { margin: 0 0 var(--sp-2); font-size: var(--fs-sm); color: var(--c-muted); overflow-wrap: anywhere; }
+  .machine-meta { margin: var(--sp-1) 0 var(--sp-2); font-size: var(--fs-sm); color: var(--c-muted); overflow-wrap: anywhere; }
+  .machine-meta [data-slot="meta-elapsed"],
+  .machine-meta [data-slot="meta-spend"] { white-space: nowrap; }
   .machine-block { margin: var(--sp-2) 0; }
   .machine-block > p { margin: 0 0 var(--sp-1); overflow-wrap: anywhere; }
   .machine-block > p:last-child { margin-bottom: 0; }
-  .models-tbl { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); margin: var(--sp-2) 0; }
-  .models-tbl th { text-align: left; font-weight: normal; color: var(--c-muted); }
-  .models-tbl th, .models-tbl td { padding: var(--sp-1) var(--sp-2); border-bottom: 1px solid var(--c-border); vertical-align: baseline; }
+
+  .mlist { margin: var(--sp-2) 0; padding: 0; list-style: none; font-size: var(--fs-sm); }
+  .mlist li {
+    display: flex;
+    gap: var(--sp-2);
+    align-items: baseline;
+    padding: var(--sp-1) 0;
+    border-bottom: 1px solid var(--c-border);
+  }
+  .mlist li > span:first-child { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+  .mlist li > .tag, .mlist li > .num { flex-shrink: 0; }
+
   .substeps { margin: var(--sp-1) 0 var(--sp-2); padding-left: var(--sp-5); font-size: var(--fs-sm); }
   .substeps .done { color: var(--c-ok); }
   .substeps .cur { font-weight: 600; }
   .substeps .failed { color: var(--c-danger); font-weight: 600; }
   .substeps .progress { margin-left: var(--sp-2); font-weight: normal; color: var(--c-muted); }
+
   .idle-line {
-    margin: var(--sp-2) 0; padding: var(--sp-2) var(--sp-3);
-    border-radius: var(--radius-sm); background: var(--c-warn-weak); font-size: var(--fs-sm);
+    margin: var(--sp-2) 0;
+    padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--radius-sm);
+    background: var(--c-warn-weak);
+    font-size: var(--fs-sm);
   }
   .idle-row { display: flex; flex-wrap: wrap; gap: var(--sp-1); align-items: baseline; }
   .idle-note { margin: var(--sp-1) 0 0; font-size: var(--fs-xs); color: var(--c-muted); }
   .fail-line {
-    margin: var(--sp-2) 0 0; padding: var(--sp-2) var(--sp-3);
-    border-radius: var(--radius-sm); background: var(--c-danger-weak); color: var(--c-danger);
+    margin: var(--sp-2) 0 0;
+    padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--radius-sm);
+    background: var(--c-danger-weak);
+    color: var(--c-danger);
     overflow-wrap: anywhere;
   }
   .stale { opacity: var(--dim); }
+  .actions { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; margin-top: var(--sp-2); }
+  .card-head .actions { margin-top: 0; }
+  details summary { cursor: pointer; color: var(--c-primary); }
   .machine-log { margin-top: var(--sp-2); }
 
-  /* 未受管理的机器（位于机器卡片底部） */
-  .unmanaged { margin-top: var(--sp-4); padding-top: var(--sp-4); border-top: 1px solid var(--c-border); }
-  .unmanaged-head { display: flex; gap: var(--sp-2); align-items: baseline; flex-wrap: wrap; }
+  /* 未受管理机器 */
   .unmanaged-list { margin-top: var(--sp-2); }
   .unmanaged-row { padding: var(--sp-2) 0; border-bottom: 1px solid var(--c-border); }
   .unmanaged-row:last-child { border-bottom: 0; padding-bottom: 0; }
   .unmanaged-main { display: flex; gap: var(--sp-3); align-items: center; justify-content: space-between; flex-wrap: wrap; }
   .unmanaged-info { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; font-size: var(--fs-sm); }
 
-  /* 网关与目录表格 */
-  .tbl-wrap { overflow-x: auto; }
+  /* 表格、账号、网关、目录 */
+  .tbl-wrap { overflow-x: auto; max-width: 100%; }
   .tbl { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
   .tbl th { text-align: left; font-weight: normal; color: var(--c-muted); white-space: nowrap; }
   .tbl th, .tbl td { padding: var(--sp-2); border-bottom: 1px solid var(--c-border); vertical-align: baseline; }
   .tbl .act { text-align: right; white-space: nowrap; width: 1%; }
   .tbl .num { text-align: right; white-space: nowrap; }
-  .catalog-gpu-item + .catalog-gpu-item::before { content: " · "; color: var(--c-muted); }
+  .tbl .group-title { color: var(--c-muted); background: var(--c-bg); font-weight: 600; }
+  .tbl-accounts td { vertical-align: middle; }
+  .tbl-accounts .gpus { flex-wrap: nowrap; }
+  .acct-email-cell { white-space: nowrap; }
+  .acct-threshold { display: inline-flex; gap: var(--sp-1); align-items: center; white-space: nowrap; }
+  .acct-actions { display: inline-flex; gap: var(--sp-1); align-items: center; }
+
+  .gpus { display: inline-flex; flex-wrap: wrap; gap: var(--sp-1); }
+  .gpu { padding: 0 var(--sp-2); border: 1px solid var(--c-border); border-radius: var(--radius-sm); font-size: var(--fs-xs); white-space: nowrap; }
+  .gpu.is-no { color: var(--c-disabled); text-decoration: line-through; }
+
+  .inline-input {
+    width: 4.5em;
+    font: inherit;
+    padding: 0 var(--sp-1);
+    border: 1px solid var(--c-border);
+    border-radius: var(--radius-sm);
+    background: var(--c-surface);
+    color: var(--c-text);
+  }
+  select {
+    font: inherit;
+    padding: 0 var(--sp-1);
+    border: 1px solid var(--c-border);
+    border-radius: var(--radius-sm);
+    background: var(--c-surface);
+    color: var(--c-text);
+  }
+  .copyline { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; margin-top: var(--sp-1); }
+  .copyline code {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    padding: var(--sp-1) var(--sp-2);
+    border-radius: var(--radius-sm);
+    background: var(--c-bg);
+  }
+  textarea, input[type="text"] {
+    display: block;
+    width: 100%;
+    margin-top: var(--sp-1);
+    padding: var(--sp-2);
+    font: var(--fs-sm) var(--font-mono);
+    border: 1px solid var(--c-border);
+    border-radius: var(--radius-sm);
+    background: var(--c-surface);
+    color: var(--c-text);
+  }
+  .steps { margin: var(--sp-3) 0 0; padding-left: var(--sp-5); }
+  .steps li { margin-bottom: var(--sp-3); }
+  .field { margin-bottom: var(--sp-4); }
+  .field:last-child { margin-bottom: 0; }
+  .field-gap { margin-top: var(--sp-4); }
+  .label { display: block; margin-bottom: var(--sp-1); font-weight: 600; }
+  .label .muted { font-weight: normal; font-size: var(--fs-sm); }
+
+  /* 预设编辑 */
+  .editor-card { border-color: var(--c-primary); }
+  .choices { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+  .choice {
+    display: inline-flex;
+    gap: var(--sp-1);
+    align-items: center;
+    cursor: pointer;
+    padding: var(--sp-1) var(--sp-3);
+    border: 1px solid var(--c-border);
+    border-radius: var(--radius-sm);
+  }
+  .choice:has(input:checked) { border-color: var(--c-primary); background: var(--c-primary-weak); }
+  .choice.is-disabled { cursor: not-allowed; color: var(--c-disabled); background: var(--c-bg); }
+  .machine-edit { margin-bottom: var(--sp-3); padding: var(--sp-3); border: 1px solid var(--c-border); border-radius: var(--radius-sm); }
+  .machine-edit.is-refused { border-color: var(--c-danger); }
+  .machine-edit-head { display: flex; gap: var(--sp-3); align-items: center; flex-wrap: wrap; margin-bottom: var(--sp-2); }
+  .machine-edit-head h3 { margin-right: auto; }
+  .em-account { display: inline-flex; gap: var(--sp-1); align-items: center; font-size: var(--fs-sm); }
+  .group-title { margin: var(--sp-2) 0 var(--sp-1); font-size: var(--fs-sm); color: var(--c-muted); }
+  .model {
+    display: flex;
+    gap: var(--sp-3);
+    align-items: baseline;
+    cursor: pointer;
+    padding: var(--sp-1) var(--sp-3);
+    margin-bottom: var(--sp-1);
+    border: 1px solid var(--c-border);
+    border-radius: var(--radius-sm);
+  }
+  .model:has(input:checked) { border-color: var(--c-primary); }
+  .model-body { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+  .model .need { font-size: var(--fs-sm); color: var(--c-muted); white-space: nowrap; }
 
   /* 日志：column-reverse 让滚动条默认停在最新一行 */
   .log {
-    display: flex; flex-direction: column-reverse;
-    height: var(--log-height); overflow: auto; margin-top: var(--sp-2);
-    border-radius: var(--radius-sm); background: var(--c-log-bg);
+    display: flex;
+    flex-direction: column-reverse;
+    height: var(--log-height);
+    overflow: auto;
+    margin-top: var(--sp-2);
+    border-radius: var(--radius-sm);
+    background: var(--c-log-bg);
   }
   .log pre { margin: 0; padding: var(--sp-2) var(--sp-3); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
   .log pre > span { display: block; }
   .log.log-tail { height: auto; }
   .src { color: var(--c-muted); font-style: normal; }
 
+  @media (max-width: 860px) {
+    .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+    .nav { border-right: 0; border-bottom: 1px solid var(--c-border); }
+    .nav-inner { position: static; max-height: none; overflow: visible; padding: var(--sp-3); }
+    .nav-title { margin: 0 0 var(--sp-2); font-size: var(--fs-md); }
+    .nav-list { flex-direction: row; flex-wrap: wrap; gap: var(--sp-1); }
+    .nav-item { width: auto; flex: 0 0 auto; padding: var(--sp-1) var(--sp-2); gap: var(--sp-1); }
+    .nav-foot { margin: var(--sp-2) 0 0; }
+    .main { padding: var(--sp-4) var(--sp-3); max-width: 100%; }
+    .split { grid-template-columns: minmax(0, 1fr); }
+    .grid.is-single { grid-template-columns: minmax(0, 1fr); }
+  }
+
   @media (max-width: 640px) {
-    .page { padding: var(--sp-4) var(--sp-3); }
     .card { padding: var(--sp-3) var(--sp-4); }
-    .acct-main { grid-template-columns: minmax(0, 1fr) auto; gap: var(--sp-1) var(--sp-3); }
-    .acct-email { grid-column: 1 / -1; }
-    .acct-main .num { text-align: left; }
-    .acct-actions { justify-self: end; }
-    .plan .fitsum { margin-left: 0; }
     .model { flex-wrap: wrap; }
     .meters { grid-template-columns: var(--meter-label) minmax(0, 1fr); }
     .meter > .bar { grid-column: 1 / -1; order: 2; }
@@ -313,6 +542,7 @@
   @media (pointer: coarse) {
     .btn { min-height: 44px; padding-top: var(--sp-2); padding-bottom: var(--sp-2); }
     .btn-sm { min-height: 40px; padding-top: var(--sp-1); padding-bottom: var(--sp-1); }
+    .nav-item { min-height: 44px; }
   }
 
   /* 置于末尾，按层叠顺序覆盖前面的单类 display 规则 */
@@ -321,298 +551,398 @@
 </head>
 <body>
 
-<main class="page" id="app" aria-busy="true">
-  <header class="head">
-    <h1>Colab GPU 管理器</h1>
-    <p class="muted">网关 <code data-slot="header-gateway-url">—</code> · 局域网设备带 API Key 访问 · 只有本机连接 Google</p>
-  </header>
-
-  <div class="alert alert-danger" id="conn-error" data-slot="conn-error" role="alert" hidden></div>
-
-  <!-- 需要处理：只汇总，详情贴在出问题的那一行 -->
-  <section class="todo" id="todo" data-slot="todo-box" aria-label="需要处理" aria-live="polite" hidden>
-    <b>需要处理</b>
-    <ul data-slot="todo-list"></ul>
-  </section>
-
-  <!-- ==================== 账号 ==================== -->
-  <section class="card" id="accounts">
-    <h2>账号</h2>
-
-    <div class="empty" data-slot="accounts-loading">
-      <p class="muted">正在读取账号信息…</p>
-    </div>
-
-    <div class="empty" data-slot="accounts-empty" hidden>
-      <p><b>还没有 Colab 账号。</b>添加至少一个开通了 Colab 付费套餐的 Google 账号，才能建预设和部署。</p>
-    </div>
-
-    <div data-slot="accounts-list" hidden></div>
-
-    <details class="add" id="account-oauth" data-slot="oauth-details">
-      <summary data-slot="oauth-summary">+ 添加账号</summary>
-      <p class="note" data-slot="oauth-reauth-note" hidden></p>
-      <ol class="steps">
-        <li>在浏览器打开 Google 授权网址，选择开通了 Colab 付费套餐的账号：
-          <div class="copyline">
-            <code data-slot="oauth-url">正在获取授权网址…</code>
-            <button type="button" class="btn btn-sm" data-action="oauth-open" disabled>打开</button>
-            <button type="button" class="btn btn-sm" data-action="oauth-copy" disabled>复制</button>
-            <button type="button" class="btn btn-sm" data-action="oauth-refresh" hidden>重新获取</button>
-          </div>
-        </li>
-        <li>授权后页面会显示授权码，粘贴到这里：
-          <textarea rows="2" data-slot="oauth-code" placeholder="粘贴授权码" aria-label="Google 授权码"></textarea>
-        </li>
-        <li>
-          <div class="actions">
-            <button type="button" class="btn btn-primary" data-action="oauth-submit">确认添加</button>
-            <button type="button" class="btn" data-action="oauth-cancel">取消</button>
-          </div>
-        </li>
-      </ol>
-      <p class="fail-line" data-slot="oauth-error" role="alert" hidden></p>
-    </details>
-  </section>
-
-  <!-- ==================== 预设 ==================== -->
-  <section class="card" id="presets">
-    <div class="card-head">
-      <h2>预设</h2>
-      <button type="button" class="btn btn-sm" data-action="new-preset" data-slot="btn-new-preset" disabled>+ 新建预设</button>
-    </div>
-
-    <div class="empty" data-slot="presets-loading">
-      <p class="muted">正在读取预设…</p>
-    </div>
-
-    <p class="alert alert-danger" data-slot="presets-catalog-alert" hidden>模型目录读取失败，暂时不能新建、编辑或部署预设；运行中的机器不受影响。见下方「模型目录」。</p>
-
-    <div class="empty" data-slot="presets-empty" hidden>
-      <p><b>还没有预设。</b>预设 = 开几台机器、每台用哪个账号和 GPU、放哪些模型。</p>
-      <button type="button" class="btn" data-action="new-preset" data-slot="btn-empty-new-preset" disabled>+ 新建预设</button>
-      <span class="hint" data-slot="presets-empty-hint" hidden></span>
-    </div>
-
-    <div data-slot="presets-list" hidden></div>
-
-    <!-- 预设编辑器（原地展开；核算结果完全来自后端 /api/presets/check） -->
-    <form class="editor" id="preset-editor" data-slot="preset-editor" hidden>
-      <div class="card-head">
-        <h2 data-slot="editor-title">编辑预设</h2>
-        <span class="muted">放置核算由后端按模型目录和显卡表给出</span>
+<div class="shell" id="app" aria-busy="true">
+  <nav class="nav" aria-label="页面导航">
+    <div class="nav-inner">
+      <div class="nav-title">Colab GPU 管理器</div>
+      <div class="nav-list" role="tablist" aria-label="功能页签">
+        <button type="button" class="nav-item is-active" role="tab" id="tab-btn-overview" data-action="select-tab" data-tab="overview" aria-controls="overview" aria-selected="true">
+          <span>总览</span><span class="tag tag-muted num" data-slot="nav-badge-overview" hidden></span>
+        </button>
+        <button type="button" class="nav-item" role="tab" id="tab-btn-presets" data-action="select-tab" data-tab="presets" aria-controls="presets" aria-selected="false">
+          <span>预设</span><span class="tag tag-muted num" data-slot="nav-badge-presets" hidden></span>
+        </button>
+        <button type="button" class="nav-item" role="tab" id="tab-btn-accounts" data-action="select-tab" data-tab="accounts" aria-controls="accounts" aria-selected="false">
+          <span>账号</span><span class="tag tag-muted num" data-slot="nav-badge-accounts" hidden></span>
+        </button>
+        <button type="button" class="nav-item" role="tab" id="tab-btn-gateway" data-action="select-tab" data-tab="gateway" aria-controls="gateway" aria-selected="false">
+          <span>网关</span><span class="tag tag-muted num" data-slot="nav-badge-gateway" hidden></span>
+        </button>
+        <button type="button" class="nav-item" role="tab" id="tab-btn-catalog" data-action="select-tab" data-tab="catalog" aria-controls="catalog" aria-selected="false">
+          <span>模型目录</span><span class="tag tag-muted num" data-slot="nav-badge-catalog" hidden></span>
+        </button>
       </div>
-      <div class="field">
-        <label class="label" for="editor-preset-name">名称</label>
-        <input type="text" id="editor-preset-name" data-slot="editor-name" autocomplete="off" placeholder="例如：日常对话">
+      <p class="nav-foot">
+        网关 <code data-slot="nav-gateway-addr">—</code><br>
+        局域网带 Key 访问<br>只有本机连接 Google
+      </p>
+    </div>
+  </nav>
+
+  <main class="main">
+    <div class="alert alert-danger" id="conn-error" data-slot="conn-error" role="alert" hidden></div>
+
+    <!-- ==================== 总览 ==================== -->
+    <section class="view" id="overview" data-view="overview" role="tabpanel" aria-labelledby="tab-btn-overview">
+      <div class="page-head"><h1>总览</h1></div>
+
+      <div class="card empty" data-slot="overview-loading">
+        <p class="muted">正在读取管理器状态…</p>
       </div>
 
-      <div data-slot="editor-machines"></div>
+      <div class="summary" data-slot="overview-summary" hidden>
+        <span>运行 <b class="num" data-slot="sum-running">0</b> 台<span class="muted" data-slot="sum-running-extra" hidden></span></span>
+        <span>账号合计 <b class="num" data-slot="sum-rate">—</b> / 小时</span>
+        <span>网关 <b class="num" data-slot="sum-routes">0 / 0</b> 路由可用</span>
+        <span>待处理 <b class="num" data-slot="sum-todo">0</b> 项</span>
+      </div>
 
-      <button type="button" class="btn btn-sm" data-action="add-editor-machine">+ 加一台机器</button>
+      <section class="todo" id="todo" data-slot="todo-box" aria-label="需要处理" aria-live="polite" hidden>
+        <b>需要处理</b>
+        <ul data-slot="todo-list"></ul>
+      </section>
 
-      <div class="field field-gap">
-        <div class="label">空闲自动释放 <span class="muted">（每台机器各自计时；连续多久没有请求就释放、停止计费）</span></div>
-        <div class="choices" data-slot="editor-idle-choices">
-          <label class="choice"><input type="radio" name="editor-idle" value="0"> 关闭</label>
-          <label class="choice"><input type="radio" name="editor-idle" value="15"> 15 分钟</label>
-          <label class="choice"><input type="radio" name="editor-idle" value="30"> 30 分钟</label>
-          <label class="choice"><input type="radio" name="editor-idle" value="60"> 60 分钟</label>
+      <div class="card" data-slot="onboarding-card" hidden>
+        <h2>开始使用</h2>
+        <ol class="start">
+          <li data-slot="step-add-account">
+            <span><b>添加 Colab 账号</b> <span class="muted" data-slot="step-add-account-desc">· 至少一个开通付费套餐的 Google 账号</span></span>
+            <button type="button" class="btn btn-primary" data-action="onboarding-add-account" data-slot="btn-step-account">去添加</button>
+          </li>
+          <li data-slot="step-create-preset">
+            <span><b>建一个预设</b> <span class="muted" data-slot="step-create-preset-desc">· 开几台机器、每台用哪个账号和 GPU、放哪些模型</span></span>
+            <button type="button" class="btn" data-action="onboarding-new-preset" data-slot="btn-step-preset" disabled>先添加账号</button>
+          </li>
+          <li data-slot="step-deploy">
+            <span><b>部署</b> <span class="muted">· 部署后其他设备用网关地址和 API Key 调用</span></span>
+            <button type="button" class="btn" data-action="goto-tab" data-target-tab="presets" data-slot="btn-step-deploy" disabled>先建预设</button>
+          </li>
+        </ol>
+      </div>
+
+      <div data-slot="machines-section" hidden>
+        <h2>机器</h2>
+        <div class="card empty" data-slot="machines-empty" hidden>
+          <p class="muted">没有运行中的机器。在预设页点击「部署」。</p>
+          <button type="button" class="btn btn-sm btn-primary" data-action="goto-tab" data-target-tab="presets">前往预设</button>
         </div>
-        <p class="note">设为关闭时，部署失败也不会自动释放。</p>
+        <div class="grid" data-slot="machines-list" hidden></div>
       </div>
 
-      <p class="fail-line" data-slot="editor-error" role="alert" hidden></p>
+      <section class="card card-warn" id="unmanaged" data-slot="unmanaged-block" hidden>
+        <div class="card-head">
+          <h2>未受管理的机器 <span class="tag tag-warn">非本管理器创建</span></h2>
+        </div>
+        <p class="note">以下 Colab 会话由浏览器或旧命令行创建，可能仍在计费，也会计入账号并发台数上限。</p>
+        <div class="unmanaged-list" data-slot="unmanaged-list"></div>
+      </section>
 
-      <div class="actions">
-        <button type="button" class="btn" data-action="save-preset">保存</button>
-        <button type="button" class="btn btn-primary" data-action="save-deploy-preset">保存并部署</button>
-        <span class="hint" data-slot="editor-fit-hint" hidden></span>
-        <button type="button" class="btn btn-link" data-action="cancel-editor">取消</button>
+      <div class="card" data-slot="overview-routes-card" hidden>
+        <div class="card-head">
+          <h2>路由</h2>
+          <button type="button" class="btn btn-sm btn-link" data-action="goto-tab" data-target-tab="gateway">前往网关管理</button>
+        </div>
+        <div class="empty" data-slot="ov-routes-empty" hidden>
+          <p class="muted">当前目录里没有模型路由。</p>
+        </div>
+        <div class="tbl-wrap" data-slot="ov-routes-wrap">
+          <table class="tbl">
+            <tbody data-slot="ov-routes-body"></tbody>
+          </table>
+        </div>
       </div>
-    </form>
-  </section>
+    </section>
 
-  <!-- ==================== 机器 ==================== -->
-  <section class="card" id="machines">
-    <h2>机器</h2>
-
-    <div class="empty" data-slot="machines-loading">
-      <p class="muted">正在读取机器状态…</p>
-    </div>
-
-    <div class="empty" data-slot="machines-empty" hidden>
-      <p class="muted">没有运行中的机器。在预设里点「部署」。</p>
-    </div>
-
-    <div data-slot="machines-list" hidden></div>
-
-    <!-- 未受管理的机器（同步释放 + 行内错误位） -->
-    <div class="unmanaged" id="unmanaged" data-slot="unmanaged-block" hidden>
-      <div class="unmanaged-head">
-        <h3>未受管理的机器 <span class="tag tag-warn">非本管理器创建</span></h3>
+    <!-- ==================== 预设 ==================== -->
+    <section class="view" id="presets" data-view="presets" role="tabpanel" aria-labelledby="tab-btn-presets" hidden>
+      <div class="page-head">
+        <h1>预设</h1>
+        <button type="button" class="btn btn-primary" data-action="new-preset" data-slot="btn-new-preset" disabled>+ 新建预设</button>
       </div>
-      <p class="note">以下 Colab 会话由浏览器或旧命令行创建，可能仍在计费，也会计入账号并发台数上限。</p>
-      <div class="unmanaged-list" data-slot="unmanaged-list"></div>
-    </div>
-  </section>
 
-  <!-- ==================== 网关 ==================== -->
-  <section class="card" id="gateway">
-    <h2>网关</h2>
+      <p class="alert alert-danger" data-slot="presets-catalog-alert" hidden>
+        模型目录读取失败，暂时不能新建、编辑或部署预设；运行中的机器不受影响。
+        <button type="button" class="btn btn-sm btn-link" data-action="goto-tab" data-target-tab="catalog">查看模型目录</button>
+      </p>
 
-    <div class="field">
-      <div class="label">地址 <span class="muted">（一个端口；局域网设备用第一个，本机两个都行）</span></div>
-      <div class="copyline" data-slot="gw-lan-line">
-        <code data-slot="gw-lan-url">—</code>
-        <button type="button" class="btn btn-sm" data-action="copy-text" data-copy-target="gw-lan-url">复制</button>
+      <div class="card empty" data-slot="presets-loading">
+        <p class="muted">正在读取预设…</p>
       </div>
-      <div class="copyline" data-slot="gw-local-line">
-        <code data-slot="gw-local-url">—</code>
-        <button type="button" class="btn btn-sm" data-action="copy-text" data-copy-target="gw-local-url">复制</button>
+
+      <div class="card empty" data-slot="presets-empty" hidden>
+        <p><b>还没有预设。</b>预设 = 开几台机器、每台用哪个账号和 GPU、放哪些模型。</p>
+        <p class="hint" data-slot="presets-empty-hint" hidden></p>
+        <div class="actions">
+          <button type="button" class="btn btn-primary" data-action="new-preset" data-slot="btn-empty-new-preset" disabled>+ 新建预设</button>
+          <button type="button" class="btn" data-action="goto-tab" data-target-tab="accounts" data-slot="btn-empty-goto-accounts" hidden>前往添加账号</button>
+        </div>
       </div>
-    </div>
 
-    <div class="field">
-      <div class="label">API Key <span class="muted">（每个请求带 <code>Authorization: Bearer &lt;Key&gt;</code> 或 <code>x-api-key: &lt;Key&gt;</code>）</span></div>
-      <div class="copyline">
-        <code data-slot="gw-key">—</code>
-        <button type="button" class="btn btn-sm" data-action="toggle-gw-key">显示</button>
-        <button type="button" class="btn btn-sm" data-action="copy-gw-key">复制</button>
-        <button type="button" class="btn btn-sm" data-action="regen-gw-key">重新生成</button>
+      <div class="split" data-slot="presets-split" hidden>
+        <ul class="plist" data-slot="presets-list" aria-label="预设清单"></ul>
+
+        <div class="preset-pane">
+          <article class="card" data-slot="preset-detail" data-preset-id="" hidden>
+            <div class="card-head">
+              <h2><span data-slot="pd-name"></span><span class="tag" data-slot="pd-status-tag"></span></h2>
+              <span class="actions">
+                <button type="button" class="btn btn-sm btn-primary" data-action="deploy-preset" hidden>部署</button>
+                <button type="button" class="btn btn-sm btn-danger" data-action="stop-preset" hidden>停止整个预设</button>
+                <button type="button" class="btn btn-sm" data-action="edit-preset">编辑</button>
+                <button type="button" class="btn btn-sm" data-action="delete-preset" hidden>删除</button>
+              </span>
+            </div>
+            <p class="note" data-slot="pd-meta"></p>
+            <p class="hint" data-slot="pd-hint" hidden></p>
+            <p class="fail-line" data-slot="pd-error" role="alert" hidden></p>
+            <div data-slot="pd-machines"></div>
+          </article>
+
+          <form class="card editor-card" id="preset-editor" data-slot="preset-editor" hidden>
+            <div class="card-head">
+              <h2 data-slot="editor-title">编辑预设</h2>
+              <span class="muted">放置核算由后端按模型目录和显卡表给出</span>
+            </div>
+            <div class="field">
+              <label class="label" for="editor-preset-name">名称</label>
+              <input type="text" id="editor-preset-name" data-slot="editor-name" autocomplete="off" placeholder="例如：日常对话">
+            </div>
+
+            <div data-slot="editor-machines"></div>
+
+            <button type="button" class="btn btn-sm" data-action="add-editor-machine">+ 加一台机器</button>
+
+            <div class="field field-gap">
+              <div class="label">空闲自动释放 <span class="muted">（每台机器各自计时；连续多久没有请求就释放、停止计费）</span></div>
+              <div class="choices" data-slot="editor-idle-choices">
+                <label class="choice"><input type="radio" name="editor-idle" value="0"> 关闭</label>
+                <label class="choice"><input type="radio" name="editor-idle" value="15"> 15 分钟</label>
+                <label class="choice"><input type="radio" name="editor-idle" value="30"> 30 分钟</label>
+                <label class="choice"><input type="radio" name="editor-idle" value="60"> 60 分钟</label>
+              </div>
+              <p class="note">设为关闭时，部署失败也不会自动释放。</p>
+            </div>
+
+            <p class="fail-line" data-slot="editor-error" role="alert" hidden></p>
+            <p class="hint" data-slot="editor-fit-hint" hidden></p>
+
+            <div class="actions">
+              <button type="button" class="btn" data-action="save-preset">保存</button>
+              <button type="button" class="btn btn-primary" data-action="save-deploy-preset">保存并部署</button>
+              <button type="button" class="btn btn-link" data-action="cancel-editor">取消</button>
+            </div>
+          </form>
+        </div>
       </div>
-      <p class="note">重新生成后旧 Key 立即失效，已配置的应用要换成新 Key。</p>
-      <p class="fail-line" data-slot="gw-key-error" role="alert" hidden></p>
-    </div>
+    </section>
 
-    <div class="field">
-      <div class="label">Base URL</div>
-      <div class="tbl-wrap">
-        <table class="tbl">
-          <tbody data-slot="gw-base-urls"></tbody>
-        </table>
+    <!-- ==================== 账号 ==================== -->
+    <section class="view" id="accounts" data-view="accounts" role="tabpanel" aria-labelledby="tab-btn-accounts" hidden>
+      <div class="page-head"><h1>账号</h1></div>
+      <div class="card">
+        <div class="empty" data-slot="accounts-loading">
+          <p class="muted">正在读取账号信息…</p>
+        </div>
+
+        <div class="empty" data-slot="accounts-empty" hidden>
+          <p><b>还没有 Colab 账号。</b>添加至少一个开通了 Colab 付费套餐的 Google 账号，才能建预设和部署。</p>
+        </div>
+
+        <div class="tbl-wrap" data-slot="accounts-table-wrap" hidden>
+          <table class="tbl tbl-accounts">
+            <thead>
+              <tr>
+                <th>账号</th>
+                <th>授权</th>
+                <th class="num">余额</th>
+                <th class="num">消耗</th>
+                <th class="num">预计可用</th>
+                <th>余额低于时</th>
+                <th>可申请 GPU</th>
+                <th class="num">机器</th>
+                <th class="act"></th>
+              </tr>
+            </thead>
+            <tbody data-slot="accounts-list"></tbody>
+          </table>
+        </div>
+
+        <div data-slot="accounts-alerts" hidden></div>
+        <p class="note" data-slot="accounts-note" hidden>「自动释放」= 余额低于阈值时释放这个账号的全部机器。</p>
+
+        <details class="add field-gap" id="account-oauth" data-slot="oauth-details">
+          <summary data-slot="oauth-summary">+ 添加账号</summary>
+          <p class="note" data-slot="oauth-reauth-note" hidden></p>
+          <ol class="steps">
+            <li>在浏览器打开 Google 授权网址，选择开通了 Colab 付费套餐的账号：
+              <div class="copyline">
+                <code data-slot="oauth-url">正在获取授权网址…</code>
+                <button type="button" class="btn btn-sm" data-action="oauth-open" disabled>打开</button>
+                <button type="button" class="btn btn-sm" data-action="oauth-copy" disabled>复制</button>
+                <button type="button" class="btn btn-sm" data-action="oauth-refresh" hidden>重新获取</button>
+              </div>
+            </li>
+            <li>授权后页面会显示授权码，粘贴到这里：
+              <textarea rows="2" data-slot="oauth-code" placeholder="粘贴授权码" aria-label="Google 授权码"></textarea>
+            </li>
+            <li>
+              <div class="actions">
+                <button type="button" class="btn btn-primary" data-action="oauth-submit">确认添加</button>
+                <button type="button" class="btn" data-action="oauth-cancel">取消</button>
+              </div>
+            </li>
+          </ol>
+          <p class="fail-line" data-slot="oauth-error" role="alert" hidden></p>
+        </details>
       </div>
-    </div>
+    </section>
 
-    <div class="field">
-      <div class="label">路由 <span class="muted">（按路径和模型名转发到机器）</span></div>
-      <div class="empty" data-slot="gw-routes-empty" hidden>
-        <p class="muted">当前目录里没有模型路由。</p>
+    <!-- ==================== 网关 ==================== -->
+    <section class="view" id="gateway" data-view="gateway" role="tabpanel" aria-labelledby="tab-btn-gateway" hidden>
+      <div class="page-head"><h1>网关</h1></div>
+      <div class="card">
+        <div class="field">
+          <div class="label">地址 <span class="muted">（一个端口；局域网设备用第一个，本机两个都行）</span></div>
+          <div class="copyline" data-slot="gw-lan-line">
+            <code data-slot="gw-lan-url">—</code>
+            <button type="button" class="btn btn-sm" data-action="copy-text" data-copy-target="gw-lan-url">复制</button>
+          </div>
+          <div class="copyline" data-slot="gw-local-line">
+            <code data-slot="gw-local-url">—</code>
+            <button type="button" class="btn btn-sm" data-action="copy-text" data-copy-target="gw-local-url">复制</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label">API Key <span class="muted">（每个请求带 <code>Authorization: Bearer &lt;Key&gt;</code> 或 <code>x-api-key: &lt;Key&gt;</code>）</span></div>
+          <div class="copyline">
+            <code data-slot="gw-key">—</code>
+            <button type="button" class="btn btn-sm" data-action="toggle-gw-key">显示</button>
+            <button type="button" class="btn btn-sm" data-action="copy-gw-key">复制</button>
+            <button type="button" class="btn btn-sm" data-action="regen-gw-key">重新生成</button>
+          </div>
+          <p class="note">重新生成后旧 Key 立即失效，已配置的应用要换成新 Key。</p>
+          <p class="fail-line" data-slot="gw-key-error" role="alert" hidden></p>
+        </div>
+
+        <div class="field">
+          <div class="label">Base URL</div>
+          <div class="tbl-wrap">
+            <table class="tbl">
+              <tbody data-slot="gw-base-urls"></tbody>
+            </table>
+          </div>
+        </div>
       </div>
-      <div class="tbl-wrap" data-slot="gw-routes-wrap">
-        <table class="tbl">
-          <thead><tr><th>路径</th><th>模型名</th><th>当前指向</th><th>状态</th><th></th></tr></thead>
-          <tbody data-slot="gw-routes"></tbody>
-        </table>
+
+      <div class="card">
+        <h2>路由</h2>
+        <div class="empty" data-slot="gw-routes-empty" hidden>
+          <p class="muted">当前目录里没有模型路由。</p>
+        </div>
+        <div class="tbl-wrap" data-slot="gw-routes-wrap">
+          <table class="tbl">
+            <thead><tr><th>路径</th><th>模型名</th><th>当前指向</th><th>状态</th><th class="act"></th></tr></thead>
+            <tbody data-slot="gw-routes"></tbody>
+          </table>
+        </div>
+        <p class="note">没有部署时调用方收到 503：<code>{"error":{"code":"not_deployed","message":"/v1 &lt;模型名&gt; 没有运行中的机器"}}</code>（示意）</p>
+        <p class="note" data-slot="gw-test-result" hidden></p>
+        <p class="fail-line" data-slot="gw-test-error" role="alert" hidden></p>
       </div>
-      <p class="note">没有部署时调用方收到 503：<code>{"error":{"code":"not_deployed","message":"/v1 &lt;模型名&gt; 没有运行中的机器"}}</code>（示意）</p>
-      <p class="note" data-slot="gw-test-result" hidden></p>
-      <p class="fail-line" data-slot="gw-test-error" role="alert" hidden></p>
-    </div>
-  </section>
+    </section>
 
-  <!-- ==================== 模型目录 ==================== -->
-  <section class="card" id="catalog">
-    <div class="card-head">
-      <h2>模型目录</h2>
-      <span class="muted">加模型：编辑 <code data-slot="catalog-path">models.json</code> 后点 <button type="button" class="btn btn-sm" data-action="reload-catalog">重新读取</button></span>
-    </div>
+    <!-- ==================== 模型目录 ==================== -->
+    <section class="view" id="catalog" data-view="catalog" role="tabpanel" aria-labelledby="tab-btn-catalog" hidden>
+      <div class="page-head">
+        <h1>模型目录</h1>
+        <span class="muted page-head-meta">加模型：编辑 <code data-slot="catalog-path">models.json</code> 后点 <button type="button" class="btn btn-sm" data-action="reload-catalog">重新读取</button></span>
+      </div>
 
-    <div data-slot="catalog-error-box" hidden>
-      <p class="fail-line" data-slot="catalog-error-text"></p>
-      <p class="note">在改好之前：不能新建、编辑或部署预设；运行中的机器和网关路由不受影响。下面是上一次读取成功的目录。</p>
-    </div>
+      <div class="field" data-slot="catalog-error-box" hidden>
+        <p class="fail-line" data-slot="catalog-error-text"></p>
+        <p class="note">在改好之前：不能新建、编辑或部署预设；运行中的机器和网关路由不受影响。下面是上一次读取成功的目录。</p>
+      </div>
 
-    <div class="note" data-slot="catalog-gpus-box" hidden>
-      <span>显卡：</span><span data-slot="catalog-gpus"></span><span data-slot="catalog-concurrency" hidden></span>
-    </div>
+      <div class="card" data-slot="catalog-gpus-card" hidden>
+        <div class="card-head">
+          <h2>显卡</h2>
+          <span class="muted" data-slot="catalog-concurrency"></span>
+        </div>
+        <div class="tbl-wrap">
+          <table class="tbl">
+            <thead><tr><th>GPU</th><th class="num">显存</th><th class="num">磁盘</th></tr></thead>
+            <tbody data-slot="catalog-gpus"></tbody>
+          </table>
+        </div>
+      </div>
 
-    <div class="empty" data-slot="catalog-loading">
-      <p class="muted">正在读取模型目录…</p>
-    </div>
-
-    <div class="empty" data-slot="catalog-empty" hidden>
-      <p class="muted">目录中没有模型条目。</p>
-    </div>
-
-    <div class="tbl-wrap" data-slot="catalog-table-wrap" hidden>
-      <table class="tbl">
-        <thead><tr><th>模型</th><th>引擎</th><th>API 模型名</th><th class="num">显存</th><th class="num">磁盘</th></tr></thead>
-        <tbody data-slot="catalog-models"></tbody>
-      </table>
-    </div>
-  </section>
-</main>
+      <div class="card">
+        <h2>模型</h2>
+        <div class="empty" data-slot="catalog-loading">
+          <p class="muted">正在读取模型目录…</p>
+        </div>
+        <div class="empty" data-slot="catalog-empty" hidden>
+          <p class="muted">目录中没有模型条目。</p>
+        </div>
+        <div class="tbl-wrap" data-slot="catalog-table-wrap" hidden>
+          <table class="tbl">
+            <thead><tr><th>模型</th><th>引擎</th><th>API 模型名</th><th class="num">显存</th><th class="num">磁盘</th></tr></thead>
+            <tbody data-slot="catalog-models"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
 
 <!-- ==================== 可复用 DOM 模板 ==================== -->
 
 <template id="tpl-todo-item">
-  <li><a data-slot="todo-link" hidden></a><span data-slot="todo-text" hidden></span></li>
+  <li><a data-action="todo-jump" data-slot="todo-link" hidden></a><span data-slot="todo-text" hidden></span></li>
 </template>
 
-<template id="tpl-account">
-  <div class="acct" data-account="">
-    <div class="acct-main">
-      <span class="acct-email">
-        <span data-slot="email-masked"></span><span class="tag" data-slot="auth-tag"></span>
-      </span>
-      <span class="num" data-slot="balance-cell">
-        <span data-slot="balance-text"></span><span class="tag" data-slot="below-threshold-tag" hidden></span>
-      </span>
-      <span class="num" data-slot="rate-text"></span>
-      <span class="num" data-slot="hours-left-text"></span>
-      <span class="acct-actions">
-        <button type="button" class="btn btn-sm btn-primary" data-action="reauth-account" hidden>重新授权</button>
-        <button type="button" class="btn btn-sm" data-action="delete-account">删除</button>
-      </span>
+<template id="tpl-ov-route-row">
+  <tr>
+    <td><code data-slot="ovr-prefix"></code> <span data-slot="ovr-model"></span></td>
+    <td data-slot="ovr-target"></td>
+    <td class="act"><span class="tag" data-slot="ovr-state"></span></td>
+  </tr>
+</template>
+
+<template id="tpl-preset-list-item">
+  <li class="plist-item" data-preset-id="">
+    <button type="button" class="plist-btn" data-action="select-preset">
+      <span class="plist-head"><b data-slot="pl-name"></b><span class="tag" data-slot="pl-status-tag"></span></span>
+      <span class="sub" data-slot="pl-sub"></span>
+    </button>
+  </li>
+</template>
+
+<template id="tpl-preset-detail-machine">
+  <div class="pd-machine">
+    <h3 data-slot="pdm-head"></h3>
+    <ul class="mlist" data-slot="pdm-models"></ul>
+    <div class="meters" data-slot="pdm-meters">
+      <div class="meter" data-slot="pdm-vram-meter">
+        <span>显存</span>
+        <span class="bar" data-slot="pdm-vram-bar"><i data-slot="pdm-vram-fill"></i></span>
+        <span class="num" data-slot="pdm-vram-text">—</span>
+      </div>
+      <div class="meter" data-slot="pdm-disk-meter">
+        <span>磁盘</span>
+        <span class="bar" data-slot="pdm-disk-bar"><i data-slot="pdm-disk-fill"></i></span>
+        <span class="num"><span data-slot="pdm-disk-text">—</span><span class="tag tag-muted" data-slot="pdm-disk-estimated" hidden>估算</span></span>
+      </div>
     </div>
-    <div class="acct-sub">
-      <span>可申请 <span class="gpus" data-slot="gpus"></span></span>
-      <span class="acct-threshold">
-        余额低于 <input type="number" step="any" min="0" class="inline-input num" data-slot="threshold-input" aria-label="低余额阈值"> 时
-        <select data-slot="threshold-action" aria-label="到达阈值后的动作">
-          <option value="remind">只提醒</option>
-          <option value="release">自动释放这个账号的机器</option>
-        </select>
-        <button type="button" class="btn btn-sm" data-action="save-threshold" hidden>保存</button>
-      </span>
-      <span class="muted" data-slot="machines-count"></span>
-    </div>
-    <p class="alert" data-slot="account-alert" hidden>
-      <span data-slot="account-alert-text"></span>
-      <button type="button" class="btn btn-sm btn-primary" data-action="reauth-account" data-slot="account-alert-reauth" hidden>重新授权</button>
-    </p>
-    <p class="fail-line" data-slot="account-error" role="alert" hidden></p>
+    <p class="verdict" data-slot="pdm-verdict" hidden></p>
   </div>
 </template>
 
-<template id="tpl-account-gpu">
-  <span class="gpu" data-slot="gpu-label"></span>
-</template>
-
-<template id="tpl-preset">
-  <div class="preset" data-preset-id="">
-    <div class="preset-head">
-      <h3><span data-slot="preset-name"></span><span class="tag" data-slot="preset-status-tag"></span></h3>
-      <span class="muted" data-slot="preset-idle"></span>
-      <button type="button" class="btn btn-sm" data-action="edit-preset">编辑</button>
-      <button type="button" class="btn btn-sm btn-primary" data-action="deploy-preset" hidden>部署</button>
-      <button type="button" class="btn btn-sm btn-danger" data-action="stop-preset" hidden>停止整个预设</button>
-      <button type="button" class="btn btn-sm" data-action="delete-preset" hidden>删除</button>
-    </div>
-    <ul class="plan" data-slot="preset-plan"></ul>
-    <p class="hint" data-slot="preset-hint" hidden></p>
-    <p class="fail-line" data-slot="preset-error" role="alert" hidden></p>
-  </div>
-</template>
-
-<template id="tpl-preset-machine">
+<template id="tpl-preset-detail-model">
   <li>
-    <span data-slot="pm-head"></span>
-    <span class="muted" data-slot="pm-models"></span>
-    <span class="fitsum num" data-slot="pm-fit">
-      <span data-slot="pm-fit-text"></span><span class="tag tag-muted" data-slot="pm-disk-estimated" hidden>估算</span>
-    </span>
+    <span data-slot="pdmm-name"></span>
+    <span class="num muted" data-slot="pdmm-need"></span>
   </li>
 </template>
 
@@ -662,12 +992,50 @@
   <label class="model">
     <input type="checkbox" data-slot="model-check">
     <span class="model-body"><span data-slot="model-name"></span> <span class="muted" data-slot="model-note" hidden></span></span>
-    <span class="need num"><span data-slot="model-need"></span><span class="tag tag-muted" data-slot="model-disk-estimated" hidden>估算</span></span>
+    <span class="need num" data-slot="model-need"></span>
   </label>
 </template>
 
+<template id="tpl-account-row">
+  <tr class="acct" data-account="">
+    <td class="acct-email-cell" data-slot="email-masked"></td>
+    <td><span class="tag" data-slot="auth-tag"></span></td>
+    <td class="num"><span data-slot="balance-text"></span><span class="tag" data-slot="below-threshold-tag" hidden></span></td>
+    <td class="num" data-slot="rate-text"></td>
+    <td class="num" data-slot="hours-left-text"></td>
+    <td>
+      <span class="acct-threshold">
+        <input type="number" step="any" min="0" class="inline-input num" data-slot="threshold-input" aria-label="低余额阈值">
+        <select data-slot="threshold-action" aria-label="到达阈值后的动作">
+          <option value="remind">提醒</option>
+          <option value="release">自动释放</option>
+        </select>
+      </span>
+    </td>
+    <td><span class="gpus" data-slot="gpus"></span></td>
+    <td class="num" data-slot="machines-count"></td>
+    <td class="act">
+      <span class="acct-actions">
+        <button type="button" class="btn btn-sm btn-primary" data-action="reauth-account" hidden>重新授权</button>
+        <button type="button" class="btn btn-sm" data-action="delete-account">删除</button>
+      </span>
+    </td>
+  </tr>
+</template>
+
+<template id="tpl-account-gpu">
+  <span class="gpu" data-slot="gpu-label"></span>
+</template>
+
+<template id="tpl-account-alert">
+  <p class="alert">
+    <span data-slot="aa-text"></span>
+    <button type="button" class="btn btn-sm btn-primary" data-action="reauth-alert-account" data-slot="aa-reauth" hidden>重新授权</button>
+  </p>
+</template>
+
 <template id="tpl-machine">
-  <article class="machine" data-machine-id="">
+  <article class="card machine" data-machine-id="">
     <div class="machine-head">
       <h3 data-slot="machine-title"></h3>
       <span class="tag" data-slot="phase-tag"></span>
@@ -697,24 +1065,17 @@
     <div class="machine-block" data-slot="failure-box" hidden>
       <p class="fail-line" data-slot="failure-text"></p>
       <p class="note" data-slot="failure-policy" hidden></p>
-      <div class="log log-tail" data-slot="failure-log-tail" hidden><pre data-slot="failure-log-pre"></pre></div>
     </div>
 
     <div class="machine-block" data-slot="release-error-box" hidden>
       <p class="fail-line" data-slot="release-error-text"></p>
-      <div class="log log-tail" data-slot="release-error-log" hidden><pre data-slot="release-error-pre"></pre></div>
     </div>
 
     <div class="machine-block" data-slot="ended-box" hidden>
       <p class="alert alert-muted" data-slot="ended-text"></p>
     </div>
 
-    <div class="tbl-wrap" data-slot="instances-wrap" hidden>
-      <table class="models-tbl">
-        <thead><tr><th>模型</th><th>类型</th><th>API 模型名</th><th>状态</th></tr></thead>
-        <tbody data-slot="instances-body"></tbody>
-      </table>
-    </div>
+    <ul class="mlist" data-slot="instances-list" hidden></ul>
 
     <div class="meters" data-slot="meters-box" hidden>
       <div class="meter" data-slot="meter-vram">
@@ -730,7 +1091,7 @@
       <div class="meter" data-slot="meter-disk">
         <span>磁盘</span>
         <span class="bar" data-slot="disk-bar"><i data-slot="disk-fill"></i></span>
-        <span class="num"><span data-slot="disk-text">—</span><span class="tag tag-muted" data-slot="disk-estimated" hidden>估算</span></span>
+        <span class="num" data-slot="disk-text">—</span>
       </div>
     </div>
 
@@ -769,12 +1130,10 @@
 </template>
 
 <template id="tpl-machine-instance">
-  <tr>
-    <td data-slot="inst-name"></td>
-    <td data-slot="inst-kind"></td>
-    <td><code data-slot="inst-served"></code></td>
-    <td><span class="tag" data-slot="inst-state"></span></td>
-  </tr>
+  <li>
+    <span><span data-slot="inst-name"></span> <span class="muted" data-slot="inst-kind"></span> <code data-slot="inst-served"></code></span>
+    <span class="tag" data-slot="inst-state"></span>
+  </li>
 </template>
 
 <template id="tpl-log-line">
@@ -811,8 +1170,12 @@
   </tr>
 </template>
 
-<template id="tpl-catalog-gpu">
-  <span class="catalog-gpu-item"><span data-slot="cg-text"></span><span class="tag tag-muted" data-slot="cg-disk-estimated" hidden>估算</span></span>
+<template id="tpl-catalog-gpu-row">
+  <tr>
+    <td data-slot="cg-id"></td>
+    <td class="num" data-slot="cg-vram"></td>
+    <td class="num"><span data-slot="cg-disk"></span><span class="tag tag-muted" data-slot="cg-disk-estimated" hidden>估算</span></td>
+  </tr>
 </template>
 
 <template id="tpl-catalog-group">
@@ -825,7 +1188,7 @@
     <td data-slot="cm-engine"></td>
     <td><code data-slot="cm-served"></code></td>
     <td class="num" data-slot="cm-vram"></td>
-    <td class="num"><span data-slot="cm-disk"></span><span class="tag tag-muted" data-slot="cm-disk-estimated" hidden>估算</span></td>
+    <td class="num" data-slot="cm-disk"></td>
   </tr>
 </template>
 

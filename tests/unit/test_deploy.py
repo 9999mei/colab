@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import tempfile
 import threading
 import unittest
@@ -27,9 +28,10 @@ from manager.contract import (
     RouteState,
 )
 from manager.deploy import DeployManager, HEARTBEAT_STALE_S
+from manager.monitor import Monitor
 from manager.oauth import OAuthManager
 from manager.presets import PresetManager
-from manager.ssh_link import SshLink
+from manager.ssh_link import MasterMissing, SshLink
 from manager.store import JsonStore
 from manager.vm import VmStatus
 from tests.fixtures.catalog import write_catalog_copy
@@ -1148,6 +1150,232 @@ class TestDeploy(unittest.TestCase):
             env.deploy.cleanup_smoke_outputs(mid, "qwen-image-2.1", "consolesmoke_abcd1234")
             log_view = env.deploy.logbook(mid).read(after=0)
             self.assertTrue(any("清理冒烟产物失败" in l.text for l in log_view.lines))
+
+    def test_concurrent_sync_vm_logs_serialized_no_duplicate_lines(self) -> None:
+        """Regression C16-2: per-machine lock serializes sync_vm_logs without holding self._lock."""
+        with tempfile.TemporaryDirectory() as td:
+            assign = ServerAssignment("m-s-conc", "G4", "GPU", "STANDARD", "t", "u")
+            remote_files = {
+                "agent.log": b"[10:00:01] line A\n[10:00:02] line B\n[10:00:03] line C\n",
+                "qwen3-8b-fp8.log": b"",
+            }
+            guard = threading.Lock()
+            in_ssh = 0
+            max_in_ssh = 0
+            first_entered = threading.Event()
+            overlap_detected = threading.Event()
+            release_first = threading.Event()
+
+            def _handler(call):
+                nonlocal in_ssh, max_in_ssh
+                tokens = shlex.split(call.argv[-1])
+                fname = Path(tokens[-3]).name
+                off = int(tokens[-2])
+                data = remote_files[fname]
+                if fname == "agent.log":
+                    with guard:
+                        in_ssh += 1
+                        if in_ssh > max_in_ssh:
+                            max_in_ssh = in_ssh
+                        if in_ssh > 1:
+                            overlap_detected.set()
+                        is_first = not first_entered.is_set()
+                        if is_first:
+                            first_entered.set()
+                    try:
+                        if is_first:
+                            release_first.wait(timeout=2.0)
+                    finally:
+                        with guard:
+                            in_ssh -= 1
+                chunk = data[off:]
+                return CommandResult(
+                    returncode=0,
+                    stdout=json.dumps({"text": chunk.decode("utf-8"), "next": off + len(chunk)}),
+                )
+
+            env = _Env(Path(td), ssh_runner=FakeRunner(handler=_handler))
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(
+                    name="并发日志",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            env.deploy.apply_allocation_result(
+                mid, allocation.AllocationResult(ok=True, assignment=assign)
+            )
+
+            started_count = 0
+            all_contenders_started = threading.Event()
+
+            def _contender() -> None:
+                nonlocal started_count
+                with guard:
+                    started_count += 1
+                    if started_count == 2:
+                        all_contenders_started.set()
+                env.deploy.sync_vm_logs(mid)
+
+            t1 = threading.Thread(target=env.deploy.sync_vm_logs, args=(mid,))
+            t2 = threading.Thread(target=_contender)
+            t3 = threading.Thread(target=_contender)
+            try:
+                t1.start()
+                self.assertTrue(first_entered.wait(timeout=2.0))
+
+                # Holding per-machine log lock during SSH I/O must NOT block DeployManager._lock readers.
+                self.assertEqual(env.deploy.get_record(mid).endpoint, "m-s-conc")
+
+                t2.start()
+                t3.start()
+                self.assertTrue(all_contenders_started.wait(timeout=2.0))
+                overlap = overlap_detected.wait(timeout=0.05)
+            finally:
+                release_first.set()
+                for t in (t1, t2, t3):
+                    if t.is_alive():
+                        t.join(timeout=2.0)
+
+            lines = [ln.text for ln in env.deploy.logbook(mid).read(after=0).lines]
+            self.assertEqual(lines, ["[10:00:01] line A", "[10:00:02] line B", "[10:00:03] line C"])
+            self.assertFalse(overlap)
+            self.assertEqual(max_in_ssh, 1)
+            self.assertEqual(
+                env.deploy.get_record(mid).log_offsets.get("agent.log"),
+                len(remote_files["agent.log"]),
+            )
+
+    def test_monitor_skips_bootstrapping_and_connect_lock_serializes_open_master(self) -> None:
+        """Regression C16-3: Monitor skips bootstrapping VM and _connect_locks serializes open_master."""
+        with tempfile.TemporaryDirectory() as td:
+            live_assign = ServerAssignment("m-s-boot", "G4", "GPU", "STANDARD", "t", "u")
+            list_count = 0
+            reconnect_list_calls = 0
+            reconnect_past_list = threading.Event()
+
+            def _list_fn(_p: Path) -> list[ServerAssignment]:
+                nonlocal list_count, reconnect_list_calls
+                list_count += 1
+                if list_count == 1:
+                    return []  # allocation before-snapshot
+                if list_count == 2:
+                    return [live_assign]  # allocation after-snapshot
+                reconnect_list_calls += 1
+                reconnect_past_list.set()
+                return [live_assign]
+
+            guard = threading.Lock()
+            active_open_master = 0
+            max_open_master = 0
+            bootstrap_in_open_master = threading.Event()
+            open_master_overlap = threading.Event()
+            release_open_master = threading.Event()
+            fail_open_master = [False]
+
+            def _ssh_handler(call):
+                nonlocal active_open_master, max_open_master
+                if "-M" in call.argv:
+                    with guard:
+                        active_open_master += 1
+                        if active_open_master > max_open_master:
+                            max_open_master = active_open_master
+                        if active_open_master > 1:
+                            open_master_overlap.set()
+                        is_first = not bootstrap_in_open_master.is_set()
+                        if is_first:
+                            bootstrap_in_open_master.set()
+                    try:
+                        if is_first:
+                            release_open_master.wait(timeout=2.0)
+                        if fail_open_master[0]:
+                            return CommandResult(returncode=255, stderr="open_master failed")
+                        return CommandResult(returncode=0)
+                    finally:
+                        with guard:
+                            active_open_master -= 1
+                return CommandResult(returncode=0)
+
+            env = _Env(
+                Path(td),
+                list_fn=_list_fn,
+                get_local_fn=lambda _p, _n: live_assign,
+                ssh_runner=FakeRunner(handler=_ssh_handler),
+            )
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(
+                    name="建连互斥",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            mid = env.deploy.start_preset(pid)[0]
+
+            probe_calls: list[str] = []
+
+            def _missing_probe(_s, target):
+                probe_calls.append(target.machine_id)
+                raise MasterMissing("master not open yet")
+
+            mon = Monitor(
+                config=env.cfg,
+                accounts=env.accounts,
+                deploy=env.deploy,
+                ssh=env.ssh,
+                clock_fn=env.clock.now,
+                list_fn=_list_fn,
+                probe_fn=_missing_probe,
+                notify_fn=lambda _t, _b: None,
+                async_release=False,
+            )
+
+            t_worker = threading.Thread(target=env.deploy.run_machine_worker, args=(mid,))
+            t_reconn = threading.Thread(
+                target=env.deploy.reconnect_machine,
+                args=(mid,),
+                kwargs={"ensure_forwards": False},
+            )
+            try:
+                t_worker.start()
+                self.assertTrue(bootstrap_in_open_master.wait(timeout=2.0))
+
+                # During bootstrap, endpoint & deploying are visible, yet Monitor MUST skip probing/reconnecting.
+                rec_mid = env.deploy.get_record(mid)
+                self.assertEqual(rec_mid.phase, MachinePhase.deploying)
+                self.assertEqual(rec_mid.endpoint, "m-s-boot")
+                self.assertTrue(env.deploy.is_bootstrapping(mid))
+                mon._poll_probes()
+                self.assertEqual(probe_calls, [])
+                self.assertEqual(reconnect_list_calls, 0)
+                self.assertIsNone(env.deploy.get_record(mid).alert)
+
+                # Even if reconnect_machine is invoked concurrently, _connect_locks serializes open_master.
+                t_reconn.start()
+                self.assertTrue(reconnect_past_list.wait(timeout=2.0))
+                overlap = open_master_overlap.wait(timeout=0.05)
+            finally:
+                release_open_master.set()
+                for t in (t_worker, t_reconn):
+                    if t.is_alive():
+                        t.join(timeout=2.0)
+
+            self.assertFalse(overlap)
+            self.assertEqual(max_open_master, 1)
+            self.assertFalse(open_master_overlap.is_set())
+            self.assertFalse(env.deploy.is_bootstrapping(mid))
+
+            # After bootstrap completes, Monitor resumes normal probing.
+            mon._poll_probes()
+            self.assertEqual(probe_calls, [mid])
+
+            # Failure during _bootstrap_vm also clears _bootstrapping in finally:.
+            fail_open_master[0] = True
+            env.deploy._bootstrap_vm(mid)
+            self.assertFalse(env.deploy.is_bootstrapping(mid))
+            self.assertEqual(env.deploy.get_record(mid).phase, MachinePhase.failed)
 
 
 if __name__ == "__main__":

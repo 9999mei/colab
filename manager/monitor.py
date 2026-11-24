@@ -123,6 +123,8 @@ class Monitor:
                 MachinePhase.failed,
             }:
                 continue
+            if self._deploy.is_bootstrapping(rec.id):
+                continue
             target = self._deploy.ssh_target_for(rec)
             try:
                 status = self._probe_fn(self._ssh, target)

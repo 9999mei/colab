@@ -1,35 +1,37 @@
 <!DOCTYPE html>
 <!--
-模板 manager-B：左侧导航分页（工作台式）
-  左边固定导航：总览 / 预设 / 账号 / 网关 / 模型目录，每项旁边显示数量或问题角标；右边一次只看一页。
-  - 总览：一行合计（运行几台、合计消耗、网关可用路由数）+「需要处理」+ 机器卡片两列网格 + 路由简表；
-          空的时候显示「添加账号 → 建预设 → 部署」三步引导。
-  - 预设：左边预设清单，右边选中预设的详情（每台机器的放置核算）或编辑器（放不下时显示拒绝原因）。
+模板 manager-B：左侧 4 TAB 导航分页（工作台式 · 决策 #7 修订版）
+  左边固定导航：部署 / 账号 / 网关 / 模型目录，每项旁边显示数量或问题角标；右边一次只看一页。
+  - 部署（默认首页，合并原总览与预设，一页完成部署 + 看状态 + 看实时日志）：
+      页头（+ 新建预设）+ 一行合计（运行几台、账号合计速率、网关可用路由数、待处理数）+「需要处理」+ 目录出错条
+      + 预设双栏（左预设清单、右选中预设详情核算或原地编辑器）
+      + 机器状态与实时日志（两列网格；allocating/deploying/failed/releasing 默认自动展开日志，手动折叠后跨轮询保持）
+      + 未受管理机器区块；空态显示「添加账号 → 建预设 → 部署」三步引导；不重复迷你路由表（路由归属网关页）。
   - 账号：一张宽表（授权、余额、消耗、预计可用、低余额阈值与动作、可申请 GPU、运行台数）+ 添加账号。
-  - 网关、模型目录：各占一页，内容同模板 A。
-  账号的用法同模板 A：预设里的每台机器各自指定一个账号。
+  - 网关：连接地址、API Key（Bearer / x-api-key）、Base URL（生图 /image/<模型名>/* 与 /ws 仅带 Key 客户端，决策 #12）、完整路由与测试。
+  - 模型目录：显卡表 + 按类别分组（语言 / 图像 / 视频）的模型表。
+  账号的用法：预设里的每台机器各自指定一个账号。
 
 显示的数据（全部为假数据，数值标「演示」的是估算）：
-  - 与模板 A 相同的账号、预设、预设编辑、机器、网关、模型目录数据（见 design/manager-a.html 顶部注释）；
-  - 另加：导航角标（各页的数量与问题数）、总览合计行（运行台数、合计每小时消耗、合计本次花费、可用路由数 / 总路由数）。
+  - 账号、预设、预设编辑、机器（含 ComfyUI 步骤/后端/出图数、无单机速率）、未受管理机器、网关、模型目录数据；
+  - 另加：导航角标（各页的数量与问题数）、部署页合计行（运行台数、账号合计每小时消耗、可用路由数 / 总路由数、待处理数）。
 
 触发的操作（只有按钮，没有真实行为）：
-  与模板 A 相同；另加：在导航里切页、在预设清单里选中一个预设、空状态引导里跳到对应页。
+  在导航里切页、在预设清单里选中一个预设、部署/编辑/停止、展开/折叠实时日志、空状态引导跳转。
 
 基于什么：
-  - 已选模板 design/console-a.html 与 design/console-img-a.html 的 CSS 变量、按钮、标签、添加账号流程、申请重试文案、
-    部署子步骤、日志块、模型分组；用量条与核算条和模板 A 共用同一个组件（.meter）。
-  - 新增组件：左侧导航（.nav，选中态用 --c-primary-weak）、机器卡片网格（.grid）、预设清单 + 详情双栏（.split）。
-  - 需求与事实来源同模板 A（ppwiki 澄清「Colab 通用 GPU 管理器 + 本机 API 网关」、决策 #1–#6、docs/console-plan.md 第 3、4 节）。
+  - 既定 CSS 变量、按钮、标签、添加账号流程、申请重试文案、部署子步骤、日志块、模型分组、用量条（.meter）。
+  - 布局组件：左侧 4 TAB 导航（.nav，选中态用 --c-primary-weak）、预设清单 + 详情双栏（.split）、机器卡片网格（.grid）。
+  - 需求与事实来源：ppwiki 澄清「Colab 通用 GPU 管理器 + 本机 API 网关」、决策 #1–#13。
   - 判定（放不放得下、能否部署、路由指向、低余额）都由后端给出，页面只显示。
   - 顶部虚线条是模板预览开关（场景），不是产品功能；导航切页是产品交互，模板里用纯 CSS 单选实现。
-    末尾一行脚本只用于让网址 #st-xxx,pg-xxx 预选场景和页面，方便截图。
+    末尾一行脚本只用于让网址 #st-xxx,pg-xxx 预选场景和页面，方便截图（兼容旧 pg-overview / pg-presets 映射到 pg-deploy）。
 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Colab GPU 管理器 · 模板 B 导航分页</title>
+<title>Colab GPU 管理器 · 模板 B 4-TAB 导航</title>
 <style>
   :root {
     --c-bg: #f5f6f8;
@@ -209,15 +211,14 @@
   .model .need { font-size: var(--fs-sm); color: var(--c-muted); white-space: nowrap; }
 
   .log { display: flex; flex-direction: column-reverse; height: var(--log-height); overflow: auto; margin-top: var(--sp-2); border-radius: var(--radius-sm); background: var(--c-log-bg); }
-  .log pre { margin: 0; padding: var(--sp-2) var(--sp-3); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .log pre { margin: 0 0 auto; padding: var(--sp-2) var(--sp-3); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
   .log span { display: block; }
   .log.log-tail { height: auto; }
   .src { color: var(--c-muted); font-style: normal; }
 
-  /* 导航切页（产品交互） */
+  /* 导航切页（产品交互：4 TAB） */
   .view { display: none; }
-  body:has(#pg-overview:checked) [data-pg="overview"],
-  body:has(#pg-presets:checked)  [data-pg="presets"],
+  body:has(#pg-deploy:checked)   [data-pg="deploy"],
   body:has(#pg-accounts:checked) [data-pg="accounts"],
   body:has(#pg-gateway:checked)  [data-pg="gateway"],
   body:has(#pg-catalog:checked)  [data-pg="catalog"] { display: block; }
@@ -257,45 +258,46 @@
   <label><input type="radio" name="pv" id="st-auth"> 授权过期</label>
   <label><input type="radio" name="pv" id="st-relfail"> 释放失败</label>
   <label><input type="radio" name="pv" id="st-catalog"> 目录出错</label>
-  <span class="muted">· 用左侧导航切页；「放不下被拒」在「预设」页看编辑器</span>
+  <span class="muted">· 左侧 4 TAB 切页；「部署」页同屏展示预设、机器状态与自动展开的实时日志</span>
 </div>
 
 <div class="shell">
   <nav class="nav" aria-label="页面">
     <div class="nav-title">Colab GPU 管理器</div>
-    <label><span><input type="radio" name="pg" id="pg-overview" checked>总览</span>
-      <span class="tag tag-warn" data-st="low auth relfail catalog">需处理</span></label>
-    <label><span><input type="radio" name="pg" id="pg-presets">预设</span>
-      <span class="tag tag-muted" data-no="empty">3</span><span class="tag tag-danger" data-st="catalog">不可用</span></label>
+    <label><span><input type="radio" name="pg" id="pg-deploy" checked>部署</span>
+      <span class="tag tag-ok" data-st="run">2 台</span><span class="tag" data-st="alloc deploy">2 台</span><span class="tag tag-danger" data-st="refuse">放不下 1</span><span class="tag tag-warn" data-st="low auth relfail catalog">需处理</span></label>
     <label><span><input type="radio" name="pg" id="pg-accounts">账号</span>
       <span class="tag tag-muted" data-no="empty low auth">3</span><span class="tag tag-warn" data-st="low">低余额 2</span><span class="tag tag-danger" data-st="auth">过期 1</span></label>
     <label><span><input type="radio" name="pg" id="pg-gateway">网关</span>
       <span class="tag tag-muted num" data-no="empty alloc deploy low relfail">3 / 4</span><span class="tag tag-muted num" data-st="empty alloc">0 / 4</span><span class="tag tag-muted num" data-st="deploy">1 / 4</span><span class="tag tag-muted num" data-st="low relfail">2 / 4</span></label>
     <label><span><input type="radio" name="pg" id="pg-catalog">模型目录</span>
       <span class="tag tag-muted" data-no="catalog">5</span><span class="tag tag-danger" data-st="catalog">出错</span></label>
-    <p class="nav-foot">网关 :8000 · 局域网带 Key 访问<br>只有本机连接 Google</p>
+    <p class="nav-foot">网关 :8000<br>局域网带 Key 访问<br>只有本机连接 Google</p>
   </nav>
 
   <main class="main">
 
-    <!-- ==================== 总览 ==================== -->
-    <section class="view" data-pg="overview">
-      <div class="page-head"><h1>总览</h1></div>
+    <!-- ==================== 部署（统一工作台：预设 + 机器状态 + 实时日志） ==================== -->
+    <section class="view" data-pg="deploy">
+      <div class="page-head"><h1>部署</h1>
+        <button type="button" class="btn btn-primary" data-no="empty catalog">+ 新建预设</button>
+        <button type="button" class="btn" disabled data-st="empty catalog">+ 新建预设</button>
+      </div>
 
       <div class="card" data-st="empty">
         <h2>开始使用</h2>
         <ol class="start">
           <li><span><b>添加 Colab 账号</b> <span class="muted">· 至少一个开通付费套餐的 Google 账号</span></span><button type="button" class="btn btn-primary">去添加</button></li>
           <li><span><b>建一个预设</b> <span class="muted">· 开几台机器、每台用哪个账号和 GPU、放哪些模型</span></span><button type="button" class="btn" disabled>先添加账号</button></li>
-          <li><span><b>部署</b> <span class="muted">· 部署后其他设备用网关地址和 API Key 调用</span></span><button type="button" class="btn" disabled>先建预设</button></li>
+          <li><span><b>部署</b> <span class="muted">· 部署后在本页直接查看状态与实时日志，其他设备经网关调用</span></span><button type="button" class="btn" disabled>先建预设</button></li>
         </ol>
       </div>
 
       <div class="summary" data-no="empty">
         <span>运行 <b class="num" data-no="alloc">2</b><b class="num" data-st="alloc">0</b> 台<span data-st="alloc deploy" class="muted">（<span data-st="alloc">1 台申请中、1 台部署中</span><span data-st="deploy">1 台部署中</span>）</span></span>
-        <span>合计 <b class="num" data-no="alloc">20.10</b><b class="num" data-st="alloc">10.05</b> / 小时</span>
-        <span>本次花费 <b class="num">36.07</b></span>
+        <span>账号合计 <b class="num" data-no="alloc">20.10</b><b class="num" data-st="alloc">10.05</b> / 小时</span>
         <span>网关 <b class="num" data-no="alloc deploy low relfail">3 / 4</b><b class="num" data-st="alloc">0 / 4</b><b class="num" data-st="deploy">1 / 4</b><b class="num" data-st="low relfail">2 / 4</b> 路由可用</span>
+        <span>待处理 <b class="num" data-no="low auth relfail catalog">0</b><b class="num" data-st="low auth relfail catalog">1</b> 项</span>
       </div>
 
       <div class="todo" data-st="low auth relfail catalog">
@@ -304,111 +306,14 @@
           <li data-st="low">qw***@gmail.com 余额 9.40 低于阈值 10：按设置正在自动释放机器 2</li>
           <li data-st="low">sp***@gmail.com 余额 18.20 低于阈值 20：按设置只提醒</li>
           <li data-st="auth">sp***@gmail.com 授权已过期：读不到余额和机器 1 的状态，机器可能仍在计费 <button type="button" class="btn btn-sm btn-primary">重新授权</button></li>
-          <li data-st="relfail">机器 2 释放失败：可能仍在计费（10.05 / 小时） <button type="button" class="btn btn-sm btn-danger">重试释放</button></li>
+          <li data-st="relfail">机器 2 释放失败：可能仍在计费 <button type="button" class="btn btn-sm btn-danger">重试释放</button></li>
           <li data-st="catalog">模型目录读取失败：暂时不能新建、编辑或部署预设</li>
         </ul>
       </div>
 
-      <h2 data-no="empty">机器</h2>
-      <div class="grid" data-no="empty">
-        <!-- 机器 1 -->
-        <article class="card">
-          <div class="machine-head">
-            <h3>机器 1 · G4 96 GB</h3>
-            <span class="tag" data-st="alloc">申请中</span><span class="tag" data-st="deploy">部署中</span>
-            <span class="tag tag-ok" data-no="alloc deploy auth">运行中</span><span class="tag tag-warn" data-st="auth">状态未知</span>
-          </div>
-          <p class="machine-meta">日常：对话 + 生图 · sp***
-            <span data-no="alloc deploy">· 1 小时 42 分 · 花费 18.19 · 10.05 / 小时</span><span data-st="deploy">· 已用 3 分 12 秒</span><span data-st="alloc">· 还没计费</span></p>
-
-          <p data-st="alloc"><b>正在申请 G4</b>：暂时没货，每 3 分钟重试。第 <b>3</b> 次，下次 <b>02:41</b> 后（最多 2 小时）。</p>
-          <ol class="substeps" data-st="deploy">
-            <li class="done">安装 vLLM ✓</li>
-            <li class="done">下载 Qwen3.8-27B 无审查版（31 GB）✓</li>
-            <li class="cur">下载 Qwen3.8-8B（17 GB）…<span class="progress">6.2 / 17.0 GB</span></li>
-            <li class="muted">启动两个模型</li>
-          </ol>
-          <p class="alert alert-danger" data-st="auth">账号授权已过期，下面是 15:41 的最后数据。<button type="button" class="btn btn-sm btn-primary">重新授权</button></p>
-
-          <ul class="mlist" data-no="alloc">
-            <li><span>Qwen3.8-27B 无审查版 <code>qwen3.8-27b</code></span><span class="tag tag-ok" data-no="deploy auth">运行中</span><span class="tag tag-muted" data-st="deploy">等待启动</span><span class="tag tag-warn" data-st="auth">未知</span></li>
-            <li><span>Qwen3.8-8B <code>qwen3.8-8b</code></span><span class="tag tag-ok" data-no="deploy auth">运行中</span><span class="tag" data-st="deploy">下载中 36%</span><span class="tag tag-warn" data-st="auth">未知</span></li>
-          </ul>
-          <div class="meters" data-no="alloc deploy">
-            <div class="meter"><span>显存</span><span class="bar is-high"><i style="--v:88%"></i></span><span class="num">84.6 / 96 GB</span></div>
-            <div class="meter"><span>内存</span><span class="bar"><i style="--v:23%"></i></span><span class="num">41.2 / 180 GB</span></div>
-            <div class="meter"><span>磁盘</span><span class="bar"><i style="--v:24%"></i></span><span class="num">56.8 / 235 GB</span></div>
-          </div>
-          <p class="idle-line" data-no="alloc deploy auth">空闲 12 分钟，<b>18 分钟</b>后释放（<select aria-label="空闲自动释放"><option>关闭</option><option>15 分钟</option><option selected>30 分钟</option><option>60 分钟</option></select>）</p>
-          <div class="actions">
-            <button type="button" class="btn btn-danger" data-st="alloc">取消申请</button>
-            <button type="button" class="btn btn-danger" data-no="alloc">停止并释放</button>
-            <details data-no="alloc"><summary>日志</summary><div class="log"><pre><span>14:05:15 <i class="src">[本机]</i> 已申请到 G4（sp***）</span><span>14:05:31 <i class="src">[部署]</i> [1/5] 安装 vLLM</span><span>14:12:53 <i class="src">[部署]</i> READY</span><span>14:12:54 <i class="src">[网关]</i> /v1 qwen3.8-27b、qwen3.8-8b → 机器 1</span><span>15:41:22 <i class="src">[网关]</i> 192.168.1.35 POST /v1/chat/completions qwen3.8-27b 200</span></pre></div></details>
-          </div>
-        </article>
-
-        <!-- 机器 2 -->
-        <article class="card">
-          <div class="machine-head">
-            <h3>机器 2 · G4 96 GB</h3>
-            <span class="tag" data-st="alloc">部署中</span>
-            <span class="tag tag-ok" data-no="alloc low relfail">运行中</span><span class="tag tag-warn" data-st="low">释放中</span><span class="tag tag-danger" data-st="relfail">释放失败</span>
-          </div>
-          <p class="machine-meta">日常：对话 + 生图 · qw***
-            <span data-no="alloc">· 1 小时 40 分 · 花费 17.88 · 10.05 / 小时</span><span data-st="alloc">· 已用 2 分 37 秒</span></p>
-
-          <ol class="substeps" data-st="alloc">
-            <li class="done">安装 ComfyUI ✓</li>
-            <li class="cur">下载 Qwen-Image 2.1（55 GB）…<span class="progress">23.4 / 55.0 GB</span></li>
-            <li class="muted">转换权重格式 → 启动 ComfyUI → 试运行</li>
-          </ol>
-          <p class="alert" data-st="low">账号余额 9.40 低于阈值 10，按设置自动释放。</p>
-          <div data-st="relfail">
-            <p class="fail-line"><b>释放失败</b>：停止 Colab 会话时接口返回 502，机器可能仍在计费。</p>
-            <div class="log log-tail"><pre><span>15:54:11 <i class="src">[本机]</i> 停止 Colab 会话</span><span>15:54:13 <i class="src">[本机]</i> 释放失败：upstream 502；会话仍在列表中</span></pre></div>
-          </div>
-
-          <ul class="mlist">
-            <li><span>Qwen-Image 2.1 无审查完整版 <code>qwen-image-2.1</code></span><span class="tag tag-ok" data-no="alloc low relfail">运行中</span><span class="tag" data-st="alloc">下载中 43%</span><span class="tag tag-warn" data-st="low">停止中</span><span class="tag tag-muted" data-st="relfail">已停止</span></li>
-          </ul>
-          <div class="meters" data-no="alloc">
-            <div class="meter"><span>显存</span><span class="bar"><i style="--v:62%"></i></span><span class="num">59.1 / 96 GB</span></div>
-            <div class="meter"><span>内存</span><span class="bar"><i style="--v:31%"></i></span><span class="num">55.0 / 180 GB</span></div>
-            <div class="meter"><span>磁盘</span><span class="bar"><i style="--v:29%"></i></span><span class="num">67.3 / 235 GB</span></div>
-          </div>
-          <p class="idle-line" data-no="alloc low relfail">正在出图，不算空闲（<select aria-label="空闲自动释放"><option>关闭</option><option>15 分钟</option><option selected>30 分钟</option><option>60 分钟</option></select>）</p>
-          <div class="actions">
-            <button type="button" class="btn btn-danger" data-no="low relfail">停止并释放</button>
-            <button type="button" class="btn" disabled data-st="low">释放中…</button>
-            <button type="button" class="btn btn-danger" data-st="relfail">重试释放</button>
-            <button type="button" class="btn" data-st="relfail">打开 Colab 网页</button>
-            <details><summary>日志</summary><div class="log"><pre><span>14:05:20 <i class="src">[本机]</i> 已申请到 G4（qw***）</span><span>14:05:31 <i class="src">[部署]</i> [1/5] 安装 ComfyUI</span><span>14:13:44 <i class="src">[部署]</i> READY</span><span>14:13:45 <i class="src">[网关]</i> /image qwen-image-2.1 → 机器 2</span><span>15:40:02 <i class="src">[ComfyUI]</i> got prompt</span></pre></div></details>
-          </div>
-        </article>
-      </div>
-
-      <div class="card" data-no="empty">
-        <div class="card-head"><h2>路由</h2><span class="muted">详情和 API Key 在「网关」页</span></div>
-        <table class="tbl">
-          <tbody>
-            <tr><td><code>/v1</code> qwen3.8-27b</td><td>机器 1</td><td><span class="tag tag-ok" data-no="alloc deploy auth">可用</span><span class="tag" data-st="alloc deploy">未就绪</span><span class="tag tag-warn" data-st="auth">状态未知</span></td></tr>
-            <tr><td><code>/v1</code> qwen3.8-8b</td><td>机器 1</td><td><span class="tag tag-ok" data-no="alloc deploy auth">可用</span><span class="tag" data-st="alloc deploy">未就绪</span><span class="tag tag-warn" data-st="auth">状态未知</span></td></tr>
-            <tr><td><code>/image</code> qwen-image-2.1</td><td>机器 2</td><td><span class="tag tag-ok" data-no="alloc low relfail">可用</span><span class="tag" data-st="alloc">未就绪</span><span class="tag tag-warn" data-st="low">释放中</span><span class="tag tag-danger" data-st="relfail">不可用</span></td></tr>
-            <tr><td><code>/video</code> minimax-h3</td><td class="muted">—</td><td><span class="tag tag-muted">未运行</span></td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- ==================== 预设 ==================== -->
-    <section class="view" data-pg="presets">
-      <div class="page-head"><h1>预设</h1>
-        <button type="button" class="btn btn-primary" data-no="empty catalog">+ 新建预设</button>
-        <button type="button" class="btn" disabled data-st="empty catalog">+ 新建预设</button>
-      </div>
-      <div class="card" data-st="empty"><p><b>还没有预设。</b>预设 = 开几台机器、每台用哪个账号和 GPU、放哪些模型。</p><p class="hint">先在「账号」页添加账号。</p></div>
       <p class="alert alert-danger" data-st="catalog">模型目录读取失败，暂时不能新建、编辑或部署预设；运行中的机器不受影响。</p>
 
+      <!-- 预设区 -->
       <div class="split" data-no="empty">
         <ul class="plist">
           <li class="is-sel" data-no="refuse"><b>日常：对话 + 生图</b><span class="tag tag-ok" data-no="alloc deploy">运行中</span><span class="tag" data-st="alloc">申请中</span><span class="tag" data-st="deploy">部署中</span><span class="sub">2 台 · sp***、qw*** · 3 个模型</span></li>
@@ -494,12 +399,94 @@
               <label class="choice"><input type="radio" name="e-idle"> 60 分钟</label>
             </div>
           </div>
+          <p class="hint">不能部署：机器 1 显存超出；机器 2 账号没有 A100 资格</p>
           <div class="actions">
             <button type="button" class="btn">保存</button>
             <button type="button" class="btn btn-primary" disabled>保存并部署</button>
-            <span class="hint">不能部署：机器 1 显存超出；机器 2 账号没有 A100 资格</span>
+            <button type="button" class="btn btn-link">取消</button>
           </div>
         </div>
+      </div>
+
+      <!-- 机器状态与实时日志区（同页直接显示；allocating/deploying/failed/releasing 日志默认展开） -->
+      <h2 class="field-gap" data-no="empty">机器状态与日志</h2>
+      <div class="grid" data-no="empty">
+        <!-- 机器 1 -->
+        <article class="card">
+          <div class="machine-head">
+            <h3>机器 1 · G4 96 GB</h3>
+            <span class="tag" data-st="alloc">申请中</span><span class="tag" data-st="deploy">部署中</span>
+            <span class="tag tag-ok" data-no="alloc deploy auth">运行中</span><span class="tag tag-warn" data-st="auth">状态未知</span>
+          </div>
+          <p class="machine-meta">日常：对话 + 生图 · sp***
+            <span data-no="alloc deploy">· 已运行 1 小时 42 分 · 本次花费 18.19</span><span data-st="deploy">· 已用 3 分 12 秒</span><span data-st="alloc">· 还没计费</span></p>
+
+          <p data-st="alloc"><b>正在申请 G4</b>：暂时没货，每 3 分钟重试。第 <b>3</b> 次，下次 <b>02:41</b> 后（最多 2 小时）。</p>
+          <ol class="substeps" data-st="deploy">
+            <li class="done">安装 vLLM ✓</li>
+            <li class="done">下载 Qwen3.8-27B 无审查版（31 GB）✓</li>
+            <li class="cur">下载 Qwen3.8-8B（17 GB）…<span class="progress">6.2 / 17.0 GB</span></li>
+            <li class="muted">启动两个模型</li>
+          </ol>
+          <p class="alert alert-danger" data-st="auth">账号授权已过期，下面是 15:41 的最后数据。<button type="button" class="btn btn-sm btn-primary">重新授权</button></p>
+
+          <ul class="mlist" data-no="alloc">
+            <li><span>Qwen3.8-27B 无审查版 <code>qwen3.8-27b</code></span><span class="tag tag-ok" data-no="deploy auth">运行中</span><span class="tag tag-muted" data-st="deploy">等待启动</span><span class="tag tag-warn" data-st="auth">未知</span></li>
+            <li><span>Qwen3.8-8B <code>qwen3.8-8b</code></span><span class="tag tag-ok" data-no="deploy auth">运行中</span><span class="tag" data-st="deploy">下载中 36%</span><span class="tag tag-warn" data-st="auth">未知</span></li>
+          </ul>
+          <div class="meters" data-no="alloc deploy">
+            <div class="meter"><span>显存</span><span class="bar is-high"><i style="--v:88%"></i></span><span class="num">84.6 / 96 GB</span></div>
+            <div class="meter"><span>内存</span><span class="bar"><i style="--v:23%"></i></span><span class="num">41.2 / 180 GB</span></div>
+            <div class="meter"><span>磁盘</span><span class="bar"><i style="--v:24%"></i></span><span class="num">56.8 / 235 GB</span></div>
+          </div>
+          <p class="idle-line" data-no="alloc deploy auth">空闲 12 分钟，<b>18 分钟</b>后释放（<select aria-label="空闲自动释放"><option>关闭</option><option>15 分钟</option><option selected>30 分钟</option><option>60 分钟</option></select>）</p>
+          <div class="actions">
+            <button type="button" class="btn btn-danger" data-st="alloc">取消申请</button>
+            <button type="button" class="btn btn-danger" data-no="alloc">停止并释放</button>
+            <details open data-st="alloc deploy"><summary>日志</summary><div class="log"><pre><span>14:05:15 <i class="src">[本机]</i> 发起申请 G4（sp***）</span><span>14:05:31 <i class="src">[部署]</i> [1/5] 安装 vLLM</span><span>14:08:12 <i class="src">[部署]</i> [3/5] 下载 Qwen3.8-8B 36%</span></pre></div></details>
+            <details data-no="alloc deploy"><summary>日志</summary><div class="log"><pre><span>14:05:15 <i class="src">[本机]</i> 已申请到 G4（sp***）</span><span>14:05:31 <i class="src">[部署]</i> [1/5] 安装 vLLM</span><span>14:12:53 <i class="src">[部署]</i> READY</span><span>14:12:54 <i class="src">[网关]</i> /v1 qwen3.8-27b、qwen3.8-8b → 机器 1</span><span>15:41:22 <i class="src">[网关]</i> 192.168.1.35 POST /v1/chat/completions qwen3.8-27b 200</span></pre></div></details>
+          </div>
+        </article>
+
+        <!-- 机器 2 -->
+        <article class="card">
+          <div class="machine-head">
+            <h3>机器 2 · G4 96 GB</h3>
+            <span class="tag" data-st="alloc">部署中</span>
+            <span class="tag tag-ok" data-no="alloc low relfail">运行中</span><span class="tag tag-warn" data-st="low">释放中</span><span class="tag tag-danger" data-st="relfail">释放失败</span>
+          </div>
+          <p class="machine-meta">日常：对话 + 生图 · qw***
+            <span data-no="alloc">· 已运行 1 小时 40 分 · 本次花费 17.88</span><span data-st="alloc">· 已用 2 分 37 秒</span></p>
+
+          <ol class="substeps" data-st="alloc">
+            <li class="done">安装 ComfyUI ✓</li>
+            <li class="cur">下载 Qwen-Image 2.1（55 GB）…<span class="progress">23.4 / 55.0 GB</span></li>
+            <li class="muted">转换权重格式 → 启动 ComfyUI → 冒烟测试</li>
+          </ol>
+          <p class="alert" data-st="low">账号余额 9.40 低于阈值 10，按设置自动释放。</p>
+          <div data-st="relfail">
+            <p class="fail-line"><b>释放失败</b>：停止 Colab 会话时接口返回 502，机器可能仍在计费。</p>
+            <div class="log log-tail"><pre><span>15:54:11 <i class="src">[本机]</i> 停止 Colab 会话</span><span>15:54:13 <i class="src">[本机]</i> 释放失败：upstream 502；会话仍在列表中</span></pre></div>
+          </div>
+
+          <ul class="mlist">
+            <li><span>Qwen-Image 2.1 无审查完整版 <code>qwen-image-2.1</code> <span class="tag tag-muted" data-no="alloc">计算后端 cuda</span> <span class="muted num" data-no="alloc">已出图 4 张</span></span><span class="tag tag-ok" data-no="alloc low relfail">运行中</span><span class="tag" data-st="alloc">下载中 43%</span><span class="tag tag-warn" data-st="low">停止中</span><span class="tag tag-muted" data-st="relfail">已停止</span></li>
+          </ul>
+          <div class="meters" data-no="alloc">
+            <div class="meter"><span>显存</span><span class="bar"><i style="--v:62%"></i></span><span class="num">59.1 / 96 GB</span></div>
+            <div class="meter"><span>内存</span><span class="bar"><i style="--v:31%"></i></span><span class="num">55.0 / 180 GB</span></div>
+            <div class="meter"><span>磁盘</span><span class="bar"><i style="--v:29%"></i></span><span class="num">67.3 / 235 GB</span></div>
+          </div>
+          <p class="idle-line" data-no="alloc low relfail">正在出图，不算空闲（<select aria-label="空闲自动释放"><option>关闭</option><option>15 分钟</option><option selected>30 分钟</option><option>60 分钟</option></select>）</p>
+          <div class="actions">
+            <button type="button" class="btn btn-danger" data-no="low relfail">停止并释放</button>
+            <button type="button" class="btn" disabled data-st="low">释放中…</button>
+            <button type="button" class="btn btn-danger" data-st="relfail">重试释放</button>
+            <button type="button" class="btn" data-st="relfail">打开 Colab 网页</button>
+            <details open data-st="alloc low"><summary>日志</summary><div class="log"><pre><span>14:05:20 <i class="src">[本机]</i> 已申请到 G4（qw***）</span><span>14:05:31 <i class="src">[部署]</i> [1/5] 安装 ComfyUI</span><span>15:40:02 <i class="src">[ComfyUI]</i> got prompt</span></pre></div></details>
+            <details data-no="alloc low"><summary>日志</summary><div class="log"><pre><span>14:05:20 <i class="src">[本机]</i> 已申请到 G4（qw***）</span><span>14:05:31 <i class="src">[部署]</i> [1/5] 安装 ComfyUI</span><span>14:13:44 <i class="src">[部署]</i> READY</span><span>14:13:45 <i class="src">[网关]</i> /image qwen-image-2.1 → 机器 2</span><span>15:40:02 <i class="src">[ComfyUI]</i> got prompt</span></pre></div></details>
+          </div>
+        </article>
       </div>
     </section>
 
@@ -582,6 +569,7 @@
             <tr><td>图像</td><td><code>http://192.168.1.20:8000/image</code></td><td class="act"><button type="button" class="btn btn-sm">复制</button></td></tr>
             <tr><td>视频</td><td><code>http://192.168.1.20:8000/video</code></td><td class="act"><button type="button" class="btn btn-sm">复制</button></td></tr>
           </tbody></table>
+          <p class="note">生图接口 <code>/image/&lt;模型名&gt;/*</code> 与 WebSocket <code>/image/&lt;模型名&gt;/ws</code> 仅面向带 API Key 的客户端（<code>Authorization: Bearer &lt;Key&gt;</code> 或 <code>x-api-key: &lt;Key&gt;</code>），不提供浏览器直开页面。</p>
         </div>
       </div>
       <div class="card">
@@ -645,7 +633,7 @@
   </main>
 </div>
 
-<!-- 仅模板预览：网址带 #st-xxx,pg-xxx 时预选场景和页面（方便截图） -->
-<script>location.hash.slice(1).split(',').forEach(id => { const r = document.getElementById(id); if (r) r.checked = true; });</script>
+<!-- 仅模板预览：网址带 #st-xxx,pg-xxx 时预选场景和页面（兼容旧 pg-overview / pg-presets） -->
+<script>location.hash.slice(1).split(',').forEach(raw => { const id = (raw === 'pg-overview' || raw === 'pg-presets') ? 'pg-deploy' : raw; const r = document.getElementById(id); if (r) r.checked = true; });</script>
 </body>
 </html>

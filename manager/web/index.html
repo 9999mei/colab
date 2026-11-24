@@ -214,7 +214,7 @@
   .empty p { margin: 0 0 var(--sp-2); }
   .empty p:last-child { margin-bottom: 0; }
 
-  /* 总览：汇总、需要处理、三步引导、机器网格 */
+  /* 部署页：汇总、需要处理、三步引导、机器网格 */
   .summary {
     display: flex;
     flex-wrap: wrap;
@@ -285,6 +285,7 @@
     grid-template-columns: var(--list-width) minmax(0, 1fr);
     gap: var(--sp-4);
     align-items: start;
+    margin-bottom: var(--sp-2);
   }
   .split.is-solo { grid-template-columns: minmax(0, 1fr); }
   .preset-pane { min-width: 0; }
@@ -508,7 +509,7 @@
   .model-body { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
   .model .need { font-size: var(--fs-sm); color: var(--c-muted); white-space: nowrap; }
 
-  /* 日志：column-reverse 让滚动条默认停在最新一行 */
+  /* 日志：column-reverse 让超长日志默认停在最新一行；margin-bottom: auto 让短日志从顶部起排 */
   .log {
     display: flex;
     flex-direction: column-reverse;
@@ -518,7 +519,7 @@
     border-radius: var(--radius-sm);
     background: var(--c-log-bg);
   }
-  .log pre { margin: 0; padding: var(--sp-2) var(--sp-3); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .log pre { margin: 0 0 auto; padding: var(--sp-2) var(--sp-3); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
   .log pre > span { display: block; }
   .log.log-tail { height: auto; }
   .src { color: var(--c-muted); font-style: normal; }
@@ -561,11 +562,8 @@
     <div class="nav-inner">
       <div class="nav-title">Colab GPU 管理器</div>
       <div class="nav-list" role="tablist" aria-label="功能页签">
-        <button type="button" class="nav-item is-active" role="tab" id="tab-btn-overview" data-action="select-tab" data-tab="overview" aria-controls="overview" aria-selected="true">
-          <span>总览</span><span class="tag tag-muted num" data-slot="nav-badge-overview" hidden></span>
-        </button>
-        <button type="button" class="nav-item" role="tab" id="tab-btn-presets" data-action="select-tab" data-tab="presets" aria-controls="presets" aria-selected="false">
-          <span>预设</span><span class="tag tag-muted num" data-slot="nav-badge-presets" hidden></span>
+        <button type="button" class="nav-item is-active" role="tab" id="tab-btn-deploy" data-action="select-tab" data-tab="deploy" aria-controls="deploy" aria-selected="true">
+          <span>部署</span><span class="tag tag-muted num" data-slot="nav-badge-deploy" hidden></span>
         </button>
         <button type="button" class="nav-item" role="tab" id="tab-btn-accounts" data-action="select-tab" data-tab="accounts" aria-controls="accounts" aria-selected="false">
           <span>账号</span><span class="tag tag-muted num" data-slot="nav-badge-accounts" hidden></span>
@@ -587,15 +585,18 @@
   <main class="main">
     <div class="alert alert-danger" id="conn-error" data-slot="conn-error" role="alert" hidden></div>
 
-    <!-- ==================== 总览 ==================== -->
-    <section class="view" id="overview" data-view="overview" role="tabpanel" aria-labelledby="tab-btn-overview">
-      <div class="page-head"><h1>总览</h1></div>
+    <!-- ==================== 部署（统一工作台：预设 + 机器状态 + 实时日志） ==================== -->
+    <section class="view" id="deploy" data-view="deploy" role="tabpanel" aria-labelledby="tab-btn-deploy">
+      <div class="page-head">
+        <h1>部署</h1>
+        <button type="button" class="btn btn-primary" data-action="new-preset" data-slot="btn-new-preset" disabled>+ 新建预设</button>
+      </div>
 
-      <div class="card empty" data-slot="overview-loading">
+      <div class="card empty" data-slot="deploy-loading">
         <p class="muted">正在读取管理器状态…</p>
       </div>
 
-      <div class="summary" data-slot="overview-summary" hidden>
+      <div class="summary" data-slot="deploy-summary" hidden>
         <span>运行 <b class="num" data-slot="sum-running">0</b> 台<span class="muted" data-slot="sum-running-extra" hidden></span></span>
         <span>账号合计 <b class="num" data-slot="sum-rate">—</b> / 小时</span>
         <span>网关 <b class="num" data-slot="sum-routes">0 / 0</b> 路由可用</span>
@@ -606,6 +607,11 @@
         <b>需要处理</b>
         <ul data-slot="todo-list"></ul>
       </section>
+
+      <p class="alert alert-danger" data-slot="presets-catalog-alert" hidden>
+        模型目录读取失败，暂时不能新建、编辑或部署预设；运行中的机器不受影响。
+        <button type="button" class="btn btn-sm btn-link" data-action="goto-tab" data-target-tab="catalog">查看模型目录</button>
+      </p>
 
       <div class="card" data-slot="onboarding-card" hidden>
         <h2>开始使用</h2>
@@ -619,17 +625,84 @@
             <button type="button" class="btn" data-action="onboarding-new-preset" data-slot="btn-step-preset" disabled>先添加账号</button>
           </li>
           <li data-slot="step-deploy">
-            <span><b>部署</b> <span class="muted">· 部署后其他设备用网关地址和 API Key 调用</span></span>
-            <button type="button" class="btn" data-action="goto-tab" data-target-tab="presets" data-slot="btn-step-deploy" disabled>先建预设</button>
+            <span><b>部署</b> <span class="muted">· 部署后在本页直接查看实时状态与日志，其他设备通过网关调用</span></span>
+            <button type="button" class="btn" data-action="focus-presets" data-slot="btn-step-deploy" disabled>先建预设</button>
           </li>
         </ol>
       </div>
 
+      <div id="presets" data-slot="presets-section" hidden>
+        <div class="card empty" data-slot="presets-empty" hidden>
+          <p><b>还没有预设。</b>预设 = 开几台机器、每台用哪个账号和 GPU、放哪些模型。</p>
+          <p class="hint" data-slot="presets-empty-hint" hidden></p>
+          <div class="actions">
+            <button type="button" class="btn btn-primary" data-action="new-preset" data-slot="btn-empty-new-preset" disabled>+ 新建预设</button>
+            <button type="button" class="btn" data-action="goto-tab" data-target-tab="accounts" data-slot="btn-empty-goto-accounts" hidden>前往添加账号</button>
+          </div>
+        </div>
+
+        <div class="split" data-slot="presets-split" hidden>
+          <ul class="plist" data-slot="presets-list" aria-label="预设清单"></ul>
+
+          <div class="preset-pane">
+            <article class="card" data-slot="preset-detail" data-preset-id="" hidden>
+              <div class="card-head">
+                <h2><span data-slot="pd-name"></span><span class="tag" data-slot="pd-status-tag"></span></h2>
+                <span class="actions">
+                  <button type="button" class="btn btn-sm btn-primary" data-action="deploy-preset" hidden>部署</button>
+                  <button type="button" class="btn btn-sm btn-danger" data-action="stop-preset" hidden>停止整个预设</button>
+                  <button type="button" class="btn btn-sm" data-action="edit-preset">编辑</button>
+                  <button type="button" class="btn btn-sm" data-action="delete-preset" hidden>删除</button>
+                </span>
+              </div>
+              <p class="note" data-slot="pd-meta"></p>
+              <p class="hint" data-slot="pd-hint" hidden></p>
+              <p class="fail-line" data-slot="pd-error" role="alert" hidden></p>
+              <div data-slot="pd-machines"></div>
+            </article>
+
+            <form class="card editor-card" id="preset-editor" data-slot="preset-editor" hidden>
+              <div class="card-head">
+                <h2 data-slot="editor-title">编辑预设</h2>
+                <span class="muted">放置核算由后端按模型目录和显卡表给出</span>
+              </div>
+              <div class="field">
+                <label class="label" for="editor-preset-name">名称</label>
+                <input type="text" id="editor-preset-name" data-slot="editor-name" autocomplete="off" placeholder="例如：日常对话">
+              </div>
+
+              <div data-slot="editor-machines"></div>
+
+              <button type="button" class="btn btn-sm" data-action="add-editor-machine">+ 加一台机器</button>
+
+              <div class="field field-gap">
+                <div class="label">空闲自动释放 <span class="muted">（每台机器各自计时；连续多久没有请求就释放、停止计费）</span></div>
+                <div class="choices" data-slot="editor-idle-choices">
+                  <label class="choice"><input type="radio" name="editor-idle" value="0"> 关闭</label>
+                  <label class="choice"><input type="radio" name="editor-idle" value="15"> 15 分钟</label>
+                  <label class="choice"><input type="radio" name="editor-idle" value="30"> 30 分钟</label>
+                  <label class="choice"><input type="radio" name="editor-idle" value="60"> 60 分钟</label>
+                </div>
+                <p class="note">设为关闭时，部署失败也不会自动释放。</p>
+              </div>
+
+              <p class="fail-line" data-slot="editor-error" role="alert" hidden></p>
+              <p class="hint" data-slot="editor-fit-hint" hidden></p>
+
+              <div class="actions">
+                <button type="button" class="btn" data-action="save-preset">保存</button>
+                <button type="button" class="btn btn-primary" data-action="save-deploy-preset">保存并部署</button>
+                <button type="button" class="btn btn-link" data-action="cancel-editor">取消</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+
       <div data-slot="machines-section" hidden>
-        <h2>机器</h2>
+        <h2>机器状态与日志</h2>
         <div class="card empty" data-slot="machines-empty" hidden>
-          <p class="muted">没有运行中的机器。在预设页点击「部署」。</p>
-          <button type="button" class="btn btn-sm btn-primary" data-action="goto-tab" data-target-tab="presets">前往预设</button>
+          <p class="muted">当前没有运行中的机器。在上方选择预设并点击「部署」，状态与实时日志将直接显示在这里。</p>
         </div>
         <div class="grid" data-slot="machines-list" hidden></div>
       </div>
@@ -641,104 +714,6 @@
         <p class="note">以下 Colab 会话由浏览器或旧命令行创建，可能仍在计费，也会计入账号并发台数上限。</p>
         <div class="unmanaged-list" data-slot="unmanaged-list"></div>
       </section>
-
-      <div class="card" data-slot="overview-routes-card" hidden>
-        <div class="card-head">
-          <h2>路由</h2>
-          <button type="button" class="btn btn-sm btn-link" data-action="goto-tab" data-target-tab="gateway">前往网关管理</button>
-        </div>
-        <div class="empty" data-slot="ov-routes-empty" hidden>
-          <p class="muted">当前目录里没有模型路由。</p>
-        </div>
-        <div class="tbl-wrap" data-slot="ov-routes-wrap">
-          <table class="tbl">
-            <tbody data-slot="ov-routes-body"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- ==================== 预设 ==================== -->
-    <section class="view" id="presets" data-view="presets" role="tabpanel" aria-labelledby="tab-btn-presets" hidden>
-      <div class="page-head">
-        <h1>预设</h1>
-        <button type="button" class="btn btn-primary" data-action="new-preset" data-slot="btn-new-preset" disabled>+ 新建预设</button>
-      </div>
-
-      <p class="alert alert-danger" data-slot="presets-catalog-alert" hidden>
-        模型目录读取失败，暂时不能新建、编辑或部署预设；运行中的机器不受影响。
-        <button type="button" class="btn btn-sm btn-link" data-action="goto-tab" data-target-tab="catalog">查看模型目录</button>
-      </p>
-
-      <div class="card empty" data-slot="presets-loading">
-        <p class="muted">正在读取预设…</p>
-      </div>
-
-      <div class="card empty" data-slot="presets-empty" hidden>
-        <p><b>还没有预设。</b>预设 = 开几台机器、每台用哪个账号和 GPU、放哪些模型。</p>
-        <p class="hint" data-slot="presets-empty-hint" hidden></p>
-        <div class="actions">
-          <button type="button" class="btn btn-primary" data-action="new-preset" data-slot="btn-empty-new-preset" disabled>+ 新建预设</button>
-          <button type="button" class="btn" data-action="goto-tab" data-target-tab="accounts" data-slot="btn-empty-goto-accounts" hidden>前往添加账号</button>
-        </div>
-      </div>
-
-      <div class="split" data-slot="presets-split" hidden>
-        <ul class="plist" data-slot="presets-list" aria-label="预设清单"></ul>
-
-        <div class="preset-pane">
-          <article class="card" data-slot="preset-detail" data-preset-id="" hidden>
-            <div class="card-head">
-              <h2><span data-slot="pd-name"></span><span class="tag" data-slot="pd-status-tag"></span></h2>
-              <span class="actions">
-                <button type="button" class="btn btn-sm btn-primary" data-action="deploy-preset" hidden>部署</button>
-                <button type="button" class="btn btn-sm btn-danger" data-action="stop-preset" hidden>停止整个预设</button>
-                <button type="button" class="btn btn-sm" data-action="edit-preset">编辑</button>
-                <button type="button" class="btn btn-sm" data-action="delete-preset" hidden>删除</button>
-              </span>
-            </div>
-            <p class="note" data-slot="pd-meta"></p>
-            <p class="hint" data-slot="pd-hint" hidden></p>
-            <p class="fail-line" data-slot="pd-error" role="alert" hidden></p>
-            <div data-slot="pd-machines"></div>
-          </article>
-
-          <form class="card editor-card" id="preset-editor" data-slot="preset-editor" hidden>
-            <div class="card-head">
-              <h2 data-slot="editor-title">编辑预设</h2>
-              <span class="muted">放置核算由后端按模型目录和显卡表给出</span>
-            </div>
-            <div class="field">
-              <label class="label" for="editor-preset-name">名称</label>
-              <input type="text" id="editor-preset-name" data-slot="editor-name" autocomplete="off" placeholder="例如：日常对话">
-            </div>
-
-            <div data-slot="editor-machines"></div>
-
-            <button type="button" class="btn btn-sm" data-action="add-editor-machine">+ 加一台机器</button>
-
-            <div class="field field-gap">
-              <div class="label">空闲自动释放 <span class="muted">（每台机器各自计时；连续多久没有请求就释放、停止计费）</span></div>
-              <div class="choices" data-slot="editor-idle-choices">
-                <label class="choice"><input type="radio" name="editor-idle" value="0"> 关闭</label>
-                <label class="choice"><input type="radio" name="editor-idle" value="15"> 15 分钟</label>
-                <label class="choice"><input type="radio" name="editor-idle" value="30"> 30 分钟</label>
-                <label class="choice"><input type="radio" name="editor-idle" value="60"> 60 分钟</label>
-              </div>
-              <p class="note">设为关闭时，部署失败也不会自动释放。</p>
-            </div>
-
-            <p class="fail-line" data-slot="editor-error" role="alert" hidden></p>
-            <p class="hint" data-slot="editor-fit-hint" hidden></p>
-
-            <div class="actions">
-              <button type="button" class="btn" data-action="save-preset">保存</button>
-              <button type="button" class="btn btn-primary" data-action="save-deploy-preset">保存并部署</button>
-              <button type="button" class="btn btn-link" data-action="cancel-editor">取消</button>
-            </div>
-          </form>
-        </div>
-      </div>
     </section>
 
     <!-- ==================== 账号 ==================== -->
@@ -906,14 +881,6 @@
 
 <template id="tpl-todo-item">
   <li><a data-action="todo-jump" data-slot="todo-link" hidden></a><span data-slot="todo-text" hidden></span></li>
-</template>
-
-<template id="tpl-ov-route-row">
-  <tr>
-    <td><code data-slot="ovr-prefix"></code> <span data-slot="ovr-model"></span></td>
-    <td data-slot="ovr-target"></td>
-    <td class="act"><span class="tag" data-slot="ovr-state"></span></td>
-  </tr>
 </template>
 
 <template id="tpl-preset-list-item">

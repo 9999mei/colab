@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless Chrome UI screenshot sweep (5 tabs x key fixtures) + real ManagerServer live-wiring check.
+"""Headless Chrome UI screenshot sweep (4 tabs x key fixtures) + real ManagerServer live-wiring check.
 
 Usage:
     python3 scripts/gate/ui_shots.py
@@ -30,7 +30,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_T0_MS = 1795420800000  # Matches scripts/gate/ui_fixtures.py:_T0 (2026-11-23T08:00:00Z)
 DESKTOP_WIDTH = 1280
 MOBILE_WIDTH = 375
-ALL_TABS = ("overview", "presets", "accounts", "gateway", "catalog")
+ALL_TABS = ("deploy", "accounts", "gateway", "catalog")
 
 
 def _find_colab_python() -> Path | None:
@@ -610,51 +610,112 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
     script_id = clock_script["identifier"]
 
     try:
-        # 1. Sweep all 13 fixtures on overview + dedicated tab shots for key states.
+        # 1. Sweep all 15 fixtures on unified `deploy` tab + dedicated tab shots for key states.
         for name in sorted(fixtures):
             srv.current_name = name
-            cdp.navigate_and_wait_ready(f"{base}/?fixture={name}#tab=overview", DESKTOP_WIDTH)
+            cdp.navigate_and_wait_ready(f"{base}/?fixture={name}#tab=deploy", DESKTOP_WIDTH)
+            # For active log phases, wait for auto-open log fetch before capturing screenshot so logs are visible.
+            if name in ("alloc", "deploy", "failed", "image_deploy", "low"):
+                cdp.wait_until(
+                    'Boolean(document.querySelector(\'details[data-slot="log-details"][open] [data-slot="log-pre"]\')?.textContent.includes("已连接机器并启动代理"))',
+                    desc=f"[{name}] auto-open log populated",
+                )
             _capture_shot(cdp, out_dir, name, DESKTOP_WIDTH, records)
 
             if name == "empty":
-                # Verify 3-step onboarding card is shown on empty overview.
                 onboard_vis = cdp.eval_js('!document.querySelector(\'[data-slot="onboarding-card"]\').hidden')
                 if not onboard_vis:
                     raise AssertionError("[empty] onboarding 3-step guide should be visible")
 
+            elif name == "alloc":
+                if not cdp.eval_js('document.querySelector(\'#m-p1-m1 details[data-slot="log-details"]\').open'):
+                    raise AssertionError("[alloc] allocating machine log must auto-open")
+
+            elif name == "deploy":
+                if not cdp.eval_js('document.querySelector(\'#m-p1-m1 details[data-slot="log-details"]\').open'):
+                    raise AssertionError("[deploy] deploying machine log must auto-open")
+                # User manually collapses log drawer -> must stay collapsed across next 2s /api/state poll.
+                cdp.eval_js('document.querySelector(\'#m-p1-m1 details[data-slot="log-details"] summary\').click()')
+                cdp.wait_until(
+                    '!document.querySelector(\'#m-p1-m1 details[data-slot="log-details"]\').open',
+                    desc="[deploy] log manually collapsed",
+                )
+                req_before = srv.state_requests
+                deadline = time.monotonic() + 5.0
+                while srv.state_requests <= req_before:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Timed out waiting for 2s /api/state poll after manual log collapse")
+                    time.sleep(0.05)
+                cdp.wait_until("true", desc="flush frame after poll")
+                if cdp.eval_js('document.querySelector(\'#m-p1-m1 details[data-slot="log-details"]\').open'):
+                    raise AssertionError("[deploy] manually collapsed log drawer was forcibly reopened on 2s poll")
+
+            elif name == "failed":
+                open_states = cdp.eval_js(
+                    """({
+                      m1: document.querySelector('#m-p1-m1 details[data-slot="log-details"]').open,
+                      m2: document.querySelector('#m-p1-m2 details[data-slot="log-details"]').open,
+                      m3: document.querySelector('#m-p2-m1 details[data-slot="log-details"]').open,
+                    })"""
+                )
+                if not (open_states["m1"] and open_states["m2"] and not open_states["m3"]):
+                    raise AssertionError(f"[failed] unexpected log auto-open states: {open_states}")
+
             elif name == "run":
-                # Verify 3x tab-switch zero layout shift on desktop.
+                # Verify exactly 4 left navigation tabs (deploy / accounts / gateway / catalog).
+                tab_ids = cdp.eval_js('[...document.querySelectorAll(".nav-item[data-tab]")].map((b) => b.dataset.tab)')
+                if tuple(tab_ids) != ALL_TABS:
+                    raise AssertionError(f"[run] expected 4 tabs {ALL_TABS}, got {tab_ids}")
+                # Verify unified deploy page shows presets + machines simultaneously and drops mini routes card.
+                unified_ok = cdp.eval_js(
+                    """(!document.getElementById("deploy").hidden
+                        && document.querySelectorAll('#deploy .plist-item').length >= 2
+                        && document.querySelectorAll('#deploy .machine').length >= 1
+                        && !document.querySelector('[data-slot="overview-routes-card"]'))"""
+                )
+                if not unified_ok:
+                    raise AssertionError("[run] deploy page must render presets + machines together without duplicate mini routes")
+                if cdp.eval_js('document.querySelector(\'#m-p1-m1 details[data-slot="log-details"]\').open'):
+                    raise AssertionError("[run] initially running machine log must remain collapsed until user opens it")
+
+                # Verify 3x tab-switch zero layout shift on desktop across 4 tabs.
                 nav_shifts = cdp.eval_js(_NAV_SHIFT_CHECK_JS)
                 if nav_shifts:
                     raise AssertionError(f"[run] desktop nav tab-switch shifts: {nav_shifts}")
 
-                # Capture all 5 tabs on `run` fixture + verify preset selection zero-shift & 2s poll stability.
-                for tab in ("presets", "accounts", "gateway", "catalog"):
+                # Verify 3x preset selection zero-shift & 2s poll stability on unified deploy tab.
+                p_shifts = cdp.eval_js(_PRESET_SWITCH_SHIFT_JS)
+                if p_shifts:
+                    raise AssertionError(f"[run] preset selection shifts: {p_shifts}")
+                cdp.eval_js('document.querySelectorAll(".plist-btn")[1].click()')
+                sel_before = cdp.eval_js('document.querySelector(\'[data-slot="pd-name"]\').textContent')
+                req_before = srv.state_requests
+                deadline = time.monotonic() + 5.0
+                while srv.state_requests <= req_before:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Timed out waiting for 2s /api/state poll on deploy tab")
+                    time.sleep(0.05)
+                cdp.wait_until("true", desc="flush frame after poll")
+                if cdp.eval_js('document.getElementById("deploy").hidden') or cdp.eval_js("location.hash") != "#tab=deploy":
+                    raise AssertionError("[run] active deploy tab reset after 2s /api/state poll")
+                sel_after = cdp.eval_js('document.querySelector(\'[data-slot="pd-name"]\').textContent')
+                if sel_after != sel_before:
+                    raise AssertionError(f"[run] preset selection reset across poll: {sel_before!r} -> {sel_after!r}")
+                cdp.eval_js('document.querySelector(".plist-btn").click()')
+
+                # Capture remaining 3 tabs (`accounts`, `gateway`, `catalog`).
+                for tab in ("accounts", "gateway", "catalog"):
                     cdp.select_tab(tab)
-                    if tab == "presets":
-                        p_shifts = cdp.eval_js(_PRESET_SWITCH_SHIFT_JS)
-                        if p_shifts:
-                            raise AssertionError(f"[run-presets] preset selection shifts: {p_shifts}")
-                        # Select 2nd preset, wait for a real 2s /api/state poll, verify neither tab nor selection resets.
-                        cdp.eval_js('document.querySelectorAll(".plist-btn")[1].click()')
-                        sel_before = cdp.eval_js('document.querySelector(\'[data-slot="pd-name"]\').textContent')
-                        req_before = srv.state_requests
-                        deadline = time.monotonic() + 5.0
-                        while srv.state_requests <= req_before:
-                            if time.monotonic() >= deadline:
-                                raise TimeoutError("Timed out waiting for 2s /api/state poll on presets tab")
-                            time.sleep(0.05)
-                        cdp.wait_until("true", desc="flush frame after poll")
-                        if cdp.eval_js('document.getElementById("presets").hidden') or cdp.eval_js("location.hash") != "#tab=presets":
-                            raise AssertionError("[run-presets] active tab reset after 2s /api/state poll")
-                        sel_after = cdp.eval_js('document.querySelector(\'[data-slot="pd-name"]\').textContent')
-                        if sel_after != sel_before:
-                            raise AssertionError(f"[run-presets] preset selection reset across poll: {sel_before!r} -> {sel_after!r}")
-                        cdp.eval_js('document.querySelector(".plist-btn").click()')
                     _capture_shot(cdp, out_dir, f"run-{tab}", DESKTOP_WIDTH, records)
 
+                # Legacy hash compatibility: #tab=overview and #tab=presets map to #tab=deploy.
+                for legacy_hash in ("#tab=overview", "#tab=presets"):
+                    cdp.navigate_and_wait_ready(f"{base}/?fixture=run&legacy={legacy_hash[5:]}{legacy_hash}", DESKTOP_WIDTH)
+                    if cdp.eval_js('document.getElementById("deploy").hidden') or cdp.eval_js("location.hash") != "#tab=deploy":
+                        raise AssertionError(f"[run] legacy hash {legacy_hash} did not map cleanly to #tab=deploy")
+
                 # Mobile 375px check: zero horizontal overflow + 3x tab-switch zero shift.
-                cdp.navigate_and_wait_ready(f"{base}/?fixture=run&mobile=1#tab=overview", MOBILE_WIDTH)
+                cdp.navigate_and_wait_ready(f"{base}/?fixture=run&mobile=1#tab=deploy", MOBILE_WIDTH)
                 mob_nav_shifts = cdp.eval_js(_NAV_SHIFT_CHECK_JS)
                 if mob_nav_shifts:
                     raise AssertionError(f"[run-mobile] mobile nav tab-switch shifts: {mob_nav_shifts}")
@@ -663,7 +724,6 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
                 _capture_shot(cdp, out_dir, "run-mobile-accounts", MOBILE_WIDTH, records)
 
             elif name == "refuse":
-                cdp.select_tab("presets")
                 cdp.eval_js(
                     """(() => {
                       const items = [...document.querySelectorAll('#presets .plist-item')];
@@ -675,7 +735,7 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
                     'document.querySelector(\'[data-slot="pd-name"]\').textContent.includes("超限演示")',
                     desc="refuse preset selected in split detail",
                 )
-                _capture_shot(cdp, out_dir, "refuse-presets", DESKTOP_WIDTH, records)
+                _capture_shot(cdp, out_dir, "refuse-detail", DESKTOP_WIDTH, records)
 
                 cdp.eval_js('document.querySelector(\'[data-slot="preset-detail"] [data-action="edit-preset"]\').click()')
                 cdp.wait_until(
@@ -688,6 +748,14 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
                 _capture_shot(cdp, out_dir, "refuse-editor", DESKTOP_WIDTH, records)
 
             elif name == "low":
+                low_open = cdp.eval_js(
+                    """({
+                      runM: document.querySelector('#m-p1-m1 details[data-slot="log-details"]').open,
+                      relM: document.querySelector('#m-p2-m1 details[data-slot="log-details"]').open,
+                    })"""
+                )
+                if low_open["runM"] or not low_open["relM"]:
+                    raise AssertionError(f"[low] releasing machine must auto-open log while running stays closed: {low_open}")
                 cdp.select_tab("accounts")
                 _capture_shot(cdp, out_dir, "low-accounts", DESKTOP_WIDTH, records)
 
@@ -700,16 +768,18 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
                 _capture_shot(cdp, out_dir, "catalog-tab", DESKTOP_WIDTH, records)
 
             elif name == "image_deploy":
+                if not cdp.eval_js('document.querySelector(\'#m-p-img-m1 details[data-slot="log-details"]\').open'):
+                    raise AssertionError("[image_deploy] deploying ComfyUI machine log must auto-open")
                 steps_txt = cdp.eval_js('document.querySelector(\'[data-slot="steps-list"]\').textContent')
                 for expected in ("安装 ComfyUI", "下载", "转换", "启动", "冒烟测试", "转换中 168/297 张量"):
                     if expected not in steps_txt:
                         raise AssertionError(f"[image_deploy] missing ComfyUI step text {expected!r} in {steps_txt!r}")
 
             elif name == "image_run":
-                ov_txt = cdp.eval_js('document.getElementById("overview").textContent')
+                dep_txt = cdp.eval_js('document.getElementById("deploy").textContent')
                 for expected in ("计算后端 cuda", "已出图 4 张", "计算后端 triton（慢路径）", "已出图 1 张", "未在服务超时自动释放"):
-                    if expected not in ov_txt:
-                        raise AssertionError(f"[image_run] overview missing {expected!r}")
+                    if expected not in dep_txt:
+                        raise AssertionError(f"[image_run] deploy page missing {expected!r}")
                 non_cuda_warn = cdp.eval_js(
                     """(() => {
                       const tags = [...document.querySelectorAll('[data-slot="inst-backend"]')];
@@ -745,7 +815,7 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
                         raise AssertionError(f"[image_run-catalog] missing {expected!r}")
                 _capture_shot(cdp, out_dir, "image_run-catalog", DESKTOP_WIDTH, records)
 
-                cdp.navigate_and_wait_ready(f"{base}/?fixture=image_run&mobile=1#tab=overview", MOBILE_WIDTH)
+                cdp.navigate_and_wait_ready(f"{base}/?fixture=image_run&mobile=1#tab=deploy", MOBILE_WIDTH)
                 mob_shifts = cdp.eval_js(_NAV_SHIFT_CHECK_JS)
                 if mob_shifts:
                     raise AssertionError(f"[image_run-mobile] mobile nav shifts: {mob_shifts}")
@@ -1018,7 +1088,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
     deploy.stop_machine(mid_end, reason="not_serving", async_run=False)
     presets.delete(pid_end, is_busy_fn=deploy.has_non_terminal_for_preset)
 
-    # Seed running ComfyUI image machine with non-cuda compute_backend="eager" and images_done=3.
+    # Seed ComfyUI image machine initially in `deploying` phase (to test auto-open logs + stay-open transition to `running`).
     pid_img = presets.create(
         PresetDraft.model_validate(
             {
@@ -1040,41 +1110,39 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         VmStatus(
             deployment_id=rec_img.deployment_id,
             updated_at=time.time(),
-            phase="ready",
+            phase="deploying",
             steps=(
                 {"key": "install:comfyui", "state": "done", "progress": None},
-                {"key": "download:qwen-image-2.1-uc", "state": "done", "progress": None},
-                {"key": "convert:qwen-image-2.1-uc", "state": "done", "progress": None},
-                {"key": "start:qwen-image-2.1-uc", "state": "done", "progress": None},
-                {"key": "smoke:qwen-image-2.1-uc", "state": "done", "progress": None},
+                {"key": "download:qwen-image-2.1-uc", "state": "current", "progress": "已完成 4/7 份"},
             ),
             instances=(
                 {
                     "entry_id": "qwen-image-2.1-uc",
                     "port": 8188,
-                    "state": "ready",
+                    "state": "downloading",
                     "error": None,
                     "busy": False,
-                    "activity": "生成中 0 | 排队 0 | 已出图 3",
-                    "view": {"compute_backend": "eager", "images_done": 3},
+                    "activity": None,
+                    "view": None,
                 },
             ),
             resources={
-                "vram_used_gib": 58.6,
+                "vram_used_gib": 0.0,
                 "vram_total_gib": 96.0,
-                "ram_used_gib": 30.0,
+                "ram_used_gib": 14.0,
                 "ram_total_gib": 180.0,
-                "disk_used_gib": 64.0,
+                "disk_used_gib": 36.0,
                 "disk_total_gib": 235.0,
                 "at": time.time(),
             },
-            idle={"minutes": 30, "idle_seconds": 60.0, "since": time.time() - 60.0, "kind": "serving_idle"},
+            idle={"minutes": 30, "idle_seconds": None, "since": None, "kind": None},
             error=None,
             deterministic=False,
             release_reason=None,
             release_error=None,
         ),
     )
+    deploy.append_log(mid_img, LogSource.agent, "agent", "实时生图部署日志行 1")
 
     srv = ManagerServer(app, host="127.0.0.1", port=0)
     srv.start()
@@ -1082,35 +1150,90 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         url = f"http://127.0.0.1:{srv.bound_port}/"
         cdp.navigate_and_wait_ready(url, DESKTOP_WIDTH)
 
-        # 1. Initial hydration on overview + summary strip + image compute_backend/images_done/not_serving + no per-machine hourly rate
+        # 1. Initial hydration on unified `deploy` tab: presets + machines + auto-open deploying log + not_serving + no machine rate
         health = cdp.eval_js(_DOM_HEALTH_JS)
         _assert_health("live-init", health, cdp.console_errors, cdp.page_errors)
         has_um = cdp.eval_js('!document.getElementById("unmanaged").hidden && document.querySelectorAll(".unmanaged-row").length === 1')
         if not has_um:
             raise AssertionError("live-init: unmanaged row not rendered")
+        if cdp.eval_js('document.querySelectorAll("#deploy .plist-item").length < 2 || document.querySelectorAll("#deploy .machine").length < 3'):
+            raise AssertionError("live-init: deploy page must render presets and machines on the same tab")
         machine_meta = cdp.eval_js('document.querySelector(".machine-meta").textContent')
         if "/ 小时" in machine_meta or "/ 时" in machine_meta:
             raise AssertionError(f"live-init: per-machine hourly burn rate must not appear: {machine_meta!r}")
-        live_ov_txt = cdp.eval_js('document.getElementById("overview").textContent')
-        for expected in ("计算后端 eager（慢路径）", "已出图 3 张", "未在服务超时自动释放"):
-            if expected not in live_ov_txt:
-                raise AssertionError(f"live-init: overview missing {expected!r}")
+        if "未在服务超时自动释放" not in cdp.eval_js('document.getElementById("deploy").textContent'):
+            raise AssertionError("live-init: deploy page missing not_serving label")
+
+        # 2. Deploying machine auto-opens log and fetches real log without clicking; stays open when transitioning to running!
+        cdp.wait_until(
+            f'document.querySelector(\'#m-{mid_img} details[data-slot="log-details"]\').open && document.querySelector(\'#m-{mid_img} [data-slot="log-pre"]\').textContent.includes("实时生图部署日志行 1")',
+            desc="deploying machine auto-opened log and fetched live lines",
+        )
+        if cdp.eval_js(f'document.querySelector(\'#m-{mid} details[data-slot="log-details"]\').open'):
+            raise AssertionError("live-init: already-running LLM machine log should remain closed initially")
+
+        deploy.observe_probe(
+            mid_img,
+            VmStatus(
+                deployment_id=rec_img.deployment_id,
+                updated_at=time.time(),
+                phase="ready",
+                steps=(
+                    {"key": "install:comfyui", "state": "done", "progress": None},
+                    {"key": "download:qwen-image-2.1-uc", "state": "done", "progress": None},
+                    {"key": "convert:qwen-image-2.1-uc", "state": "done", "progress": None},
+                    {"key": "start:qwen-image-2.1-uc", "state": "done", "progress": None},
+                    {"key": "smoke:qwen-image-2.1-uc", "state": "done", "progress": None},
+                ),
+                instances=(
+                    {
+                        "entry_id": "qwen-image-2.1-uc",
+                        "port": 8188,
+                        "state": "ready",
+                        "error": None,
+                        "busy": False,
+                        "activity": "生成中 0 | 排队 0 | 已出图 3",
+                        "view": {"compute_backend": "eager", "images_done": 3},
+                    },
+                ),
+                resources={
+                    "vram_used_gib": 58.6,
+                    "vram_total_gib": 96.0,
+                    "ram_used_gib": 30.0,
+                    "ram_total_gib": 180.0,
+                    "disk_used_gib": 64.0,
+                    "disk_total_gib": 235.0,
+                    "at": time.time(),
+                },
+                idle={"minutes": 30, "idle_seconds": 60.0, "since": time.time() - 60.0, "kind": "serving_idle"},
+                error=None,
+                deterministic=False,
+                release_reason=None,
+                release_error=None,
+            ),
+        )
+        cdp.wait_until(
+            f'document.querySelector(\'#m-{mid_img}\').textContent.includes("计算后端 eager（慢路径）") && document.querySelector(\'#m-{mid_img}\').textContent.includes("已出图 3 张")',
+            desc="image machine transitioned to running with eager backend & images_done",
+        )
+        if not cdp.eval_js(f'document.querySelector(\'#m-{mid_img} details[data-slot="log-details"]\').open'):
+            raise AssertionError("auto-opened log must stay open when machine transitions from deploying to running")
         eager_warn = cdp.eval_js(
             f'document.querySelector(\'#m-{mid_img} [data-slot="inst-backend"]\').classList.contains("tag-warn")'
         )
         if not eager_warn:
             raise AssertionError("live-init: non-cuda compute_backend must have tag-warn class")
 
-        # 2. Tab persistence across URL hash reload + zero shift
-        cdp.select_tab("presets")
-        if cdp.eval_js("location.hash") != "#tab=presets":
-            raise AssertionError(f"expected #tab=presets, got {cdp.eval_js('location.hash')!r}")
+        # 3. Tab persistence across URL hash reload + legacy hash redirect
+        cdp.select_tab("accounts")
+        if cdp.eval_js("location.hash") != "#tab=accounts":
+            raise AssertionError(f"expected #tab=accounts, got {cdp.eval_js('location.hash')!r}")
         cdp.reload_and_wait_ready(DESKTOP_WIDTH)
-        if cdp.eval_js('document.getElementById("presets").hidden') or cdp.eval_js("location.hash") != "#tab=presets":
-            raise AssertionError("URL hash #tab=presets did not persist on reload")
-        cdp.select_tab("overview")
+        if cdp.eval_js('document.getElementById("accounts").hidden') or cdp.eval_js("location.hash") != "#tab=accounts":
+            raise AssertionError("URL hash #tab=accounts did not persist on reload")
+        cdp.select_tab("deploy")
 
-        # 3. On-demand log polling when <details> opens (+ single-line log-span check)
+        # 4. On-demand log polling when <details> opens (+ single-line log-span check)
         cdp.eval_js(f'document.querySelector(\'#m-{mid} details[data-slot="log-details"] summary\').click()')
         cdp.wait_until(
             f'document.querySelector(\'#m-{mid} [data-slot="log-pre"]\').textContent.includes("实时接线测试日志行 1")',
@@ -1120,7 +1243,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         if log_time_display != "inline":
             raise AssertionError(f"log-time span must stay inline (got display={log_time_display!r})")
 
-        # 4. Unmanaged release -> 502 upstream inline error on overview + screenshot
+        # 5. Unmanaged release -> 502 upstream inline error on deploy tab + screenshot
         cdp.eval_js('document.querySelector(\'[data-action="release-unmanaged"]\').click()')
         cdp.wait_until(
             '!document.querySelector(\'[data-slot="um-error"]\').hidden && document.querySelector(\'[data-slot="um-error"]\').textContent.includes("google 502 boom") && !document.querySelector(\'[data-action="release-unmanaged"]\').disabled',
@@ -1129,12 +1252,12 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         shot_502 = out_dir / "shot-unmanaged-502.png"
         w502, h502 = cdp.screenshot(shot_502, DESKTOP_WIDTH)
 
-        # 5. Unmanaged release -> 200 {released: true} immediate refresh removes row
+        # 6. Unmanaged release -> 200 {released: true} immediate refresh removes row
         unmanaged_fail[0] = False
         cdp.eval_js('document.querySelector(\'[data-action="release-unmanaged"]\').click()')
         cdp.wait_until('document.getElementById("unmanaged").hidden', desc="unmanaged block hidden after 200")
 
-        # 6. Machine idle update on overview
+        # 7. Machine idle update on deploy tab
         cdp.eval_js(
             f"""(() => {{
               const sel = document.querySelector('#m-{mid} [data-action="set-idle"]');
@@ -1149,7 +1272,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         if app.deploy.get_record(mid).idle_minutes != 60:
             raise AssertionError("backend idle_minutes did not update to 60")
 
-        # 7. Gateway tab: key reveal + 3x toggle zero-shift check + regenerate + LLM & Image route tests
+        # 8. Gateway tab: key reveal + 3x toggle zero-shift check + regenerate + LLM & Image route tests
         cdp.select_tab("gateway")
         regen_left_0 = cdp.eval_js('document.querySelector(\'[data-action="regen-gw-key"]\').getBoundingClientRect().left')
         for _ in range(3):
@@ -1185,8 +1308,8 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
             desc="gateway image route test result",
         )
 
-        # 8. Presets tab: new preset -> debounced check -> save -> detail selected -> 3x selection zero-shift -> delete
-        cdp.select_tab("presets")
+        # 9. Deploy tab presets section: new preset -> debounced check -> save -> detail selected -> 3x selection zero-shift -> delete
+        cdp.select_tab("deploy")
         cdp.eval_js('document.querySelector(\'[data-slot="btn-new-preset"]\').click()')
         cdp.wait_until('!document.getElementById("preset-editor").hidden', desc="preset editor opened")
         cdp.eval_js(
@@ -1221,7 +1344,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
             desc="deleted preset removed",
         )
 
-        # 9. Accounts tab: raise threshold to trigger real #todo item -> cross-tab jump from overview to accounts -> restore threshold
+        # 10. Accounts tab: raise threshold to trigger real #todo item -> cross-tab jump from deploy to accounts -> restore threshold
         cdp.select_tab("accounts")
         cdp.eval_js(
             """(() => {
@@ -1234,10 +1357,10 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
             '!document.querySelector(\'#acct-a1 [data-slot="threshold-input"]\').disabled && Number(document.querySelector(\'#acct-a1 [data-slot="threshold-input"]\').value) === 150',
             desc="threshold updated to 150",
         )
-        cdp.select_tab("overview")
+        cdp.select_tab("deploy")
         cdp.wait_until(
             'Boolean(document.querySelector(\'#todo a[href="#acct-a1"]\'))',
-            desc="todo low_balance anchor rendered on overview",
+            desc="todo low_balance anchor rendered on deploy page",
         )
         cdp.eval_js('document.querySelector(\'#todo a[href="#acct-a1"]\').click()')
         cdp.wait_until(
@@ -1258,7 +1381,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         if app.accounts.get_config(email).threshold != 25.0:
             raise AssertionError("backend threshold did not update to 25.0")
 
-        # 10. Catalog tab: reload catalog
+        # 11. Catalog tab: reload catalog
         cdp.select_tab("catalog")
         cdp.eval_js('document.querySelector(\'[data-action="reload-catalog"]\').click()')
         cdp.wait_until('!document.querySelector(\'[data-action="reload-catalog"]\').disabled', desc="catalog reload completed")
@@ -1272,7 +1395,8 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
             "console_errors": len(cdp.console_errors),
             "page_errors": len(cdp.page_errors),
             "checks": [
-                "initial_overview_image_metrics_not_serving_and_no_machine_rate",
+                "unified_deploy_presets_machines_and_not_serving",
+                "auto_open_deploying_log_and_stay_open_on_running",
                 "tab_hash_persistence_on_reload",
                 "on_demand_machine_log",
                 "unmanaged_release_502_inline_error",

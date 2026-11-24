@@ -7,8 +7,10 @@
   const POLL_MS = 2000;
   const CHECK_DEBOUNCE_MS = 180;
   const KIND_ORDER = ["llm", "image", "video"];
-  const TABS = ["overview", "presets", "accounts", "gateway", "catalog"];
+  const TABS = ["deploy", "accounts", "gateway", "catalog"];
+  const LEGACY_DEPLOY_TABS = new Set(["overview", "presets"]);
   const TERMINAL_PHASES = new Set(["alloc_failed", "ended"]);
+  const AUTO_OPEN_LOG_PHASES = new Set(["allocating", "deploying", "failed", "releasing"]);
   const TESTABLE_ROUTE_KINDS = new Set(["llm", "image"]);
 
   /* ---------- Authoritative UI label maps (unknown keys pass through verbatim) ---------- */
@@ -298,7 +300,7 @@
 
   const ui = {
     state: null,
-    activeTab: "overview",
+    activeTab: "deploy",
     pendingScrollId: null,
     selectedPresetId: null,
     pendingSelectPresetId: null,
@@ -320,6 +322,7 @@
     unmanagedErrors: new Map(),
     unmanagedBusy: new Set(),
     logs: new Map(),
+    logPref: new Map(), // machineId -> "auto-open" | "user-open" | "user-closed"
     oauth: { flowId: null, url: null, reauthEmail: null, reauthMasked: null, loading: false, submitting: false },
     gateway: { revealedKey: null, busy: false, testingModel: null },
     editor: {
@@ -340,18 +343,23 @@
 
   function parseRouteHash(hash) {
     const raw = String(hash || "").replace(/^#/, "");
-    if (!raw) return { tab: "overview", anchor: null };
+    if (!raw) return { tab: "deploy", anchor: null };
     const m = /^tab=([a-z]+)(?:&|$)/.exec(raw);
-    if (m && TABS.includes(m[1])) return { tab: m[1], anchor: null };
+    if (m) {
+      if (TABS.includes(m[1])) return { tab: m[1], anchor: null };
+      if (LEGACY_DEPLOY_TABS.has(m[1])) return { tab: "deploy", anchor: null };
+    }
     if (TABS.includes(raw)) return { tab: raw, anchor: raw };
+    if (raw === "overview") return { tab: "deploy", anchor: "deploy" };
+    if (raw === "presets") return { tab: "deploy", anchor: "presets" };
     if (raw.startsWith("acct-")) return { tab: "accounts", anchor: raw };
-    if (raw === "unmanaged" || raw.startsWith("m-")) return { tab: "overview", anchor: raw };
-    return { tab: "overview", anchor: null };
+    if (raw === "unmanaged" || raw.startsWith("m-")) return { tab: "deploy", anchor: raw };
+    return { tab: "deploy", anchor: null };
   }
 
   function switchTab(tab, opts) {
     const o = opts || {};
-    const next = TABS.includes(tab) ? tab : "overview";
+    const next = TABS.includes(tab) ? tab : "deploy";
     ui.activeTab = next;
 
     for (const btn of document.querySelectorAll('.nav-item[data-tab]')) {
@@ -393,8 +401,7 @@
     const modelMap = new Map(state.catalog.models.map((m) => [m.id, m]));
 
     renderNav(state);
-    renderOverview(state, accountMap, gpuMap);
-    renderPresets(state, accountMap, gpuMap, modelMap);
+    renderDeployPage(state, accountMap, gpuMap, modelMap);
     renderAccounts(state.accounts);
     renderGateway(state.gateway);
     renderCatalog(state.catalog);
@@ -408,7 +415,7 @@
     }
   }
 
-  /* ---------- Sidebar Navigation Badges ---------- */
+  /* ---------- Sidebar Navigation Badges (4 TABs) ---------- */
 
   function renderNav(state) {
     const gwUrl = state.gateway.lan_url || state.gateway.local_url || "—";
@@ -416,34 +423,28 @@
 
     const runningCount = state.machines.filter((m) => m.phase === "running").length;
     const nonTermCount = state.machines.filter((m) => !TERMINAL_PHASES.has(m.phase)).length;
-    const ovBadge = slot(document, "nav-badge-overview");
-    if (state.todo.length > 0) {
-      setTag(ovBadge, `需处理 ${state.todo.length}`, "tag-warn num");
-      setVis(ovBadge, true);
-    } else if (runningCount > 0) {
-      setTag(ovBadge, `${runningCount} 台`, "tag-ok num");
-      setVis(ovBadge, true);
-    } else if (nonTermCount > 0) {
-      setTag(ovBadge, `${nonTermCount} 台`, "num");
-      setVis(ovBadge, true);
-    } else {
-      setVis(ovBadge, false);
-    }
-
-    const prBadge = slot(document, "nav-badge-presets");
     const refusedCount = state.presets.filter((p) => p.fit && !p.fit.ok).length;
-    const activePresetCount = state.presets.filter((p) => p.status !== "undeployed").length;
-    if (state.catalog.error) {
-      setTag(prBadge, "不可用", "tag-danger");
-      setVis(prBadge, true);
-    } else if (state.presets.length === 0) {
-      setVis(prBadge, false);
-    } else if (refusedCount > 0 && activePresetCount === 0) {
-      setTag(prBadge, `放不下 ${refusedCount}`, "tag-danger num");
-      setVis(prBadge, true);
+    const depBadge = slot(document, "nav-badge-deploy");
+    if (state.todo.length > 0) {
+      setTag(depBadge, `需处理 ${state.todo.length}`, "tag-warn num");
+      setVis(depBadge, true);
+    } else if (state.catalog.error) {
+      setTag(depBadge, "目录出错", "tag-danger");
+      setVis(depBadge, true);
+    } else if (runningCount > 0) {
+      setTag(depBadge, `${runningCount} 台`, "tag-ok num");
+      setVis(depBadge, true);
+    } else if (nonTermCount > 0) {
+      setTag(depBadge, `${nonTermCount} 台`, "num");
+      setVis(depBadge, true);
+    } else if (refusedCount > 0) {
+      setTag(depBadge, `放不下 ${refusedCount}`, "tag-danger num");
+      setVis(depBadge, true);
+    } else if (state.presets.length > 0) {
+      setTag(depBadge, String(state.presets.length), "tag-muted num");
+      setVis(depBadge, true);
     } else {
-      setTag(prBadge, String(state.presets.length), "tag-muted num");
-      setVis(prBadge, true);
+      setVis(depBadge, false);
     }
 
     const acBadge = slot(document, "nav-badge-accounts");
@@ -482,35 +483,34 @@
     }
   }
 
-  /* ---------- Overview ---------- */
+  /* ---------- Deploy Page (unified presets + machines + live logs) ---------- */
 
-  function renderOverview(state, accountMap, gpuMap) {
-    setVis(slot(document, "overview-loading"), false);
+  function renderDeployPage(state, accountMap, gpuMap, modelMap) {
+    setVis(slot(document, "deploy-loading"), false);
 
     const noAccounts = state.accounts.length === 0;
-    const pureEmpty = noAccounts && state.presets.length === 0 && state.machines.length === 0;
-    const showOnboarding = noAccounts || (state.presets.length === 0 && state.machines.length === 0);
+    const pureEmpty = noAccounts && state.presets.length === 0 && state.machines.length === 0 && !ui.editor.open;
+    const showOnboarding = !ui.editor.open && (noAccounts || (state.presets.length === 0 && state.machines.length === 0));
 
-    setVis(slot(document, "overview-summary"), !pureEmpty);
-    if (!pureEmpty) renderOverviewSummary(state);
+    setVis(slot(document, "deploy-summary"), !pureEmpty);
+    if (!pureEmpty) renderDeploySummary(state);
 
     renderTodo(state.todo);
 
     setVis(slot(document, "onboarding-card"), showOnboarding);
     if (showOnboarding) renderOnboarding(state);
 
-    const showMachinesSec = !showOnboarding;
+    setVis(slot(document, "presets-section"), !showOnboarding);
+    renderPresets(state, accountMap, gpuMap, modelMap);
+
+    const showMachinesSec = !showOnboarding || state.machines.length > 0;
     setVis(slot(document, "machines-section"), showMachinesSec);
     renderMachines(state.machines, accountMap, gpuMap);
 
     renderUnmanaged(state.unmanaged, accountMap);
-
-    const showOvRoutes = !pureEmpty;
-    setVis(slot(document, "overview-routes-card"), showOvRoutes);
-    if (showOvRoutes) renderOverviewRoutes(state.gateway.routes || []);
   }
 
-  function renderOverviewSummary(state) {
+  function renderDeploySummary(state) {
     const runningCount = state.machines.filter((m) => m.phase === "running").length;
     slot(document, "sum-running").textContent = String(runningCount);
 
@@ -578,7 +578,7 @@
 
     const btnDeploy = slot(document, "btn-step-deploy");
     btnDeploy.disabled = !hasPresets;
-    btnDeploy.textContent = hasPresets ? "前往部署" : "先建预设";
+    btnDeploy.textContent = hasPresets ? "立即部署" : "先建预设";
     btnDeploy.className = hasPresets ? "btn btn-primary" : "btn";
   }
 
@@ -605,27 +605,7 @@
     }
   }
 
-  function renderOverviewRoutes(routes) {
-    setVis(slot(document, "ov-routes-empty"), routes.length === 0);
-    setVis(slot(document, "ov-routes-wrap"), routes.length > 0);
-    const tbody = slot(document, "ov-routes-body");
-    tbody.textContent = "";
-    for (const r of routes) {
-      const tr = cloneTemplate("tpl-ov-route-row");
-      slot(tr, "ovr-prefix").textContent = r.prefix;
-      slot(tr, "ovr-model").textContent = r.served_name;
-      const tgt = slot(tr, "ovr-target");
-      tgt.textContent = r.machine_label || "—";
-      tgt.classList.toggle("muted", !r.machine_label);
-      const rMeta = enumMeta(ROUTE_STATE_META, r.state);
-      const stTag = slot(tr, "ovr-state");
-      setTag(stTag, rMeta.text, rMeta.cls);
-      stTag.title = r.detail || "";
-      tbody.appendChild(tr);
-    }
-  }
-
-  /* ---------- Machines (no per-machine burn rate; NB-1 frozen ended duration) ---------- */
+  /* ---------- Machines (no per-machine burn rate; NB-1 frozen ended duration; auto-open logs) ---------- */
 
   function renderMachines(machines, accountMap, gpuMap) {
     setVis(slot(document, "machines-empty"), machines.length === 0);
@@ -637,6 +617,7 @@
     pruneMapKeys(ui.machineActionErrors, activeIds);
     pruneMapKeys(ui.idleErrors, activeIds);
     pruneMapKeys(ui.logs, activeIds);
+    pruneMapKeys(ui.logPref, activeIds);
 
     const keys = machines.map((m) => {
       let node = ui.machineNodes.get(m.id);
@@ -650,6 +631,19 @@
     syncKeyedChildren(listEl, ui.machineNodes, keys);
   }
 
+  function syncMachineLogOpen(node, m) {
+    const details = slot(node, "log-details");
+    setVis(details, true);
+    const pref = ui.logPref.get(m.id);
+    if (pref === "user-closed") return;
+    if (AUTO_OPEN_LOG_PHASES.has(m.phase) && !details.open) {
+      ui.logPref.set(m.id, "auto-open");
+      details.dataset.expectedOpen = "1";
+      details.open = true;
+    }
+    // Never force-close an already open log drawer when transitioning into running/ended.
+  }
+
   function patchMachineNode(node, m, accountMap, gpuMap) {
     node.id = `m-${m.id}`;
     node.dataset.machineId = m.id;
@@ -657,7 +651,7 @@
     patchMachineHeaderAndMeta(node, m, accountMap, gpuMap, now);
     patchMachineStatusBoxes(node, m, now);
     patchMachineRuntime(node, m, now);
-    setVis(slot(node, "log-details"), true);
+    syncMachineLogOpen(node, m);
   }
 
   function patchMachineHeaderAndMeta(node, m, accountMap, gpuMap, now) {
@@ -943,7 +937,6 @@
   /* ---------- Presets (Template B split master-detail + editor) ---------- */
 
   function renderPresets(state, accountMap, gpuMap, modelMap) {
-    setVis(slot(document, "presets-loading"), false);
     const catErr = state.catalog.error;
     setVis(slot(document, "presets-catalog-alert"), Boolean(catErr));
 
@@ -1361,9 +1354,9 @@
     return { account, gpu, models: firstModel ? [firstModel] : [] };
   }
 
-  function rerenderPresets() {
+  function rerenderDeploy() {
     if (!ui.state) return;
-    renderPresets(
+    renderDeployPage(
       ui.state,
       new Map(ui.state.accounts.map((a) => [a.email, a])),
       new Map(ui.state.catalog.gpus.map((g) => [g.id, g])),
@@ -1387,7 +1380,7 @@
       fit: preset ? preset.fit || null : null,
     });
     if (preset) ui.selectedPresetId = preset.id;
-    rerenderPresets();
+    rerenderDeploy();
     renderEditor();
     scheduleEditorCheck(true);
   }
@@ -1395,7 +1388,7 @@
   function closePresetEditor() {
     clearTimeout(ui.editor.checkTimer);
     Object.assign(ui.editor, { open: false, presetId: null, fit: null, error: null });
-    if (ui.state) rerenderPresets();
+    if (ui.state) rerenderDeploy();
     else setVis(slot(document, "preset-editor"), false);
   }
 
@@ -2006,8 +1999,11 @@
       }
     },
     "onboarding-new-preset": () => {
-      switchTab("presets");
+      switchTab("deploy");
       openPresetEditor(null);
+    },
+    "focus-presets": () => {
+      switchTab("deploy", { scrollId: "presets" });
     },
     "select-preset": (btn) => {
       const li = btn.closest(".plist-item");
@@ -2015,7 +2011,7 @@
       ui.pendingSelectPresetId = null;
       ui.selectedPresetId = li.dataset.presetId;
       if (ui.editor.open) closePresetEditor();
-      else rerenderPresets();
+      else rerenderDeploy();
     },
     "oauth-open": () => ui.oauth.url && window.open(ui.oauth.url, "_blank", "noopener,noreferrer"),
     "oauth-copy": (btn) => copyString(ui.oauth.url, btn),
@@ -2097,10 +2093,18 @@
       "toggle",
       (ev) => {
         const t = ev.target;
-        if (t && t.matches && t.matches('details[data-slot="log-details"]') && t.open) {
-          const mNode = t.closest(".machine");
-          if (mNode) pollMachineLog(mNode.dataset.machineId);
+        if (!t || !t.matches || !t.matches('details[data-slot="log-details"]')) return;
+        const mNode = t.closest(".machine");
+        if (!mNode) return;
+        const mid = mNode.dataset.machineId;
+        const expected = t.dataset.expectedOpen === "1";
+        delete t.dataset.expectedOpen;
+        if (t.open && expected) {
+          pollMachineLog(mid);
+          return;
         }
+        ui.logPref.set(mid, t.open ? "user-open" : "user-closed");
+        if (t.open) pollMachineLog(mid);
       },
       true
     );

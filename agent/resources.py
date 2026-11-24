@@ -10,6 +10,11 @@ from typing import Any, Callable
 
 from agent.plan import MachinePlan
 
+# NVIDIA ECC reservation and MiB/GiB conversion reduce nvidia-smi memory.total
+# below nominal marketing GiB (e.g. L4 23034 MiB = 22.49 GiB vs 24, H100 79.65 vs 80,
+# G4 ~95.6 vs 96), while still rejecting lower-tier GPU mis-allocation (e.g. T4 15 < L4 22*0.92).
+VRAM_REPORT_TOLERANCE = 0.92
+
 
 def parse_nvidia_smi(output: str) -> tuple[float, float]:
     """Parse `nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits`.
@@ -123,10 +128,22 @@ def check_preflight(
         return None
     if vram_total_gib is None:
         return f"无法获取 GPU 显存总量（方案要求 {plan.gpu.id} {plan.gpu.vram_gib:.1f} GiB）"
-    if vram_total_gib < plan.gpu.vram_gib:
+    min_gpu_vram_gib = plan.gpu.vram_gib * VRAM_REPORT_TOLERANCE
+    if vram_total_gib < min_gpu_vram_gib:
         return (
             f"GPU 显存总量不足：实测 {vram_total_gib:.1f} GiB，"
-            f"方案要求 {plan.gpu.id} ({plan.gpu.vram_gib:.1f} GiB)"
+            f"方案要求 {plan.gpu.id} ({plan.gpu.vram_gib:.1f} GiB，最低 {min_gpu_vram_gib:.1f} GiB)"
+        )
+    model_vram_need_gib = sum(
+        float(v)
+        for inst in plan.instances
+        for v in (inst.entry.get("vram_gib"),)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+    )
+    if model_vram_need_gib > 0 and vram_total_gib < model_vram_need_gib:
+        return (
+            f"GPU 显存总量不足以加载方案模型：实测 {vram_total_gib:.1f} GiB，"
+            f"模型合计需要 {model_vram_need_gib:.1f} GiB"
         )
     return None
 
@@ -147,9 +164,8 @@ def run_preflight(
     except Exception as exc:  # noqa: BLE001
         return f"无法检查磁盘可用空间：{exc}"
 
-    disk_err = check_preflight(plan, disk_free_gib=disk_free_gib, vram_total_gib=plan.gpu.vram_gib)
-    if disk_err is not None:
-        return disk_err
+    if disk_free_gib < plan.disk_need_gib:
+        return check_preflight(plan, disk_free_gib=disk_free_gib)
     if plan.is_cpu:
         return None
 

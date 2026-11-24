@@ -106,6 +106,9 @@ class DeployManager:
         self._cancel_events: dict[str, threading.Event] = {}
         self._alloc_windows: dict[str, tuple[str, set[str]]] = {}  # machine_id -> (account, before_eps)
         self._reconnecting: set[str] = set()
+        self._bootstrapping: set[str] = set()
+        self._log_sync_locks: dict[str, threading.Lock] = {}
+        self._connect_locks: dict[str, threading.Lock] = {}
         self._routes: RoutesSnapshot = build_routes_snapshot([], self._catalog_store.last_good)
 
         self._load_persisted()
@@ -236,6 +239,27 @@ class DeployManager:
         if endpoint in managed:
             return True
         return self.is_in_allocation_window(norm, endpoint)
+
+    def is_bootstrapping(self, machine_id: str) -> bool:
+        """True while a newly allocated machine is opening SSH master and starting its VM agent."""
+        with self._lock:
+            return machine_id in self._bootstrapping
+
+    def _machine_lock(
+        self,
+        table: dict[str, threading.Lock],
+        machine_id: str,
+        *,
+        require_exists: bool = False,
+    ) -> threading.Lock:
+        with self._lock:
+            if require_exists and machine_id not in self._machines:
+                raise ApiError(ErrorCode.not_found, f"机器不存在：{machine_id}")
+            lock = table.get(machine_id)
+            if lock is None:
+                lock = threading.Lock()
+                table[machine_id] = lock
+            return lock
 
     def has_non_terminal_for_preset(self, preset_id: str) -> bool:
         with self._lock:
@@ -436,12 +460,25 @@ class DeployManager:
             on_pid=_on_pid,
             on_log=lambda msg: self.append_log(machine_id, LogSource.local, "本机", msg),
         )
+        self._complete_allocation_and_bootstrap(machine_id, res)
+
+    def _complete_allocation_and_bootstrap(
+        self, machine_id: str, res: allocation.AllocationResult
+    ) -> None:
+        """Atomically mark bootstrapping before exposing endpoint/deploying, then bootstrap VM."""
+        will_bootstrap = bool(res.ok and not res.cancelled and res.assignment is not None)
         with self._lock:
             self._alloc_windows.pop(machine_id, None)
-        self.apply_allocation_result(machine_id, res)
-        if not res.ok:
-            return
-        self._bootstrap_vm(machine_id)
+            if will_bootstrap:
+                self._bootstrapping.add(machine_id)
+        try:
+            self.apply_allocation_result(machine_id, res)
+            if will_bootstrap:
+                self._bootstrap_vm(machine_id)
+        finally:
+            if will_bootstrap:
+                with self._lock:
+                    self._bootstrapping.discard(machine_id)
 
     def apply_allocation_result(self, machine_id: str, res: allocation.AllocationResult) -> None:
         """Apply AllocationResult to machine state (deploy.py is the sole state writer)."""
@@ -471,46 +508,54 @@ class DeployManager:
             self._republish_routes()
 
     def _bootstrap_vm(self, machine_id: str) -> None:
-        rec = self.get_record(machine_id)
-        if not rec.endpoint or not rec.plan:
-            return
-        target = self.ssh_target_for(rec)
-        proof = PrecheckProof(
-            local_record_exists=True,
-            server_has_endpoint=True,
-            endpoint=rec.endpoint,
-            fresh_list=True,
-        )
+        with self._lock:
+            self._bootstrapping.add(machine_id)
         try:
-            self._ssh.open_master(target, proof)
-            vm.upload_bundle(
-                self._ssh, target, self._config.project_root / "agent", rec.plan
+            rec = self.get_record(machine_id)
+            if not rec.endpoint or not rec.plan:
+                return
+            target = self.ssh_target_for(rec)
+            proof = PrecheckProof(
+                local_record_exists=True,
+                server_has_endpoint=True,
+                endpoint=rec.endpoint,
+                fresh_list=True,
             )
-            exec_log = self._config.logs_dir / f"{rec.id}.exec.log"
-            proc = colab_cmd.start_exec(
-                self._config.colab_bin,
-                target.cred_path,
-                target.sessions_path,
-                session_name=rec.session_name,
-                script_path=self._config.project_root / "agent" / "launch.py",
-                log_path=exec_log,
-                popen_fn=self._popen_fn,
-            )
+            connect_lock = self._machine_lock(self._connect_locks, machine_id)
+            try:
+                with connect_lock:
+                    self._ssh.open_master(target, proof)
+                vm.upload_bundle(
+                    self._ssh, target, self._config.project_root / "agent", rec.plan
+                )
+                exec_log = self._config.logs_dir / f"{rec.id}.exec.log"
+                proc = colab_cmd.start_exec(
+                    self._config.colab_bin,
+                    target.cred_path,
+                    target.sessions_path,
+                    session_name=rec.session_name,
+                    script_path=self._config.project_root / "agent" / "launch.py",
+                    log_path=exec_log,
+                    popen_fn=self._popen_fn,
+                )
+                with self._lock:
+                    m = self._machines.get(machine_id)
+                    if m is not None and m.phase not in TERMINAL_PHASES:
+                        m.exec_pid = int(proc.pid) if getattr(proc, "pid", None) else None
+                        self._persist_locked()
+                self.append_log(machine_id, LogSource.local, "本机", "已上传代理包并启动远端 agent")
+            except Exception as exc:  # noqa: BLE001
+                self.append_log(machine_id, LogSource.local, "本机", f"初始化 VM 失败：{exc}")
+                with self._lock:
+                    m = self._machines.get(machine_id)
+                    if m is not None and m.phase not in TERMINAL_PHASES:
+                        m.phase = MachinePhase.failed
+                        m.failure = {"message": str(exc), "deterministic": False, "auto_release_at": None}
+                        self._persist_locked()
+                        self._republish_routes()
+        finally:
             with self._lock:
-                m = self._machines.get(machine_id)
-                if m is not None and m.phase not in TERMINAL_PHASES:
-                    m.exec_pid = int(proc.pid) if getattr(proc, "pid", None) else None
-                    self._persist_locked()
-            self.append_log(machine_id, LogSource.local, "本机", "已上传代理包并启动远端 agent")
-        except Exception as exc:  # noqa: BLE001
-            self.append_log(machine_id, LogSource.local, "本机", f"初始化 VM 失败：{exc}")
-            with self._lock:
-                m = self._machines.get(machine_id)
-                if m is not None and m.phase not in TERMINAL_PHASES:
-                    m.phase = MachinePhase.failed
-                    m.failure = {"message": str(exc), "deterministic": False, "auto_release_at": None}
-                    self._persist_locked()
-                    self._republish_routes()
+                self._bootstrapping.discard(machine_id)
 
     def _ensure_forwards(self, machine_id: str) -> None:
         rec = self.get_record(machine_id)
@@ -558,34 +603,39 @@ class DeployManager:
 
     def sync_vm_logs(self, machine_id: str) -> None:
         """Incrementally pull VM agent.log and per-instance <entry_id>.log into the local logbook."""
-        rec = self.get_record(machine_id)
-        if not rec.endpoint or rec.phase in TERMINAL_PHASES:
-            return
-        target = self.ssh_target_for(rec)
-        sources: list[tuple[str, LogSource, str]] = [("agent.log", LogSource.agent, "agent")]
-        for inst in rec.instances:
-            sources.append((f"{inst.entry_id}.log", LogSource.engine, inst.served_name or inst.entry_id))
+        sync_lock = self._machine_lock(self._log_sync_locks, machine_id, require_exists=True)
+        with sync_lock:
+            rec = self.get_record(machine_id)
+            if not rec.endpoint or rec.phase in TERMINAL_PHASES:
+                return
+            target = self.ssh_target_for(rec)
+            sources: list[tuple[str, LogSource, str]] = [("agent.log", LogSource.agent, "agent")]
+            for inst in rec.instances:
+                sources.append(
+                    (f"{inst.entry_id}.log", LogSource.engine, inst.served_name or inst.entry_id)
+                )
 
-        updated_offsets: dict[str, int] = {}
-        for filename, src, tag in sources:
-            offset = int(rec.log_offsets.get(filename, 0))
+            updated_offsets: dict[str, int] = {}
             try:
-                text, next_off = vm.read_log(self._ssh, target, filename, offset=offset)
-            except (MasterMissing, SshCommandError, VmProtocolError, OSError):
-                continue
-            if next_off != offset:
-                updated_offsets[filename] = next_off
-            if text:
-                for line in text.splitlines():
-                    if line:
-                        self.append_log(machine_id, src, tag, line)
-
-        if updated_offsets:
-            with self._lock:
-                m = self._machines.get(machine_id)
-                if m is not None:
-                    m.log_offsets.update(updated_offsets)
-                    self._persist_locked()
+                for filename, src, tag in sources:
+                    offset = int(rec.log_offsets.get(filename, 0))
+                    try:
+                        text, next_off = vm.read_log(self._ssh, target, filename, offset=offset)
+                    except (MasterMissing, SshCommandError, VmProtocolError, OSError):
+                        continue
+                    if next_off != offset:
+                        updated_offsets[filename] = next_off
+                    if text:
+                        for line in text.splitlines():
+                            if line:
+                                self.append_log(machine_id, src, tag, line)
+            finally:
+                if updated_offsets:
+                    with self._lock:
+                        m = self._machines.get(machine_id)
+                        if m is not None:
+                            m.log_offsets.update(updated_offsets)
+                            self._persist_locked()
 
     def observe_probe(self, machine_id: str, status: VmStatus) -> None:
         """Apply a fresh VM status.json probe to machine state."""
@@ -830,7 +880,9 @@ class DeployManager:
                 fresh_list=True,
             )
             target = self.ssh_target_for(rec)
-            self._ssh.open_master(target, proof)
+            connect_lock = self._machine_lock(self._connect_locks, machine_id)
+            with connect_lock:
+                self._ssh.open_master(target, proof)
             with self._lock:
                 m = self._machines.get(machine_id)
                 if m is not None and m.phase not in TERMINAL_PHASES:
@@ -871,11 +923,7 @@ class DeployManager:
                         list_fn=self._list_fn,
                         adopt_fn=self._adopt_fn,
                     )
-                    with self._lock:
-                        self._alloc_windows.pop(r.id, None)
-                    self.apply_allocation_result(r.id, res)
-                    if res.ok:
-                        self._bootstrap_vm(r.id)
+                    self._complete_allocation_and_bootstrap(r.id, res)
 
                 if self._spawn_workers:
                     threading.Thread(target=_resume_alloc, daemon=True).start()

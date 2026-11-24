@@ -10,11 +10,11 @@
     },
     "A100": {
       "vram_gib": 40,
-      "disk_gib": 166,
-      "disk_estimated": true
+      "disk_gib": 235,
+      "disk_estimated": false
     },
     "L4": {
-      "vram_gib": 24,
+      "vram_gib": 22,
       "disk_gib": 166,
       "disk_estimated": true
     },

@@ -78,6 +78,17 @@
         "vram_gib": 60.0,
         "disk_gib": 66.0,
         "note": "多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大"
+      },
+      {
+        "id": "minimax-h3",
+        "name": "MiniMax H3 视频",
+        "kind": "video",
+        "engine": "comfyui",
+        "served_name": "minimax-h3",
+        "route_prefix": "/video",
+        "vram_gib": 80.0,
+        "disk_gib": 75.0,
+        "note": "T2V / I2V / 首尾帧 / 参考生视频 · 带 2× 潜空间放大与音轨"
       }
     ],
     "max_machines_per_account": 2
@@ -161,9 +172,9 @@
           "vram_gib": 80.0
         }
       ],
-      "machines_count": 0,
-      "deletable": true,
-      "delete_reason": null
+      "machines_count": 1,
+      "deletable": false,
+      "delete_reason": "有运行中的机器，先释放"
     }
   ],
   "presets": [
@@ -210,6 +221,51 @@
       "edit": {
         "allowed": false,
         "reason": "有未结束的机器，先停止"
+      }
+    },
+    {
+      "id": "p-vid",
+      "name": "MiniMax H3 视频生成",
+      "idle_minutes": 30,
+      "status": "running",
+      "machines": [
+        {
+          "index": 0,
+          "account": "acct2@example.test",
+          "gpu": "G4",
+          "models": [
+            "minimax-h3"
+          ],
+          "machine_id": "p-vid-m1"
+        }
+      ],
+      "fit": {
+        "ok": true,
+        "reasons": [],
+        "machines": [
+          {
+            "ok": true,
+            "vram": {
+              "need": 80.0,
+              "have": 96.0
+            },
+            "disk": {
+              "need": 83.0,
+              "have": 235.0,
+              "estimated": true
+            },
+            "reasons": []
+          }
+        ]
+      },
+      "deploy": {
+        "allowed": false,
+        "reason": "预设中所有机器均在运行",
+        "starts": []
+      },
+      "edit": {
+        "allowed": false,
+        "reason": "运行中预设不可编辑"
       }
     }
   ],
@@ -300,6 +356,85 @@
       "ended": null
     },
     {
+      "id": "p-vid-m1",
+      "preset_id": "p-vid",
+      "preset_name": "MiniMax H3 视频生成",
+      "index": 0,
+      "account": "acct2@example.test",
+      "gpu": "G4",
+      "session_name": "cm-p-vid-m1-vid001",
+      "phase": "running",
+      "alert": null,
+      "allocating": null,
+      "steps": [
+        {
+          "key": "install:comfyui",
+          "label": "安装 ComfyUI",
+          "state": "done",
+          "progress": null
+        },
+        {
+          "key": "download:minimax-h3",
+          "label": "下载 MiniMax H3 视频",
+          "state": "done",
+          "progress": null
+        },
+        {
+          "key": "start:minimax-h3",
+          "label": "启动 MiniMax H3 视频",
+          "state": "done",
+          "progress": null
+        },
+        {
+          "key": "smoke:minimax-h3",
+          "label": "冒烟测试 MiniMax H3 视频",
+          "state": "done",
+          "progress": null
+        }
+      ],
+      "instances": [
+        {
+          "entry_id": "minimax-h3",
+          "name": "MiniMax H3 视频",
+          "kind": "video",
+          "served_name": "minimax-h3",
+          "state": "ready",
+          "progress": null,
+          "error": null,
+          "compute_backend": "cuda",
+          "images_done": 2
+        }
+      ],
+      "resources": {
+        "vram_used_gib": 76.2,
+        "vram_total_gib": 96.0,
+        "ram_used_gib": 44.0,
+        "ram_total_gib": 180.0,
+        "disk_used_gib": 78.5,
+        "disk_total_gib": 235.0,
+        "cpu_percent": 31.0,
+        "cpu_cores": 12,
+        "at": 1795420798.0
+      },
+      "idle": {
+        "minutes": 30,
+        "idle_seconds": 90.0,
+        "release_at": 1795422510.0,
+        "busy": false
+      },
+      "started_at": 1795419000.0,
+      "data_at": 1795420798.0,
+      "ended_at": null,
+      "spend": {
+        "value": 4.35,
+        "includes_others": false,
+        "final": false
+      },
+      "failure": null,
+      "release_error": null,
+      "ended": null
+    },
+    {
       "id": "p-img-m2",
       "preset_id": "p-img",
       "preset_name": "生图与 4K 放大",
@@ -357,6 +492,15 @@
         "kind": "image",
         "machine_id": "p-img-m1",
         "machine_label": "机器 1 · G4 · a1***",
+        "state": "available",
+        "detail": null
+      },
+      {
+        "prefix": "/video",
+        "served_name": "minimax-h3",
+        "kind": "video",
+        "machine_id": "p-vid-m1",
+        "machine_label": "机器 1 · G4 · a2***",
         "state": "available",
         "detail": null
       },

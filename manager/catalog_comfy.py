@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -11,6 +12,10 @@ from manager.contract import EngineName, ModelKind
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+_CUSTOM_NODES_SRC_PREFIX = "comfy_assets/custom_nodes/"
+_WORKFLOWS_SRC_PREFIX = "comfy_assets/workflows/"
 
 _RESERVED_COMFY_FLAGS: frozenset[str] = frozenset(
     {
@@ -25,11 +30,19 @@ _RESERVED_COMFY_FLAGS: frozenset[str] = frozenset(
     }
 )
 
-# ComfyUI loader input field -> allowed relative directory prefixes under --models-directory.
+# Unambiguous field-level loader prefixes under --models-directory.
 _LOADER_FIELD_PREFIXES: dict[str, tuple[str, ...]] = {
     "unet_name": ("diffusion_models/", "unet/"),
     "clip_name": ("text_encoders/", "clip/"),
     "vae_name": ("vae/",),
+    "lora_name": ("loras/",),
+}
+
+# Node-class-scoped loader prefixes for shared field names ("model_name", "name").
+_NODE_LOADER_FIELD_PREFIXES: dict[tuple[str, str], tuple[str, ...]] = {
+    ("LoadDA3Model", "model_name"): ("geometry_estimation/",),
+    ("LatentUpscaleModelLoader", "model_name"): ("latent_upscale_models/",),
+    ("ModelPatchLoader", "name"): ("model_patches/",),
 }
 
 
@@ -44,7 +57,7 @@ def _is_positive_int(val: Any) -> bool:
 def _is_safe_rel_path(val: Any) -> bool:
     if not isinstance(val, str) or not val.strip():
         return False
-    if val.startswith("/") or val.startswith("\\") or "\\" in val:
+    if val.startswith("/") or val.startswith("\\") or "\\" in val or "://" in val:
         return False
     parts = PurePosixPath(val).parts
     if not parts or any(p in ("", ".", "..") for p in parts):
@@ -52,25 +65,124 @@ def _is_safe_rel_path(val: Any) -> bool:
     return True
 
 
-def _err(entry_id: str, line: int | None, msg: str) -> CatalogLoadError:
-    return CatalogLoadError(f"条目 {entry_id} {msg}", line=line, entry=entry_id)
+def _is_safe_asset_name(val: Any) -> bool:
+    return isinstance(val, str) and bool(_SAFE_ASSET_NAME_RE.match(val)) and val not in (".", "..")
 
 
-def _allowed_loader_names(targets: list[str]) -> dict[str, set[str]]:
-    allowed: dict[str, set[str]] = {field: set() for field in _LOADER_FIELD_PREFIXES}
+def _err(entry_id: str | None, line: int | None, msg: str) -> CatalogLoadError:
+    prefix = f"条目 {entry_id} " if entry_id else ""
+    return CatalogLoadError(f"{prefix}{msg}", line=line, entry=entry_id)
+
+
+def _allowed_names_for_prefixes(targets: Sequence[str], prefixes: tuple[str, ...]) -> set[str]:
+    allowed: set[str] = set()
     for target in targets:
-        for field, prefixes in _LOADER_FIELD_PREFIXES.items():
-            for prefix in prefixes:
-                if target.startswith(prefix):
-                    rel = target[len(prefix) :]
-                    if rel:
-                        allowed[field].add(rel)
+        for prefix in prefixes:
+            if target.startswith(prefix):
+                rel = target[len(prefix) :]
+                if rel:
+                    allowed.add(rel)
     return allowed
 
 
+def validate_comfy_graph_loaders(
+    graph: Mapping[str, Any],
+    declared_targets: Sequence[str],
+    *,
+    context: str = "smoke.graph",
+    entry_id: str | None = None,
+    line: int | None = None,
+) -> None:
+    """Single shared validator checking every ComfyUI loader filename in a graph against declared targets."""
+    if not isinstance(graph, Mapping) or not graph:
+        raise _err(entry_id, line, f"的 {context} 必须为非空节点对象")
+
+    field_allowed: dict[str, set[str]] = {
+        field: _allowed_names_for_prefixes(declared_targets, prefixes)
+        for field, prefixes in _LOADER_FIELD_PREFIXES.items()
+    }
+    node_allowed: dict[tuple[str, str], set[str]] = {
+        key: _allowed_names_for_prefixes(declared_targets, prefixes)
+        for key, prefixes in _NODE_LOADER_FIELD_PREFIXES.items()
+    }
+
+    for node_id, node in graph.items():
+        if not isinstance(node_id, str) or not node_id or not isinstance(node, Mapping):
+            raise _err(entry_id, line, f"的 {context} 节点 {node_id!r} 结构无效")
+        class_type = node.get("class_type")
+        inputs = node.get("inputs")
+        if not isinstance(class_type, str) or not class_type.strip():
+            raise _err(entry_id, line, f"的 {context} 节点 {node_id!r} 缺少 class_type")
+        if not isinstance(inputs, Mapping):
+            raise _err(entry_id, line, f"的 {context} 节点 {node_id!r} 缺少 inputs 对象")
+
+        for field, allowed_set in field_allowed.items():
+            val = inputs.get(field)
+            if isinstance(val, str) and val not in allowed_set:
+                raise _err(
+                    entry_id,
+                    line,
+                    f"的 {context} 节点 {node_id!r} 引用了未声明的 {field}={val!r}（未命中 files[]/convert[] 目标）",
+                )
+
+        for (req_cls, field), allowed_set in node_allowed.items():
+            if class_type != req_cls:
+                continue
+            val = inputs.get(field)
+            if isinstance(val, str) and val not in allowed_set:
+                raise _err(
+                    entry_id,
+                    line,
+                    f"的 {context} 节点 {node_id!r} ({class_type}) 引用了未声明的 {field}={val!r}（未命中 files[]/convert[] 目标）",
+                )
+
+
+def _validate_asset_list(
+    raw_items: Any,
+    *,
+    field_name: str,
+    required_prefix: str,
+    require_json_suffix: bool,
+    entry_id: str,
+    line: int | None,
+) -> None:
+    if raw_items is None:
+        return
+    if not isinstance(raw_items, list):
+        raise _err(entry_id, line, f"的 engine_args.{field_name} 必须为数组")
+    seen_names: set[str] = set()
+    for idx, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            raise _err(entry_id, line, f"的 engine_args.{field_name}[{idx}] 必须是对象")
+        name = item.get("name")
+        if not _is_safe_asset_name(name):
+            raise _err(entry_id, line, f"的 engine_args.{field_name}[{idx}].name 必须为单段安全名称")
+        if require_json_suffix and not name.endswith(".json"):
+            raise _err(entry_id, line, f"的 engine_args.{field_name}[{idx}].name 必须以 .json 结尾")
+        if name in seen_names:
+            raise _err(entry_id, line, f"的 engine_args.{field_name} name 重复：{name!r}")
+        seen_names.add(name)
+
+        source = item.get("source")
+        if not _is_safe_rel_path(source) or not str(source).startswith(required_prefix):
+            raise _err(
+                entry_id,
+                line,
+                f"的 engine_args.{field_name}[{idx}].source 必须为 {required_prefix} 下的安全相对路径",
+            )
+        suffix = str(source)[len(required_prefix) :]
+        if not suffix:
+            raise _err(
+                entry_id,
+                line,
+                f"的 engine_args.{field_name}[{idx}].source 缺少具体资产路径",
+            )
+
+
 def validate_comfyui_entry(raw: dict[str, Any], entry_id: str, line: int | None) -> None:
-    """Strictly validate a ComfyUI catalog entry including smoke.graph loader cross-checks."""
-    if raw.get("kind") not in (ModelKind.image.value, ModelKind.video.value):
+    """Strictly validate a ComfyUI catalog entry including smoke.graph & asset whitelist checks."""
+    raw_kind = raw.get("kind")
+    if raw_kind not in (ModelKind.image.value, ModelKind.video.value):
         raise _err(entry_id, line, "使用 comfyui 引擎时 kind 必须为 image 或 video")
 
     args = raw.get("engine_args")
@@ -206,7 +318,25 @@ def validate_comfyui_entry(raw: dict[str, Any], entry_id: str, line: int | None)
         if not isinstance(rm_src, bool):
             raise _err(entry_id, line, f"的 engine_args.convert[{idx}].remove_source 必须为布尔值")
 
-    # 5. smoke + B6 loader-filename cross-check
+    # 5. optional custom_nodes[] and workflows[] repo asset whitelists
+    _validate_asset_list(
+        args.get("custom_nodes"),
+        field_name="custom_nodes",
+        required_prefix=_CUSTOM_NODES_SRC_PREFIX,
+        require_json_suffix=False,
+        entry_id=entry_id,
+        line=line,
+    )
+    _validate_asset_list(
+        args.get("workflows"),
+        field_name="workflows",
+        required_prefix=_WORKFLOWS_SRC_PREFIX,
+        require_json_suffix=True,
+        entry_id=entry_id,
+        line=line,
+    )
+
+    # 6. smoke + shared loader cross-check + kind-bound save node check (B-3)
     smoke = args.get("smoke")
     if not isinstance(smoke, dict):
         raise _err(entry_id, line, "缺少 engine_args.smoke 对象")
@@ -216,29 +346,25 @@ def validate_comfyui_entry(raw: dict[str, Any], entry_id: str, line: int | None)
     if not isinstance(graph, dict) or not graph:
         raise _err(entry_id, line, "的 engine_args.smoke.graph 必须为非空节点对象")
 
-    allowed = _allowed_loader_names(all_targets)
-    has_save_image = False
-    for node_id, node in graph.items():
-        if not isinstance(node_id, str) or not node_id or not isinstance(node, dict):
-            raise _err(entry_id, line, f"的 smoke.graph 节点 {node_id!r} 结构无效")
-        class_type = node.get("class_type")
-        inputs = node.get("inputs")
-        if not isinstance(class_type, str) or not class_type.strip():
-            raise _err(entry_id, line, f"的 smoke.graph 节点 {node_id!r} 缺少 class_type")
-        if not isinstance(inputs, dict):
-            raise _err(entry_id, line, f"的 smoke.graph 节点 {node_id!r} 缺少 inputs 对象")
-        if class_type == "SaveImage":
-            has_save_image = True
-        for field, allowed_set in allowed.items():
-            val = inputs.get(field)
-            if isinstance(val, str) and val not in allowed_set:
-                raise _err(
-                    entry_id,
-                    line,
-                    f"的 smoke.graph 节点 {node_id!r} 引用了未声明的 {field}={val!r}（未命中 files[]/convert[] 目标）",
-                )
-    if not has_save_image:
-        raise _err(entry_id, line, "的 engine_args.smoke.graph 至少需要一个 SaveImage 节点")
+    validate_comfy_graph_loaders(
+        graph,
+        all_targets,
+        context="smoke.graph",
+        entry_id=entry_id,
+        line=line,
+    )
+
+    required_save = "SaveVideo" if raw_kind == ModelKind.video.value else "SaveImage"
+    has_required_save = any(
+        isinstance(node, dict) and node.get("class_type") == required_save
+        for node in graph.values()
+    )
+    if not has_required_save:
+        raise _err(
+            entry_id,
+            line,
+            f"的 engine_args.smoke.graph（kind={raw_kind}）至少需要一个 {required_save} 节点",
+        )
 
 
 register_engine_validator(EngineName.comfyui, validate_comfyui_entry)

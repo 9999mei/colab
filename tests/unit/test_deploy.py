@@ -1687,6 +1687,47 @@ class TestDeploy(unittest.TestCase):
                 env.deploy.start_deploy(valid_off, source_preset_id="p-missing", update_preset=False)
             self.assertEqual(ctx_404.exception.code, ErrorCode.not_found)
 
+    def test_phase3_bootstrap_vm_bundles_comfy_custom_nodes_and_workflows_via_extra_files(self) -> None:
+        import io
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            uploaded_tars: list[bytes] = []
+
+            def _handler(call):
+                if isinstance(call.input_data, bytes):
+                    uploaded_tars.append(call.input_data)
+                return CommandResult()
+
+            env = _Env(base, ssh_runner=FakeRunner(handler=_handler))
+            env.add_ready_account("a1@example.test", balance=100.0)
+            pid = env.presets.create(
+                PresetDraft(
+                    name="H3视频",
+                    idle_minutes=30,
+                    machines=[
+                        PresetMachineDraft(account="a1@example.test", gpu="G4", models=["minimax-h3"])
+                    ],
+                )
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            env.deploy.apply_allocation_result(
+                mid,
+                allocation.AllocationResult(
+                    ok=True, assignment=ServerAssignment("m-s-h3", "G4", "GPU", "STANDARD", "t", "u")
+                ),
+            )
+            env.deploy._bootstrap_vm(mid)
+            self.assertEqual(len(uploaded_tars), 1)
+            with tarfile.open(fileobj=io.BytesIO(uploaded_tars[0]), mode="r") as tf:
+                names = set(tf.getnames())
+            self.assertIn("agent/engines/comfy_assets.py", names)
+            self.assertIn("comfy_assets/.manifest.json", names)
+            self.assertIn("comfy_assets/custom_nodes/h3_router/__init__.py", names)
+            self.assertIn("comfy_assets/custom_nodes/h3_router/router.py", names)
+            self.assertIn("comfy_assets/workflows/h3_auto_api.json", names)
+
 
 if __name__ == "__main__":
     unittest.main()

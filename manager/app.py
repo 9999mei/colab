@@ -63,6 +63,7 @@ from manager.contract import (
     UnmanagedReleaseRequest,
     UnmanagedReleaseResponse,
     UnmanagedView,
+    VideoTestResult,
 )
 from manager.deploy import DeployManager, MachineRecord
 from manager.gateway import GatewayKeyStore, GatewayServer
@@ -119,6 +120,7 @@ class ManagerApp:
         lan_ip_fn: Callable[[], str | None] = netinfo.detect_lan_ip,
         test_llm_fn: Callable[..., LlmTestResult] = apitest.test_llm_via_gateway,
         test_image_fn: Callable[..., ImageTestResult] = apitest.test_image_via_gateway,
+        test_video_fn: Callable[..., VideoTestResult] = apitest.test_video_via_gateway,
         unassign_fn: Callable[[Path, str], None] = colab_lib.unassign,
         list_fn: Callable[[Path], list[ServerAssignment]] = colab_lib.list_assignments,
         self_check_fn: Callable[[], None] = colab_lib.self_check,
@@ -140,6 +142,7 @@ class ManagerApp:
         self._lan_ip_fn = lan_ip_fn
         self._test_llm_fn = test_llm_fn
         self._test_image_fn = test_image_fn
+        self._test_video_fn = test_video_fn
         self._unassign_fn = unassign_fn
         self._list_fn = list_fn
         self._self_check_fn = self_check_fn
@@ -603,7 +606,7 @@ class ManagerApp:
     def test_gateway(self, req: GatewayTestRequest) -> TestResult:
         snapshot = self.deploy.routes()
         target = None
-        for kind in (ModelKind.llm, ModelKind.image):
+        for kind in (ModelKind.llm, ModelKind.image, ModelKind.video):
             cand = snapshot.lookup(kind, req.served_name)
             if cand is not None and cand.forwardable:
                 target = cand
@@ -627,6 +630,20 @@ class ManagerApp:
             prefix = f"consolesmoke_{secrets.token_hex(4)}"
             try:
                 return self._test_image_fn(
+                    gateway_port=port,
+                    api_key=key,
+                    served_name=req.served_name,
+                    prefix=prefix,
+                )
+            except ApiTestError as exc:
+                raise ApiError(ErrorCode.upstream, str(exc)) from exc
+            finally:
+                if target.machine_id:
+                    self.deploy.cleanup_smoke_outputs(target.machine_id, req.served_name, prefix)
+        if target.kind == ModelKind.video:
+            prefix = f"consolesmoke_{secrets.token_hex(4)}"
+            try:
+                return self._test_video_fn(
                     gateway_port=port,
                     api_key=key,
                     served_name=req.served_name,

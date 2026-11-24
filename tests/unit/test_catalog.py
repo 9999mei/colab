@@ -31,6 +31,7 @@ class TestCatalog(unittest.TestCase):
             "qwen3.8-27b-official-1m",
             "qwen3-8b-fp8",
             "qwen-image-2.1-uc",
+            "minimax-h3",
         }
         self.assertEqual(set(cat.models), expected_ids)
         for entry in cat.models.values():
@@ -38,7 +39,7 @@ class TestCatalog(unittest.TestCase):
             if entry.engine == EngineName.vllm:
                 assert entry.revision is not None
                 self.assertEqual(len(entry.revision), 40)
-            else:
+            elif entry.id == "qwen-image-2.1-uc":
                 self.assertIsNone(entry.revision)
                 self.assertEqual(entry.engine, EngineName.comfyui)
                 self.assertEqual(entry.kind, ModelKind.image)
@@ -53,6 +54,58 @@ class TestCatalog(unittest.TestCase):
                     conv["sha256"],
                     "faa442cc1a1724dd1972aadbdad782e998053e97948f9dde4a4fc341bcb6b21f",
                 )
+            elif entry.id == "minimax-h3":
+                self.assertIsNone(entry.revision)
+                self.assertEqual(entry.engine, EngineName.comfyui)
+                self.assertEqual(entry.kind, ModelKind.video)
+                self.assertEqual(entry.disk_gib, 75.0)
+                self.assertEqual(entry.vram_gib, 80.0)
+                self.assertEqual(entry.deploy_deadline_minutes, 90.0)
+                self.assertEqual(entry.engine_args["max_run_minutes"], 60)
+                self.assertEqual(len(entry.engine_args["files"]), 11)
+                self.assertEqual(
+                    sum(int(f["bytes"]) for f in entry.engine_args["files"]),
+                    73_663_054_947,
+                )
+                self.assertEqual(len(entry.engine_args["smoke"]["graph"]), 19)
+                self.assertEqual(
+                    entry.engine_args["smoke"]["graph"]["save"]["class_type"], "SaveVideo"
+                )
+            else:
+                self.fail(f"unexpected catalog entry: {entry.id}")
+
+        # Decision #13/#17: qwen-image-2.1-uc & minimax-h3 share identical ComfyUI runtime tuple.
+        from agent.engines.comfy import _runtime_spec_from_entry
+        from comfy_assets.workflows import build_h3_workflow
+        from manager import vm
+        from manager.catalog_comfy import validate_comfy_graph_loaders
+
+        img_spec = _runtime_spec_from_entry(cat.models["qwen-image-2.1-uc"].to_plan_entry())
+        vid_spec = _runtime_spec_from_entry(cat.models["minimax-h3"].to_plan_entry())
+        self.assertEqual(img_spec, vid_spec)
+        self.assertEqual(vid_spec["ref"], "da8bd08e48deee74d9f6c3bc00aed365b00ec209")
+
+        # Real-repo cross-check: minimax-h3 declared assets exist on disk, match build(), and pass shared loader check.
+        project_root = REAL_CATALOG_PATH.parent
+        h3_entry = cat.models["minimax-h3"]
+        wf_disk = (project_root / h3_entry.engine_args["workflows"][0]["source"]).read_text(
+            encoding="utf-8"
+        )
+        import json
+
+        wf_doc = json.loads(wf_disk)
+        self.assertEqual(wf_doc, build_h3_workflow.build())
+        declared_targets = [f["target"] for f in h3_entry.engine_args["files"]]
+        validate_comfy_graph_loaders(
+            wf_doc, declared_targets, context="workflow:h3_auto_api.json", entry_id="minimax-h3"
+        )
+        extra = vm.collect_comfy_bundle_files(
+            project_root,
+            {"instances": [{"entry_id": "minimax-h3", "engine": "comfyui", "entry": h3_entry.to_plan_entry()}]},
+        )
+        self.assertIn("comfy_assets/.manifest.json", extra)
+        self.assertIn("comfy_assets/custom_nodes/h3_router/__init__.py", extra)
+        self.assertIn("comfy_assets/workflows/h3_auto_api.json", extra)
 
     def test_json_syntax_error_reports_line(self) -> None:
         bad = '{\n  "platform": {\n    "max_machines_per_account": 1\n  },\n  broken\n}'

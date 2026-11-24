@@ -333,7 +333,17 @@ class ImageTestResult(ContractModel):
     elapsed_s: float = Field(ge=0.0)
 
 
-TestResult = Annotated[LlmTestResult | ImageTestResult, Field(discriminator="kind")]
+class VideoTestResult(ContractModel):
+    kind: Literal["video"] = "video"
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+    bytes_size: int = Field(gt=0)
+    elapsed_s: float = Field(ge=0.0)
+
+
+TestResult = Annotated[
+    LlmTestResult | ImageTestResult | VideoTestResult, Field(discriminator="kind")
+]
 
 
 class FitReason(ContractModel):

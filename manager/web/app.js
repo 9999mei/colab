@@ -10,7 +10,7 @@
   const TABS = ["running", "presets", "accounts", "gateway", "catalog"];
   const LEGACY_RUNNING_TABS = new Set(["deploy", "overview"]);
   const TERMINAL_PHASES = new Set(["alloc_failed", "ended"]);
-  const TESTABLE_ROUTE_KINDS = new Set(["llm", "image"]);
+  const TESTABLE_ROUTE_KINDS = new Set(["llm", "image", "video"]);
 
   /* ---------- Authoritative UI label maps (unknown keys pass through verbatim) ---------- */
 
@@ -202,6 +202,10 @@
     const cleanTag = tag ? String(tag) : "";
     const same = !cleanTag || cleanTag === src || cleanTag === base;
     return same ? `[${base}]` : `[${base}/${cleanTag}]`;
+  }
+
+  function formatMediaDone(inst) {
+    return inst.kind === "video" ? `已出视频 ${inst.images_done} 条` : `已出图 ${inst.images_done} 张`;
   }
 
   function computeMachineElapsed(m, now) {
@@ -760,7 +764,7 @@
 
         const cntEl = slot(line, "mrm-images-done");
         if (inst.images_done != null) {
-          cntEl.textContent = `已出图 ${inst.images_done} 张`;
+          cntEl.textContent = formatMediaDone(inst);
           setVis(cntEl, true);
         } else {
           setVis(cntEl, false);
@@ -1161,7 +1165,7 @@
           setMiniPill(bkEl, slow ? `计算后端 ${inst.compute_backend}（慢路径）` : `计算后端 ${inst.compute_backend}`, slow ? "tag-warn" : "");
         }
         setVis(bkEl, hasBk);
-        if (hasCnt) cntEl.textContent = `已出图 ${inst.images_done} 张`;
+        if (hasCnt) cntEl.textContent = formatMediaDone(inst);
         setVis(cntEl, hasCnt);
         setVis(slot(li, "inst-meta"), hasBk || hasCnt);
         frag.appendChild(li);
@@ -2485,8 +2489,11 @@
       } else if (res && res.kind === "image") {
         resEl.textContent = `测试 ${servedName}：出图正常 · ${res.width}×${res.height} · ${Number(res.elapsed_s).toFixed(2)} s`;
         setVis(resEl, true);
+      } else if (res && res.kind === "video") {
+        resEl.textContent = `测试 ${servedName}：测试通过（视频 ${res.width}×${res.height}，耗时 ${Number(res.elapsed_s).toFixed(2)}s）`;
+        setVis(resEl, true);
       } else {
-        showError(errEl, `测试 ${servedName} 返回未知结果类型：${res ? String(res.kind) : "空响应"}（期望 llm 或 image）`);
+        showError(errEl, `测试 ${servedName} 返回未知结果类型：${res ? String(res.kind) : "空响应"}（期望 llm、image 或 video）`);
       }
     } catch (err) {
       showError(errEl, `测试 ${servedName} 失败：${err.message}`);

@@ -123,6 +123,17 @@ def _sample_catalog(error: CatalogErrorView | None = None) -> CatalogView:
                 disk_gib=66,
                 note="多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大",
             ),
+            CatalogModelView(
+                id="minimax-h3",
+                name="MiniMax H3 视频",
+                kind=ModelKind.video,
+                engine=EngineName.comfyui,
+                served_name="minimax-h3",
+                route_prefix=ROUTE_PREFIX[ModelKind.video],
+                vram_gib=80,
+                disk_gib=75,
+                note="T2V / I2V / 首尾帧 / 参考生视频 · 带 2× 潜空间放大与音轨",
+            ),
         ],
         max_machines_per_account=2,
     )
@@ -990,12 +1001,41 @@ def build_all_fixtures() -> dict[str, StateView]:
         todo=[],
     )
 
-    # 15. image_run: running ComfyUI (cuda + images_done) + fallback backend badge + not_serving ended
+    # 15. image_run: running ComfyUI image + video (cuda + images_done) + fallback backend badge + not_serving ended
     img_preset_run = img_preset_deploy.model_copy(update={"status": PresetStatus.running})
+    vid_preset_run = PresetView(
+        id="p-vid",
+        name="MiniMax H3 视频生成",
+        idle_minutes=30,
+        status=PresetStatus.running,
+        machines=[
+            PresetMachineView(
+                index=0,
+                account="acct2@example.test",
+                gpu="G4",
+                models=["minimax-h3"],
+                machine_id="p-vid-m1",
+            )
+        ],
+        fit=FitView(
+            ok=True,
+            reasons=[],
+            machines=[
+                MachineFitView(
+                    ok=True,
+                    vram=VramFitView(need=80.0, have=96.0),
+                    disk=DiskFitView(need=83.0, have=235.0, estimated=True),
+                    reasons=[],
+                )
+            ],
+        ),
+        deploy=PresetDeployActionView(allowed=False, reason="预设中所有机器均在运行", starts=[]),
+        edit=PresetEditActionView(allowed=False, reason="运行中预设不可编辑"),
+    )
     fixtures["image_run"] = StateView(
         catalog=cat,
-        accounts=_sample_accounts(a1_machines=2, a2_machines=0),
-        presets=[img_preset_run],
+        accounts=_sample_accounts(a1_machines=2, a2_machines=1),
+        presets=[img_preset_run, vid_preset_run],
         machines=[
             MachineView(
                 id="p-img-m1",
@@ -1057,6 +1097,60 @@ def build_all_fixtures() -> dict[str, StateView]:
                 spend=SpendView(value=5.82, includes_others=False, final=False),
             ),
             MachineView(
+                id="p-vid-m1",
+                preset_id="p-vid",
+                preset_name="MiniMax H3 视频生成",
+                index=0,
+                account="acct2@example.test",
+                gpu="G4",
+                session_name="cm-p-vid-m1-vid001",
+                phase=MachinePhase.running,
+                steps=[
+                    StepView(key="install:comfyui", label="安装 ComfyUI", state=StepState.done),
+                    StepView(
+                        key="download:minimax-h3",
+                        label="下载 MiniMax H3 视频",
+                        state=StepState.done,
+                    ),
+                    StepView(
+                        key="start:minimax-h3",
+                        label="启动 MiniMax H3 视频",
+                        state=StepState.done,
+                    ),
+                    StepView(
+                        key="smoke:minimax-h3",
+                        label="冒烟测试 MiniMax H3 视频",
+                        state=StepState.done,
+                    ),
+                ],
+                instances=[
+                    InstanceView(
+                        entry_id="minimax-h3",
+                        name="MiniMax H3 视频",
+                        kind=ModelKind.video,
+                        served_name="minimax-h3",
+                        state=InstanceState.ready,
+                        compute_backend="cuda",
+                        images_done=2,
+                    )
+                ],
+                resources=ResourcesView(
+                    vram_used_gib=76.2,
+                    vram_total_gib=96.0,
+                    ram_used_gib=44.0,
+                    ram_total_gib=180.0,
+                    disk_used_gib=78.5,
+                    disk_total_gib=235.0,
+                    cpu_percent=31.0,
+                    cpu_cores=12,
+                    at=_T0 - 2.0,
+                ),
+                idle=IdleView(minutes=30, idle_seconds=90.0, release_at=_T0 + 1710.0, busy=False),
+                started_at=_T0 - 1800.0,
+                data_at=_T0 - 2.0,
+                spend=SpendView(value=4.35, includes_others=False, final=False),
+            ),
+            MachineView(
                 id="p-img-m2",
                 preset_id="p-img",
                 preset_name="生图与 4K 放大",
@@ -1091,6 +1185,13 @@ def build_all_fixtures() -> dict[str, StateView]:
                     "p-img-m1",
                     "机器 1 · G4 · a1***",
                     kind=ModelKind.image,
+                ),
+                _route(
+                    "minimax-h3",
+                    RouteState.available,
+                    "p-vid-m1",
+                    "机器 1 · G4 · a2***",
+                    kind=ModelKind.video,
                 ),
                 _route("qwen3.8-27b", RouteState.not_running, None, None, kind=ModelKind.llm),
             ]

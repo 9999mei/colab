@@ -277,6 +277,96 @@ class TestVm(unittest.TestCase):
                     vm.cleanup_smoke_outputs(ssh, target, *bad_args)
             self.assertEqual(len(runner.calls), calls_before)
 
+    def test_collect_comfy_bundle_files_builds_manifest_and_cross_checks_workflows(self) -> None:
+        from manager.catalog import CatalogLoadError
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cn_dir = root / "comfy_assets" / "custom_nodes" / "h3_router"
+            cn_dir.mkdir(parents=True)
+            (cn_dir / "__init__.py").write_text("NODE_CLASS_MAPPINGS = {}\n", encoding="utf-8")
+            (cn_dir / "router.py").write_text("FPS = 24\n", encoding="utf-8")
+            (cn_dir / "__pycache__").mkdir()
+            (cn_dir / "__pycache__" / "junk.pyc").write_bytes(b"pyc")
+
+            wf_dir = root / "comfy_assets" / "workflows"
+            wf_dir.mkdir(parents=True)
+            wf_doc = {
+                "lora": {
+                    "class_type": "LoraLoaderModelOnly",
+                    "inputs": {"lora_name": "turbo.safetensors"},
+                },
+                "cn": {
+                    "class_type": "ModelPatchLoader",
+                    "inputs": {"name": "cn_union.safetensors"},
+                },
+            }
+            (wf_dir / "h3_auto_api.json").write_text(json.dumps(wf_doc), encoding="utf-8")
+
+            plan = {
+                "deployment_id": "dep-v1",
+                "instances": [
+                    {
+                        "entry_id": "minimax-h3",
+                        "engine": "comfyui",
+                        "entry": {
+                            "id": "minimax-h3",
+                            "engine_args": {
+                                "files": [
+                                    {"target": "loras/turbo.safetensors"},
+                                    {"target": "model_patches/cn_union.safetensors"},
+                                ],
+                                "custom_nodes": [
+                                    {"name": "h3_router", "source": "comfy_assets/custom_nodes/h3_router"}
+                                ],
+                                "workflows": [
+                                    {"name": "h3_auto_api.json", "source": "comfy_assets/workflows/h3_auto_api.json"}
+                                ],
+                            },
+                        },
+                    }
+                ],
+            }
+
+            extra = vm.collect_comfy_bundle_files(root, plan)
+            self.assertIn("comfy_assets/custom_nodes/h3_router/__init__.py", extra)
+            self.assertIn("comfy_assets/custom_nodes/h3_router/router.py", extra)
+            self.assertIn("comfy_assets/workflows/h3_auto_api.json", extra)
+            self.assertIn("comfy_assets/.manifest.json", extra)
+            self.assertFalse(any("__pycache__" in k for k in extra))
+
+            manifest = json.loads(extra["comfy_assets/.manifest.json"].decode("utf-8"))
+            self.assertEqual(set(manifest["custom_nodes"]["h3_router"].keys()), {"__init__.py", "router.py"})
+            self.assertIn("h3_auto_api.json", manifest["workflows"])
+
+            # Workflow referencing undeclared weight fails loudly via shared validate_comfy_graph_loaders!
+            bad_wf = dict(wf_doc)
+            bad_wf["lora"] = {
+                "class_type": "LoraLoaderModelOnly",
+                "inputs": {"lora_name": "missing_lora.safetensors"},
+            }
+            (wf_dir / "h3_auto_api.json").write_text(json.dumps(bad_wf), encoding="utf-8")
+            with self.assertRaises(CatalogLoadError):
+                vm.collect_comfy_bundle_files(root, plan)
+
+            # Invalid workflow JSON rejected.
+            (wf_dir / "h3_auto_api.json").write_text("{not-json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                vm.collect_comfy_bundle_files(root, plan)
+
+            # Symlink escape outside comfy_assets rejected.
+            outside = root / "outside_secret"
+            outside.mkdir()
+            (outside / "__init__.py").write_text("x = 1\n", encoding="utf-8")
+            (wf_dir / "h3_auto_api.json").write_text(json.dumps(wf_doc), encoding="utf-8")
+            sym_node = root / "comfy_assets" / "custom_nodes" / "escape_link"
+            sym_node.symlink_to(outside)
+            plan["instances"][0]["entry"]["engine_args"]["custom_nodes"] = [
+                {"name": "escape_link", "source": "comfy_assets/custom_nodes/escape_link"}
+            ]
+            with self.assertRaises(ValueError):
+                vm.collect_comfy_bundle_files(root, plan)
+
 
 if __name__ == "__main__":
     unittest.main()

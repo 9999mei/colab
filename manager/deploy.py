@@ -676,8 +676,13 @@ class DeployManager:
             try:
                 with connect_lock:
                     self._ssh.open_master(target, proof)
+                extra_files = vm.collect_comfy_bundle_files(self._config.project_root, rec.plan)
                 vm.upload_bundle(
-                    self._ssh, target, self._config.project_root / "agent", rec.plan
+                    self._ssh,
+                    target,
+                    self._config.project_root / "agent",
+                    rec.plan,
+                    extra_files=extra_files or None,
                 )
                 exec_log = self._config.logs_dir / f"{rec.id}.exec.log"
                 proc = colab_cmd.start_exec(

@@ -359,8 +359,12 @@ class _HeadlessChrome:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=5)
-        if self.work_dir.exists():
+        for _ in range(10):
+            if not self.work_dir.exists():
+                break
             shutil.rmtree(self.work_dir, ignore_errors=True)
+            if self.work_dir.exists():
+                time.sleep(0.05)
 
 
 # ---------- Part A: Fixture server + 5-tab screenshot & layout verification ----------
@@ -763,9 +767,22 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
 
             elif name == "image_run":
                 act_txt = cdp.eval_js('document.getElementById("running").textContent')
-                for expected in ("计算后端 cuda", "已出图 4 张", "24.5% · 12核"):
+                for expected in ("计算后端 cuda", "已出图 4 张", "24.5% · 12核", "MiniMax H3 视频", "已出视频 2 条"):
                     if expected not in act_txt:
                         raise AssertionError(f"[image_run] active table missing {expected!r}")
+                vid_row_txt = cdp.eval_js('document.getElementById("m-p-vid-m1")?.textContent || ""')
+                if "已出视频 2 条" not in vid_row_txt or "已出图 2 张" in vid_row_txt:
+                    raise AssertionError(f"[image_run] video row media label wrong: {vid_row_txt!r}")
+                cdp.eval_js('document.querySelector(\'#m-p-vid-m1 [data-action="open-machine-log"]\').click()')
+                cdp.wait_until(
+                    '!document.getElementById("log-drawer").hidden && document.getElementById("log-drawer").dataset.machineId === "p-vid-m1"',
+                    desc="[image_run] video drawer opened for p-vid-m1",
+                )
+                vid_drawer_txt = cdp.eval_js('document.getElementById("log-drawer").textContent')
+                if "已出视频 2 条" not in vid_drawer_txt or "已出图 2 张" in vid_drawer_txt:
+                    raise AssertionError(f"[image_run] video drawer media label wrong: {vid_drawer_txt!r}")
+                cdp.eval_js('document.querySelector(\'[data-action="close-drawer"]\').click()')
+                cdp.wait_until('document.getElementById("log-drawer").hidden', desc="[image_run] video drawer closed")
                 cdp.eval_js('document.querySelector(\'[data-slot="sub-btn-history"]\').click()')
                 cdp.wait_until('Boolean(document.getElementById("m-p-img-m2"))', desc="[image_run] history row rendered")
                 hist_txt = cdp.eval_js('document.getElementById("running").textContent')
@@ -785,8 +802,15 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
                 )
                 if not img_test_ready:
                     raise AssertionError("[image_run-gateway] /image route must show enabled 测试 button")
-                if "/image/<模型名>/ws" not in cdp.eval_js('document.getElementById("gateway").textContent'):
-                    raise AssertionError("[image_run-gateway] missing API-client-only /image/<模型名>/ws note")
+                vid_test_ready = cdp.eval_js(
+                    '(() => { const b = document.querySelector(\'tr[data-served-name="minimax-h3"] [data-action="test-route"]\'); return Boolean(b) && !b.hidden && !b.disabled; })()'
+                )
+                if not vid_test_ready:
+                    raise AssertionError("[image_run-gateway] /video route must show enabled 测试 button")
+                gw_txt = cdp.eval_js('document.getElementById("gateway").textContent')
+                for expected in ("/image/<模型名>/ws", "/video/<模型名>/*", "/video/<模型名>/ws"):
+                    if expected not in gw_txt:
+                        raise AssertionError(f"[image_run-gateway] missing API-client-only note {expected!r}")
                 comfy_links = cdp.eval_js('[...document.querySelectorAll("#gateway a[href]")].filter((a) => !a.hidden).map((a) => a.href)')
                 if comfy_links:
                     raise AssertionError(f"[image_run-gateway] Decision #12 forbids browser ComfyUI links: {comfy_links}")
@@ -794,7 +818,15 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
 
                 cdp.select_tab("catalog")
                 cat_txt = cdp.eval_js('document.getElementById("catalog").textContent')
-                for expected in ("图像 · /image", "Qwen-Image 2.1 无审查完整版", "ComfyUI", "qwen-image-2.1"):
+                for expected in (
+                    "图像 · /image",
+                    "Qwen-Image 2.1 无审查完整版",
+                    "ComfyUI",
+                    "qwen-image-2.1",
+                    "视频 · /video",
+                    "MiniMax H3 视频",
+                    "minimax-h3",
+                ):
                     if expected not in cat_txt:
                         raise AssertionError(f"[image_run-catalog] missing {expected!r}")
                 _capture_shot(cdp, out_dir, "image_run-catalog", DESKTOP_WIDTH, records)
@@ -858,7 +890,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
     from manager.catalog import CatalogStore
     from manager.colab_lib import CcuSnapshot, ServerAssignment
     from manager.config import Config
-    from manager.contract import ImageTestResult, LlmTestResult, LogSource, PresetDraft
+    from manager.contract import ImageTestResult, LlmTestResult, LogSource, PresetDraft, VideoTestResult
     from manager.deploy import DeployManager
     from manager.gateway import GatewayKeyStore, GatewayServer
     from manager.monitor import Monitor
@@ -927,13 +959,24 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         token="tok",
         url="https://m-s-live-ended.example.test",
     )
+    video_assign = ServerAssignment(
+        endpoint="m-s-live-video",
+        accelerator="G4",
+        variant="GPU",
+        machine_shape="standard",
+        token="tok",
+        url="https://m-s-live-video.example.test",
+    )
     email = "a1@example.test"
     email2 = "a2@example.test"
+    email3 = "a3@example.test"
     cred1_name = cfg.account_cred_path(email).name
     cred2_name = cfg.account_cred_path(email2).name
+    cred3_name = cfg.account_cred_path(email3).name
     server_lists: dict[str, list[ServerAssignment]] = {
         cred1_name: [orphan_assign],
         cred2_name: [],
+        cred3_name: [],
     }
     unmanaged_fail = [True]
 
@@ -997,6 +1040,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         lan_ip_fn=lambda: "192.0.2.20",
         test_llm_fn=lambda **_kw: LlmTestResult(reply="接口正常", ttft_s=0.42, tok_per_s=81.0),
         test_image_fn=lambda **_kw: ImageTestResult(width=64, height=48, elapsed_s=1.25),
+        test_video_fn=lambda **_kw: VideoTestResult(width=64, height=48, bytes_size=2048, elapsed_s=1.85),
         unassign_fn=fake_unassign,
         list_fn=fake_list,
         self_check_fn=lambda: None,
@@ -1004,8 +1048,8 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         async_stop=False,
     )
 
-    # Seed two isolated accounts: a1 (unmanaged + running LLM) and a2 (running ComfyUI image + not_serving ended)
-    for em in (email, email2):
+    # Seed isolated accounts: a1 (unmanaged + running LLM), a2 (running image + not_serving ended), a3 (running video)
+    for em in (email, email2, email3):
         cpath = cfg.account_cred_path(em)
         cpath.parent.mkdir(parents=True, exist_ok=True)
         cpath.write_text('{"type":"authorized_user"}', encoding="utf-8")
@@ -1153,6 +1197,66 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
     deploy.append_log(mid_img, LogSource.agent, "agent", "实时生图部署日志行 1")
     deploy.append_log(mid_img, LogSource.engine, "engine", "ComfyUI eager backend ready")
 
+    # Seed ComfyUI video machine ready with cuda backend, images_done=2, and live /video route.
+    pid_vid = presets.create(
+        PresetDraft.model_validate(
+            {
+                "name": "MiniMax H3 视频生成",
+                "idle_minutes": 30,
+                "machines": [{"account": email3, "gpu": "G4", "models": ["minimax-h3"]}],
+            }
+        )
+    )
+    mid_vid = deploy.start_preset(pid_vid)[0]
+    rec_vid = deploy.get_record(mid_vid)
+    server_lists[cred3_name].append(video_assign)
+    deploy.apply_allocation_result(
+        mid_vid,
+        AllocationResult(ok=True, assignment=video_assign, assignments_after=tuple(server_lists[cred3_name])),
+    )
+    deploy.observe_probe(
+        mid_vid,
+        VmStatus(
+            deployment_id=rec_vid.deployment_id,
+            updated_at=time.time(),
+            phase="ready",
+            steps=(
+                {"key": "install:comfyui", "state": "done", "progress": None},
+                {"key": "download:minimax-h3", "state": "done", "progress": None},
+                {"key": "start:minimax-h3", "state": "done", "progress": None},
+                {"key": "smoke:minimax-h3", "state": "done", "progress": None},
+            ),
+            instances=(
+                {
+                    "entry_id": "minimax-h3",
+                    "port": 8188,
+                    "state": "ready",
+                    "error": None,
+                    "busy": False,
+                    "activity": "生成中 0 | 排队 0 | 已出视频 2",
+                    "view": {"compute_backend": "cuda", "images_done": 2},
+                },
+            ),
+            resources={
+                "vram_used_gib": 76.2,
+                "vram_total_gib": 96.0,
+                "ram_used_gib": 44.0,
+                "ram_total_gib": 180.0,
+                "disk_used_gib": 78.5,
+                "disk_total_gib": 235.0,
+                "cpu_percent": 28.0,
+                "cpu_cores": 12,
+                "at": time.time(),
+            },
+            idle={"minutes": 30, "idle_seconds": 90.0, "since": time.time() - 90.0, "kind": "serving_idle"},
+            error=None,
+            deterministic=False,
+            release_reason=None,
+            release_error=None,
+        ),
+    )
+    deploy.append_log(mid_vid, LogSource.engine, "engine", "ComfyUI MiniMax H3 video ready")
+
     srv = ManagerServer(app, host="127.0.0.1", port=0)
     srv.start()
     try:
@@ -1173,15 +1277,15 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         )
         if tuple(init_check["tabs"]) != ALL_TABS:
             raise AssertionError(f"live-init: expected 5 tabs {ALL_TABS}, got {init_check['tabs']}")
-        if init_check["activeCnt"] != "2" or init_check["histCnt"] != "1" or not init_check["umVis"]:
+        if init_check["activeCnt"] != "3" or init_check["histCnt"] != "1" or not init_check["umVis"]:
             raise AssertionError(f"live-init: unexpected initial counts/unmanaged: {init_check}")
-        for expected in ("19.5% · 12核", "31% · 12核", "计算后端 eager（慢路径）", "已出图 3 张"):
+        for expected in ("19.5% · 12核", "31% · 12核", "计算后端 eager（慢路径）", "已出图 3 张", "已出视频 2 条"):
             if expected not in init_check["runTxt"]:
                 raise AssertionError(f"live-init: missing {expected!r} in running table")
         if not cdp.eval_js(f'document.querySelector(\'#m-{mid_img} [data-slot="mrm-backend"]\').classList.contains("tag-warn")'):
             raise AssertionError("live-init: non-cuda compute_backend must have tag-warn class")
 
-        # 2. Right slide-out drawer + live multi-source log fetch & client-side source filter
+        # 2. Right slide-out drawer + live multi-source log fetch & client-side source filter (+ video media label)
         cdp.eval_js(f'document.querySelector(\'#m-{mid_img} [data-action="open-machine-log"]\').click()')
         cdp.wait_until(
             '(!document.getElementById("log-drawer").hidden) && document.querySelector(\'[data-slot="dr-log-pre"]\').textContent.includes("ComfyUI eager backend ready")',
@@ -1195,6 +1299,11 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         if "ComfyUI eager backend ready" not in eng_only or "本机建立隧道完成" in eng_only:
             raise AssertionError(f"live drawer engine filter broken: {eng_only!r}")
         cdp.eval_js('document.querySelector(\'#log-drawer [data-action="filter-log"][data-src="all"]\').click()')
+        cdp.eval_js(f'document.querySelector(\'#m-{mid_vid} [data-action="open-machine-log"]\').click()')
+        cdp.wait_until(
+            f'(!document.getElementById("log-drawer").hidden) && document.getElementById("log-drawer").dataset.machineId === {json.dumps(mid_vid)} && document.getElementById("log-drawer").textContent.includes("已出视频 2 条")',
+            desc="video drawer opened and shows 已出视频 2 条",
+        )
         cdp.eval_js('document.querySelector(\'[data-action="close-drawer"]\').click()')
 
         # 3. Unmanaged release -> 502 upstream inline error + screenshot, then 200 immediate removal
@@ -1257,6 +1366,11 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
             '!document.querySelector(\'[data-slot="gw-test-result"]\').hidden && document.querySelector(\'[data-slot="gw-test-result"]\').textContent.includes("出图正常 · 64×48 · 1.25 s")',
             desc="gateway image route test result",
         )
+        cdp.eval_js('document.querySelector(\'tr[data-served-name="minimax-h3"] [data-action="test-route"]\').click()')
+        cdp.wait_until(
+            '!document.querySelector(\'[data-slot="gw-test-result"]\').hidden && document.querySelector(\'[data-slot="gw-test-result"]\').textContent.includes("测试通过（视频 64×48，耗时 1.85s）")',
+            desc="gateway video route test result",
+        )
 
         # 6. + 部署设备 modal live chain: running preset disables update_preset + shows running-slot hint -> blank custom -> L4 refusal -> G4 POST /api/deploy -> auto-opens drawer without modifying presets
         cdp.select_tab("running")
@@ -1309,7 +1423,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         )
         cdp.eval_js('document.querySelector(\'[data-slot="dm-submit"]\').click()')
         cdp.wait_until(
-            'document.getElementById("deploy-modal").hidden && document.querySelector(\'[data-slot="cnt-active"]\').textContent === "3" && !document.getElementById("log-drawer").hidden && document.getElementById("log-drawer").dataset.machineId.startsWith("adhoc-")',
+            'document.getElementById("deploy-modal").hidden && document.querySelector(\'[data-slot="cnt-active"]\').textContent === "4" && !document.getElementById("log-drawer").hidden && document.getElementById("log-drawer").dataset.machineId.startsWith("adhoc-")',
             desc="POST /api/deploy launched ad-hoc machine and auto-opened right drawer",
         )
         if len(app.presets.list_presets()) != presets_before_deploy:

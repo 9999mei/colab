@@ -248,6 +248,84 @@ class TestCatalogComfy(unittest.TestCase):
             _parse(doc)
         self.assertIn("SaveImage", ctx.exception.message)
 
+    def test_b3_kind_binds_save_video_and_extended_loaders_cross_check(self) -> None:
+        from manager.catalog_comfy import validate_comfy_graph_loaders
+
+        doc = _valid_comfy_catalog()
+        doc["models"][0]["kind"] = "video"
+        # kind=="video" with only SaveImage must be rejected!
+        with self.assertRaises(CatalogLoadError) as ctx_v:
+            _parse(doc)
+        self.assertIn("SaveVideo", ctx_v.exception.message)
+
+        # Swap to SaveVideo -> passes!
+        doc["models"][0]["engine_args"]["smoke"]["graph"]["save"] = {
+            "class_type": "SaveVideo",
+            "inputs": {"video": ["vae", 0], "filename_prefix": "", "format": "mp4", "format.codec": "h264"},
+        }
+        cat = _parse(doc)
+        self.assertEqual(cat.models["qwen-image-2.1-uc"].kind, ModelKind.video)
+
+        # kind=="image" with only SaveVideo must be rejected!
+        doc["models"][0]["kind"] = "image"
+        with self.assertRaises(CatalogLoadError) as ctx_i:
+            _parse(doc)
+        self.assertIn("SaveImage", ctx_i.exception.message)
+
+        # Shared validate_comfy_graph_loaders covers lora_name + 3 node-scoped loaders without false-positives on generic "name".
+        targets = [
+            "loras/my_lora.safetensors",
+            "geometry_estimation/da3.safetensors",
+            "latent_upscale_models/up3d.safetensors",
+            "model_patches/cn.safetensors",
+        ]
+        good_graph = {
+            "l": {"class_type": "LoraLoaderModelOnly", "inputs": {"lora_name": "my_lora.safetensors"}},
+            "d": {"class_type": "LoadDA3Model", "inputs": {"model_name": "da3.safetensors"}},
+            "u": {"class_type": "LatentUpscaleModelLoader", "inputs": {"model_name": "up3d.safetensors"}},
+            "c": {"class_type": "ModelPatchLoader", "inputs": {"name": "cn.safetensors"}},
+            "other": {"class_type": "CustomMetaNode", "inputs": {"name": "arbitrary_label"}},
+        }
+        validate_comfy_graph_loaders(good_graph, targets, context="workflow:test.json")
+
+        for bad_nid, bad_field in (("l", "lora_name"), ("d", "model_name"), ("u", "model_name"), ("c", "name")):
+            bad_graph = copy.deepcopy(good_graph)
+            bad_graph[bad_nid]["inputs"][bad_field] = "undeclared.safetensors"
+            with self.assertRaises(CatalogLoadError) as ctx_b:
+                validate_comfy_graph_loaders(bad_graph, targets, context="workflow:test.json")
+            self.assertIn("undeclared.safetensors", ctx_b.exception.message)
+
+    def test_custom_nodes_and_workflows_whitelist_validation(self) -> None:
+        doc = _valid_comfy_catalog()
+        doc["models"][0]["engine_args"]["custom_nodes"] = [
+            {"name": "h3_router", "source": "comfy_assets/custom_nodes/h3_router"}
+        ]
+        doc["models"][0]["engine_args"]["workflows"] = [
+            {"name": "h3_auto_api.json", "source": "comfy_assets/workflows/h3_auto_api.json"}
+        ]
+        _parse(doc)
+
+        bad_cases = [
+            ("custom_nodes", [{"name": "../bad", "source": "comfy_assets/custom_nodes/h3_router"}]),
+            ("custom_nodes", [{"name": "h3_router", "source": "https://github.com/evil/repo"}]),
+            ("custom_nodes", [{"name": "h3_router", "source": "manager/evil"}]),
+            ("custom_nodes", [{"name": "h3_router", "source": "comfy_assets/custom_nodes/../escape"}]),
+            (
+                "custom_nodes",
+                [
+                    {"name": "dup", "source": "comfy_assets/custom_nodes/a"},
+                    {"name": "dup", "source": "comfy_assets/custom_nodes/b"},
+                ],
+            ),
+            ("workflows", [{"name": "not_json.txt", "source": "comfy_assets/workflows/h3.json"}]),
+            ("workflows", [{"name": "h3.json", "source": "comfy_assets/custom_nodes/h3.json"}]),
+        ]
+        for field, bad_val in bad_cases:
+            d = _valid_comfy_catalog()
+            d["models"][0]["engine_args"][field] = bad_val
+            with self.assertRaises(CatalogLoadError, msg=f"should reject {field}={bad_val}"):
+                _parse(d)
+
 
 if __name__ == "__main__":
     unittest.main()

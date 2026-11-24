@@ -33,7 +33,8 @@ class _FakeResp:
 
 
 class _FakeProc:
-    def __init__(self) -> None:
+    def __init__(self, pid: int = 4242) -> None:
+        self.pid = pid
         self.terminated = False
         self.returncode: int | None = None
 
@@ -459,6 +460,313 @@ class TestAgentComfy(unittest.TestCase):
         self.assertTrue(m2["failed"])
         self.assertTrue(m2["view"]["stuck"])
         self.assertIn("j4", m2["error"])
+
+    def _write_bundle(
+        self,
+        bundle_root: Path,
+        *,
+        node_files: dict[str, bytes],
+        workflow_bytes: bytes = b'{"router": {"class_type": "H3AutoRouter", "inputs": {}}}',
+    ) -> None:
+        cn_dir = bundle_root / "comfy_assets" / "custom_nodes" / "h3_router"
+        if cn_dir.exists():
+            import shutil
+
+            shutil.rmtree(cn_dir)
+        cn_dir.mkdir(parents=True, exist_ok=True)
+        cn_hashes: dict[str, str] = {}
+        for rel, data in node_files.items():
+            p = cn_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+            cn_hashes[rel] = hashlib.sha256(data).hexdigest()
+
+        wf_dir = bundle_root / "comfy_assets" / "workflows"
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        (wf_dir / "h3_auto_api.json").write_bytes(workflow_bytes)
+        manifest = {
+            "version": 1,
+            "custom_nodes": {"h3_router": cn_hashes},
+            "workflows": {"h3_auto_api.json": hashlib.sha256(workflow_bytes).hexdigest()},
+        }
+        (bundle_root / "comfy_assets" / ".manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8"
+        )
+
+    def _make_video_inst(self, *, deployment_id: str = "dep-vid") -> InstancePlan:
+        inst = _make_comfy_inst(deployment_id=deployment_id)
+        entry = json.loads(json.dumps(inst.entry))
+        entry["id"] = "minimax-h3"
+        entry["kind"] = "video"
+        entry["served_name"] = "minimax-h3"
+        entry["engine_args"]["custom_nodes"] = [
+            {"name": "h3_router", "source": "comfy_assets/custom_nodes/h3_router"}
+        ]
+        entry["engine_args"]["workflows"] = [
+            {"name": "h3_auto_api.json", "source": "comfy_assets/workflows/h3_auto_api.json"}
+        ]
+        entry["engine_args"]["smoke"] = {
+            "timeout_s": 900,
+            "graph": {
+                "save": {
+                    "class_type": "SaveVideo",
+                    "inputs": {
+                        "video": ["v", 0],
+                        "filename_prefix": "",
+                        "format": "mp4",
+                        "format.codec": "h264",
+                    },
+                }
+            },
+        }
+        return InstancePlan(
+            index=0,
+            port=8001,
+            entry_id="minimax-h3",
+            served_name="minimax-h3",
+            kind="video",
+            engine="comfyui",
+            vram_share=0.83,
+            deployment_id=deployment_id,
+            entry=entry,
+        )
+
+    def test_b1_install_mirror_syncs_custom_nodes_and_can_reuse_restarts_stale_pid(self) -> None:
+        import signal
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle = root / "bundle"
+            inst = self._make_video_inst()
+            ref = inst.entry["engine_args"]["comfyui"]["ref"]
+            self._write_bundle(
+                bundle,
+                node_files={
+                    "__init__.py": b"# v1 init\n",
+                    "router.py": b"V = 1\n",
+                    "obsolete.py": b"OLD = True\n",
+                },
+            )
+
+            def _fake_run(cmd: list[str], env_extra: dict | None = None) -> None:
+                if cmd[:2] == ["uv", "venv"]:
+                    py = Path(cmd[-1]) / "bin" / "python"
+                    py.parent.mkdir(parents=True, exist_ok=True)
+                    py.write_text("#!/bin/sh\n", encoding="utf-8")
+                if cmd[:2] == ["git", "init"]:
+                    cdir = Path(cmd[2])
+                    (cdir / "main.py").write_text("# comfy\n", encoding="utf-8")
+
+            eng = ComfyEngine(
+                models_root=root / "models",
+                runtime_root=root / "runtime",
+                io_root=root / "io",
+                bundle_root=bundle,
+                which_fn=lambda _n: "/usr/bin/uv",
+                cuda_check_fn=lambda _py: (True, "ok"),
+                git_head_fn=lambda _d: ref,
+            )
+            eng.install_for([inst], _fake_run, lambda _m: None)
+            cn_target = eng.comfy_dir / "custom_nodes" / "h3_router"
+            self.assertTrue((cn_target / "obsolete.py").is_file())
+
+            # Start records .started_assets.json with pid=9001 & syncs workflow into user/default/workflows/
+            captured_cmd: list[str] = []
+
+            def _fake_popen(cmd: list[str], **kw: Any) -> _FakeProc:
+                captured_cmd[:] = cmd
+                return _FakeProc(pid=9001)
+
+            eng.start(inst, root / "models", root / "agent.log", _fake_popen)
+            dirs = eng.io_dirs(inst)
+            wf_dst = dirs["user"] / "default" / "workflows" / "h3_auto_api.json"
+            self.assertTrue(wf_dst.is_file())
+            self.assertTrue((dirs["base"] / ".started_assets.json").is_file())
+
+            # Matching digest -> can_reuse returns True & refreshes updated workflow
+            self._write_bundle(
+                bundle,
+                node_files={
+                    "__init__.py": b"# v1 init\n",
+                    "router.py": b"V = 1\n",
+                    "obsolete.py": b"OLD = True\n",
+                },
+                workflow_bytes=b'{"updated": true}',
+            )
+            eng_same = ComfyEngine(
+                models_root=root / "models",
+                runtime_root=root / "runtime",
+                io_root=root / "io",
+                bundle_root=bundle,
+                urlopen_fn=lambda _u, timeout=3: _FakeResp(
+                    200, json.dumps({"system": {"argv": captured_cmd}}).encode()
+                ),
+            )
+            self.assertTrue(eng_same.can_reuse(inst))
+            self.assertEqual(wf_dst.read_bytes(), b'{"updated": true}')
+
+            # Upgrade custom_nodes (removes obsolete.py & edits router.py): reuse install mirrors & deletes obsolete.py!
+            self._write_bundle(
+                bundle,
+                node_files={"__init__.py": b"# v2 init\n", "router.py": b"V = 2\n"},
+            )
+            eng.install_for([inst], _fake_run, lambda _m: None)
+            self.assertFalse((cn_target / "obsolete.py").exists())
+            self.assertEqual((cn_target / "router.py").read_bytes(), b"V = 2\n")
+
+            # Seed stale .smoke_ok.json from v1
+            (dirs["base"] / ".smoke_ok.json").write_text(
+                json.dumps({"entry_id": "minimax-h3", "compute_backend": "cuda", "custom_nodes_digest": "old"}),
+                encoding="utf-8",
+            )
+
+            # Wrong PID cmdline -> refuses to kill & raises RuntimeError (never silently reuses!)
+            killed: list[tuple[int, int]] = []
+            eng_bad_pid = ComfyEngine(
+                models_root=root / "models",
+                runtime_root=root / "runtime",
+                io_root=root / "io",
+                bundle_root=bundle,
+                urlopen_fn=lambda _u, timeout=3: _FakeResp(
+                    200, json.dumps({"system": {"argv": captured_cmd}}).encode()
+                ),
+                read_proc_cmdline_fn=lambda _pid: ["python", "unrelated.py"],
+                kill_pid_fn=lambda p, s: killed.append((p, s)),
+            )
+            with self.assertRaisesRegex(RuntimeError, "拒绝误杀与静默复用"):
+                eng_bad_pid.can_reuse(inst)
+            self.assertEqual(killed, [])
+
+            # Verified PID cmdline -> SIGTERM -> timeout -> SIGKILL -> deletes stale markers -> returns False!
+            now = [0.0]
+            alive = [True]
+
+            def _fake_sleep(dt: float) -> None:
+                now[0] += dt
+
+            def _fake_kill(pid: int, sig: int) -> None:
+                killed.append((pid, sig))
+                if sig == signal.SIGKILL:
+                    alive[0] = False
+
+            def _fake_url(u: Any, timeout: float = 3.0) -> _FakeResp:
+                if not alive[0]:
+                    raise OSError("connection refused")
+                return _FakeResp(200, json.dumps({"system": {"argv": captured_cmd}}).encode())
+
+            eng_restart = ComfyEngine(
+                models_root=root / "models",
+                runtime_root=root / "runtime",
+                io_root=root / "io",
+                bundle_root=bundle,
+                urlopen_fn=_fake_url,
+                read_proc_cmdline_fn=lambda p: captured_cmd if (p == 9001 and alive[0]) else None,
+                kill_pid_fn=_fake_kill,
+                clock_fn=lambda: now[0],
+                sleep_fn=_fake_sleep,
+            )
+            self.assertFalse(eng_restart.can_reuse(inst))
+            self.assertEqual(killed, [(9001, signal.SIGTERM), (9001, signal.SIGKILL)])
+            self.assertFalse((dirs["base"] / ".smoke_ok.json").exists())
+            self.assertFalse((dirs["base"] / ".started_assets.json").exists())
+
+    def test_b2_video_smoke_mp4_validation_cleanup_digest_invalidation_and_measure(self) -> None:
+        from agent.engines.comfy_assets import is_valid_mp4_bytes
+
+        valid_mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"
+        self.assertTrue(is_valid_mp4_bytes(valid_mp4))
+        self.assertFalse(is_valid_mp4_bytes(_PNG_SAMPLE))
+        self.assertFalse(is_valid_mp4_bytes(b"\x00\x00\x00\x08ftyp"))
+        self.assertFalse(is_valid_mp4_bytes(b"\x00\x00\x00\x40ftypisom\x00\x00\x02\x00"))  # truncated
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle = root / "bundle"
+            inst = self._make_video_inst(deployment_id="dep-vsmk")
+            self._write_bundle(bundle, node_files={"__init__.py": b"# v1\n"})
+            submitted: dict[str, Any] = {}
+            eng_dirs_ref: dict[str, Path] = {}
+
+            def _fake_url(req: Any, timeout: float = 5.0) -> _FakeResp:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if url.endswith("/prompt"):
+                    body = json.loads(req.data.decode("utf-8"))
+                    submitted["prompt"] = body["prompt"]
+                    prefix = body["prompt"]["save"]["inputs"]["filename_prefix"]
+                    out_file = eng_dirs_ref["output"] / f"{prefix}_00001_.mp4"
+                    out_file.parent.mkdir(parents=True, exist_ok=True)
+                    out_file.write_bytes(valid_mp4)
+                    return _FakeResp(200, json.dumps({"prompt_id": "vjob-1"}).encode())
+                if "/api/jobs/vjob-1" in url:
+                    prefix = submitted["prompt"]["save"]["inputs"]["filename_prefix"]
+                    return _FakeResp(
+                        200,
+                        json.dumps(
+                            {
+                                "id": "vjob-1",
+                                "status": "completed",
+                                "outputs": {
+                                    "save": {
+                                        "images": [
+                                            {"filename": f"{prefix}_00001_.mp4", "subfolder": "", "type": "output"}
+                                        ],
+                                        "animated": [True],
+                                    }
+                                },
+                            }
+                        ).encode(),
+                    )
+                if "/view?" in url:
+                    return _FakeResp(200, valid_mp4)
+                raise AssertionError(f"unexpected URL {url}")
+
+            eng = ComfyEngine(
+                models_root=root / "models",
+                runtime_root=root / "runtime",
+                io_root=root / "io",
+                bundle_root=bundle,
+                urlopen_fn=_fake_url,
+                sleep_fn=lambda _s: None,
+            )
+            eng_dirs_ref.update(eng.io_dirs(inst))
+            eng.smoke(inst, root / "models", lambda _m: None)
+            prefix = submitted["prompt"]["save"]["inputs"]["filename_prefix"]
+            self.assertTrue(prefix.startswith("agentsmoke_"))
+            self.assertEqual(list(eng_dirs_ref["output"].glob("agentsmoke_*")), [])
+
+            # Updating custom_nodes invalidates .smoke_ok.json even when reused=True!
+            self._write_bundle(bundle, node_files={"__init__.py": b"# v2 changed\n"})
+            submitted.clear()
+            eng.smoke(inst, root / "models", lambda _m: None, reused=True)
+            self.assertIn("prompt", submitted)
+
+            # Video smoke graph missing SaveVideo fails deterministically!
+            bad_inst = self._make_video_inst(deployment_id="dep-bad")
+            bad_inst.entry["engine_args"]["smoke"]["graph"]["save"]["class_type"] = "SaveImage"
+            with self.assertRaisesRegex(DeterministicFailure, "SaveVideo"):
+                eng.smoke(bad_inst, root / "models", lambda _m: None)
+
+            # Video measure() excludes agentsmoke_*.mp4 & consolesmoke_*.mp4 and uses video wording.
+            now = [100.0]
+            jobs_payload = {
+                "jobs": [
+                    {"id": "v1", "status": "completed", "outputs": {"save": {"images": [{"filename": "H3_00001_.mp4"}]}}},
+                    {"id": "v2", "status": "completed", "outputs": {"save": {"images": [{"filename": "agentsmoke_abcd1234_00001_.mp4"}]}}},
+                    {"id": "v3", "status": "completed", "preview_output": {"filename": "consolesmoke_abcd1234_00001_.mp4"}},
+                    {"id": "v4", "status": "in_progress"},
+                ]
+            }
+            eng_m = ComfyEngine(
+                urlopen_fn=lambda _r, timeout=5: _FakeResp(200, json.dumps(jobs_payload).encode()),
+                clock_fn=lambda: now[0],
+            )
+            m1 = eng_m.measure(inst)
+            self.assertEqual(m1["view"]["images_done"], 1)
+            self.assertIn("已出视频 1", m1["activity"])
+            now[0] += 3601.0
+            m2 = eng_m.measure(inst)
+            self.assertTrue(m2["failed"])
+            self.assertIn("视频任务 v4", m2["error"])
 
 
 if __name__ == "__main__":

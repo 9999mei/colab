@@ -82,6 +82,17 @@
         "vram_gib": 60.0,
         "disk_gib": 66.0,
         "note": "多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大"
+      },
+      {
+        "id": "minimax-h3",
+        "name": "MiniMax H3 视频",
+        "kind": "video",
+        "engine": "comfyui",
+        "served_name": "minimax-h3",
+        "route_prefix": "/video",
+        "vram_gib": 80.0,
+        "disk_gib": 75.0,
+        "note": "T2V / I2V / 首尾帧 / 参考生视频 · 带 2× 潜空间放大与音轨"
       }
     ],
     "max_machines_per_account": 2

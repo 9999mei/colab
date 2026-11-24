@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import ast
-import copy
 import json
 import os
-import re
 import shutil
 import subprocess
 import time
@@ -26,8 +23,26 @@ from agent.convert import (
     write_sha256_marker,
 )
 from agent.engines import DeterministicFailure, Engine, register_engine
+from agent.engines.comfy_assets import (
+    argv_has_flag_value,
+    check_started_assets_match,
+    compute_custom_nodes_digest,
+    extract_first_media_output,
+    is_smoke_job,
+    parse_compute_backend,
+    prepare_smoke_graph,
+    read_proc_cmdline,
+    read_reusable_smoke_backend,
+    sync_custom_nodes,
+    sync_workflows,
+    terminate_verified_comfy_process,
+    validate_smoke_media_bytes,
+    write_smoke_marker,
+    write_started_assets_marker,
+)
 from agent.plan import InstancePlan
 from agent.protocol import (
+    AGENT_DIR,
     COMFY_IO_ROOT,
     COMFY_MODELS_ROOT,
     COMFY_RUNTIME_ROOT,
@@ -38,48 +53,12 @@ from agent.protocol import (
     comfy_user_dir,
 )
 
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-_BACKEND_LINE_RE = re.compile(r"Found comfy_kitchen backend (\w+):\s*(\{[^\r\n]*\})")
-_BACKEND_PRIORITY: tuple[str, ...] = ("ascend", "cuda", "triton", "eager")
-_SMOKE_PREFIXES: tuple[str, ...] = ("consolesmoke_", "agentsmoke_")
-_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-
 _CUDA_CHECK_SCRIPT = (
     "import sys, torch\n"
     "ok = bool(torch.cuda.is_available() and torch.cuda.device_count() >= 1)\n"
     "print(f'cuda_available={torch.cuda.is_available()} device_count={torch.cuda.device_count()}')\n"
     "sys.exit(0 if ok else 1)\n"
 )
-
-
-def parse_compute_backend(log_text: str) -> str | None:
-    """Strip ANSI codes and pick first available+enabled comfy_kitchen backend by priority."""
-    clean = _ANSI_ESCAPE_RE.sub("", log_text)
-    available: set[str] = set()
-    for match in _BACKEND_LINE_RE.finditer(clean):
-        name = match.group(1).strip().lower()
-        raw_dict = match.group(2)
-        try:
-            info = ast.literal_eval(raw_dict)
-        except (ValueError, SyntaxError):
-            continue
-        if isinstance(info, dict) and bool(info.get("available")) and not bool(info.get("disabled")):
-            available.add(name)
-    for preferred in _BACKEND_PRIORITY:
-        if preferred in available:
-            return preferred
-    return sorted(available)[0] if available else None
-
-
-def argv_has_flag_value(argv: list[str], flag: str, expected: str) -> bool:
-    """Check whether CLI argv contains `flag expected` or `flag=expected`."""
-    prefix = f"{flag}="
-    for idx, token in enumerate(argv):
-        if token == flag and idx + 1 < len(argv) and argv[idx + 1] == expected:
-            return True
-        if token == f"{prefix}{expected}":
-            return True
-    return False
 
 
 def _normalize_repo_url(repo: str) -> str:
@@ -114,53 +93,6 @@ def _default_git_head(repo_dir: Path) -> str:
     return proc.stdout.strip()
 
 
-def _is_smoke_job(job: dict[str, Any]) -> bool:
-    preview = job.get("preview_output")
-    if isinstance(preview, dict):
-        fname = preview.get("filename")
-        if isinstance(fname, str) and fname.startswith(_SMOKE_PREFIXES):
-            return True
-    outputs = job.get("outputs")
-    if isinstance(outputs, dict):
-        for node_out in outputs.values():
-            if not isinstance(node_out, dict):
-                continue
-            for items in node_out.values():
-                if not isinstance(items, list):
-                    continue
-                for item in items:
-                    if isinstance(item, dict):
-                        fname = item.get("filename")
-                        if isinstance(fname, str) and fname.startswith(_SMOKE_PREFIXES):
-                            return True
-    return False
-
-
-def _extract_first_image_output(job: dict[str, Any]) -> dict[str, str] | None:
-    preview = job.get("preview_output")
-    if isinstance(preview, dict) and isinstance(preview.get("filename"), str):
-        return {
-            "filename": str(preview["filename"]),
-            "subfolder": str(preview.get("subfolder") or ""),
-            "type": str(preview.get("type") or "output"),
-        }
-    outputs = job.get("outputs")
-    if isinstance(outputs, dict):
-        for node_out in outputs.values():
-            if not isinstance(node_out, dict):
-                continue
-            images = node_out.get("images")
-            if isinstance(images, list):
-                for item in images:
-                    if isinstance(item, dict) and isinstance(item.get("filename"), str):
-                        return {
-                            "filename": str(item["filename"]),
-                            "subfolder": str(item.get("subfolder") or ""),
-                            "type": str(item.get("type") or "output"),
-                        }
-    return None
-
-
 def _runtime_spec_from_entry(entry: dict[str, Any]) -> dict[str, Any]:
     args = entry["engine_args"]
     comfy = args["comfyui"]
@@ -187,6 +119,7 @@ class ComfyEngine(Engine):
         models_root: Path = Path(COMFY_MODELS_ROOT),
         runtime_root: Path = Path(COMFY_RUNTIME_ROOT),
         io_root: Path = Path(COMFY_IO_ROOT),
+        bundle_root: Path = Path(AGENT_DIR),
         which_fn: Callable[[str], str | None] = shutil.which,
         urlopen_fn: Callable[..., Any] = urllib.request.urlopen,
         clock_fn: Callable[[], float] = time.monotonic,
@@ -194,10 +127,13 @@ class ComfyEngine(Engine):
         convert_fn: Callable[..., tuple[int, str]] = convert_gguf_bf16_to_safetensors,
         cuda_check_fn: Callable[[Path], tuple[bool, str]] = _default_cuda_check,
         git_head_fn: Callable[[Path], str] = _default_git_head,
+        read_proc_cmdline_fn: Callable[[int], list[str] | None] = read_proc_cmdline,
+        kill_pid_fn: Callable[[int, int], None] = os.kill,
     ) -> None:
         self.models_root = Path(models_root)
         self.runtime_root = Path(runtime_root)
         self.io_root = Path(io_root)
+        self.bundle_root = Path(bundle_root)
         self._which_fn = which_fn
         self._urlopen_fn = urlopen_fn
         self._clock_fn = clock_fn
@@ -205,10 +141,34 @@ class ComfyEngine(Engine):
         self._convert_fn = convert_fn
         self._cuda_check_fn = cuda_check_fn
         self._git_head_fn = git_head_fn
+        self._read_proc_cmdline_fn = read_proc_cmdline_fn
+        self._kill_pid_fn = kill_pid_fn
 
         self._log_paths: dict[str, Path] = {}
         self._compute_backends: dict[str, str | None] = {}
         self._job_first_seen: dict[str, dict[str, float]] = {}
+
+    def _sync_custom_nodes_or_fail(
+        self, instances: list[InstancePlan], log_fn: Callable[[str], None]
+    ) -> None:
+        try:
+            sync_custom_nodes(instances, self.bundle_root, self.comfy_dir, log_fn)
+        except Exception as exc:  # noqa: BLE001
+            raise DeterministicFailure(f"同步 custom_nodes 失败：{exc}") from exc
+
+    def _custom_nodes_digest_or_fail(self, inst: InstancePlan) -> str:
+        try:
+            return compute_custom_nodes_digest(inst.entry, self.bundle_root)
+        except Exception as exc:  # noqa: BLE001
+            raise DeterministicFailure(f"计算 custom_nodes 摘要失败：{exc}") from exc
+
+    def _sync_workflows_or_fail(
+        self, inst: InstancePlan, user_dir: Path, log_fn: Callable[[str], None]
+    ) -> None:
+        try:
+            sync_workflows(inst, self.bundle_root, user_dir, log_fn)
+        except Exception as exc:  # noqa: BLE001
+            raise DeterministicFailure(f"同步 workflows 失败：{exc}") from exc
 
     @property
     def venv_dir(self) -> Path:
@@ -300,6 +260,7 @@ class ComfyEngine(Engine):
             if existing == spec:
                 cuda_ok, detail = self._cuda_check_fn(self.venv_python)
                 if cuda_ok:
+                    self._sync_custom_nodes_or_fail(instances, log_fn)
                     log_fn(f"复用固定共享 ComfyUI 运行时 {self.runtime_root}（ref={spec['ref'][:12]}），跳过重装")
                     if progress_fn:
                         progress_fn("复用共享运行时")
@@ -377,6 +338,7 @@ class ComfyEngine(Engine):
         tmp = self.install_marker.with_name(f"{self.install_marker.name}.tmp")
         tmp.write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self.install_marker)
+        self._sync_custom_nodes_or_fail(instances, log_fn)
 
     def download(
         self,
@@ -592,12 +554,40 @@ class ComfyEngine(Engine):
         dirs = self.io_dirs(inst)
         models_ok = argv_has_flag_value(argv_str, "--models-directory", str(self.models_root))
         user_ok = argv_has_flag_value(argv_str, "--user-directory", str(dirs["user"]))
-        if models_ok and user_ok:
+        if not (models_ok and user_ok):
+            raise RuntimeError(
+                f"端口 {inst.port} 已被其他 ComfyUI 实例占用（期望 --models-directory={self.models_root}, --user-directory={dirs['user']}）"
+            )
+
+        # B-1: verify custom_nodes_digest matches the running ComfyUI process; never silently run stale code.
+        expected_digest = self._custom_nodes_digest_or_fail(inst)
+        digest_matches, started_pid = check_started_assets_match(
+            dirs["base"],
+            entry_id=inst.entry_id,
+            user_dir=dirs["user"],
+            expected_digest=expected_digest,
+        )
+        if digest_matches:
+            self._sync_workflows_or_fail(inst, dirs["user"], log_fn)
             log_fn(f"复用端口 {inst.port} 已运行的健康 ComfyUI 实例：{inst.entry_id}")
             return True
-        raise RuntimeError(
-            f"端口 {inst.port} 已被其他 ComfyUI 实例占用（期望 --models-directory={self.models_root}, --user-directory={dirs['user']}）"
+
+        terminate_verified_comfy_process(
+            pid=started_pid,
+            expected_user_dir=str(dirs["user"]),
+            port=inst.port,
+            is_healthy_fn=lambda: self.is_healthy(inst),
+            read_cmdline_fn=self._read_proc_cmdline_fn,
+            kill_fn=self._kill_pid_fn,
+            clock_fn=self._clock_fn,
+            sleep_fn=self._sleep_fn,
         )
+        (dirs["base"] / ".smoke_ok.json").unlink(missing_ok=True)
+        (dirs["base"] / ".started_assets.json").unlink(missing_ok=True)
+        log_fn(
+            f"custom_nodes 摘要变更，已安全终止旧 ComfyUI 进程 {started_pid} 并清除旧冒烟标记，准备重启与重跑冒烟"
+        )
+        return False
 
     def start(
         self,
@@ -611,6 +601,9 @@ class ComfyEngine(Engine):
         model_dir.mkdir(parents=True, exist_ok=True)
         for key in ("base", "user", "input", "output", "temp"):
             dirs[key].mkdir(parents=True, exist_ok=True)
+
+        self._sync_workflows_or_fail(inst, dirs["user"], lambda _m: None)
+        expected_digest = self._custom_nodes_digest_or_fail(inst)
 
         extra_args = list(inst.entry.get("engine_args", {}).get("comfyui", {}).get("extra_args", []))
         cmd = [
@@ -637,7 +630,7 @@ class ComfyEngine(Engine):
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_fp = open(log_path, "w", encoding="utf-8")
         try:
-            return popen_fn(
+            proc = popen_fn(
                 cmd,
                 env=dict(os.environ),
                 stdout=log_fp,
@@ -646,6 +639,15 @@ class ComfyEngine(Engine):
             )
         finally:
             log_fp.close()
+
+        write_started_assets_marker(
+            dirs["base"],
+            pid=getattr(proc, "pid", None),
+            entry_id=inst.entry_id,
+            user_dir=dirs["user"],
+            custom_nodes_digest=expected_digest,
+        )
+        return proc
 
     def _refresh_backend_from_log(self, entry_id: str, log_path: Path | None = None) -> str | None:
         lp = log_path or self._log_paths.get(entry_id)
@@ -675,25 +677,23 @@ class ComfyEngine(Engine):
             return
 
         dirs = self.io_dirs(inst)
-        smoke_marker = dirs["base"] / ".smoke_ok.json"
-        if reused and smoke_marker.is_file():
-            try:
-                mdata = json.loads(smoke_marker.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                mdata = None
-            if isinstance(mdata, dict) and mdata.get("entry_id") == inst.entry_id:
-                backend = mdata.get("compute_backend")
-                if isinstance(backend, str):
+        expected_digest = self._custom_nodes_digest_or_fail(inst)
+        if reused:
+            can_skip, backend = read_reusable_smoke_backend(
+                dirs["base"], entry_id=inst.entry_id, expected_digest=expected_digest
+            )
+            if can_skip:
+                if backend is not None:
                     self._compute_backends[inst.entry_id] = backend
                 self._refresh_backend_from_log(inst.entry_id, log_path)
                 log_fn(f"复用已通过冒烟的 ComfyUI 实例 {inst.entry_id}，跳过重复冒烟")
                 return
 
-        graph = copy.deepcopy(smoke_cfg["graph"])
         prefix = f"agentsmoke_{uuid.uuid4().hex[:8]}"
-        for node in graph.values():
-            if isinstance(node, dict) and node.get("class_type") == "SaveImage":
-                node.setdefault("inputs", {})["filename_prefix"] = prefix
+        try:
+            graph = prepare_smoke_graph(smoke_cfg["graph"], kind=inst.kind, prefix=prefix)
+        except ValueError as exc:
+            raise DeterministicFailure(str(exc)) from exc
 
         eff_timeout = float(timeout_s) if timeout_s is not None else float(smoke_cfg["timeout_s"])
         deadline = self._clock_fn() + max(1.0, eff_timeout)
@@ -736,41 +736,41 @@ class ComfyEngine(Engine):
                 progress_fn(f"冒烟推理中（{jstatus or 'running'}）")
             self._sleep_fn(1.0)
 
-        out_info = _extract_first_image_output(job_data or {})
+        out_info = extract_first_media_output(job_data or {})
         if out_info is None:
-            raise DeterministicFailure("ComfyUI 冒烟任务完成但未产生图像输出")
+            raise DeterministicFailure("ComfyUI 冒烟任务完成但未产生媒体输出")
 
         qs = urllib.parse.urlencode(out_info)
         try:
             with self._urlopen_fn(f"{base_url}/view?{qs}", timeout=15.0) as resp:
                 if resp.status != 200:
-                    raise DeterministicFailure(f"读取冒烟输出图失败：HTTP {resp.status}")
-                img_bytes = resp.read()
+                    raise DeterministicFailure(f"读取冒烟输出文件失败：HTTP {resp.status}")
+                media_bytes = resp.read()
         except DeterministicFailure:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise DeterministicFailure(f"读取冒烟输出图失败：{exc}") from exc
+            raise DeterministicFailure(f"读取冒烟输出文件失败：{exc}") from exc
 
-        if len(img_bytes) < 24 or not img_bytes.startswith(_PNG_MAGIC):
-            raise DeterministicFailure(f"冒烟输出图不是有效非空 PNG（{len(img_bytes)} B）")
+        media_err = validate_smoke_media_bytes(media_bytes, kind=inst.kind)
+        if media_err is not None:
+            raise DeterministicFailure(media_err)
 
         backend = self._refresh_backend_from_log(inst.entry_id, log_path)
-        log_fn(f"ComfyUI 冒烟图通过（{len(img_bytes)} B，compute_backend={backend or 'unknown'}）")
+        log_fn(f"ComfyUI 冒烟通过（{len(media_bytes)} B，compute_backend={backend or 'unknown'}）")
 
-        # Clean up agentsmoke_* artifacts under isolated output directory.
+        # Clean up agentsmoke_* artifacts under isolated output directory (both .png and .mp4).
         out_dir = dirs["output"]
         if out_dir.is_dir():
             for child in out_dir.iterdir():
                 if child.is_file() and child.name.startswith(prefix):
                     child.unlink(missing_ok=True)
 
-        dirs["base"].mkdir(parents=True, exist_ok=True)
-        tmp_m = smoke_marker.with_name(f"{smoke_marker.name}.tmp")
-        tmp_m.write_text(
-            json.dumps({"entry_id": inst.entry_id, "compute_backend": backend}),
-            encoding="utf-8",
+        write_smoke_marker(
+            dirs["base"],
+            entry_id=inst.entry_id,
+            compute_backend=backend,
+            custom_nodes_digest=expected_digest,
         )
-        os.replace(tmp_m, smoke_marker)
 
     def measure(self, inst: InstancePlan) -> dict[str, Any]:
         payload = self._fetch_json(f"http://127.0.0.1:{inst.port}/api/jobs", timeout=5.0)
@@ -790,7 +790,7 @@ class ComfyEngine(Engine):
                 running_ids.append(jid)
             elif jstatus == "pending":
                 pending += 1
-            elif jstatus == "completed" and not _is_smoke_job(job):
+            elif jstatus == "completed" and not is_smoke_job(job):
                 images_done += 1
 
         now = self._clock_fn()
@@ -812,13 +812,15 @@ class ComfyEngine(Engine):
 
         backend = self._refresh_backend_from_log(inst.entry_id)
         running = len(running_ids)
+        is_video = inst.kind == "video"
         if stuck_id is not None:
-            err = f"生图任务 {stuck_id} 运行超过 {max_run_min:g} 分钟判定卡死"
+            task_label = "视频任务" if is_video else "生图任务"
+            err = f"{task_label} {stuck_id} 运行超过 {max_run_min:g} 分钟判定卡死"
             return {
                 "busy": False,
                 "failed": True,
                 "error": err,
-                "activity": f"任务超时卡死（>{max_run_min:g}m）",
+                "activity": f"{task_label}超时卡死（>{max_run_min:g}m）",
                 "view": {
                     "compute_backend": backend,
                     "images_done": images_done,
@@ -828,9 +830,10 @@ class ComfyEngine(Engine):
                 },
             }
 
+        done_label = f"已出视频 {images_done}" if is_video else f"已出图 {images_done}"
         return {
             "busy": (running > 0) or (pending > 0),
-            "activity": f"生成中 {running} | 排队 {pending} | 已出图 {images_done}",
+            "activity": f"生成中 {running} | 排队 {pending} | {done_label}",
             "view": {
                 "compute_backend": backend,
                 "images_done": images_done,

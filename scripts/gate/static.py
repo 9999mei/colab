@@ -155,8 +155,9 @@ def check_ui_fixtures(project_root: Path) -> CheckResult:
 def run_static_checks(project_root: Path) -> list[dict[str, Any]]:
     """Run all static checks and return JSON-serializable results."""
     compile_dirs = ["manager", "scripts"]
-    if (project_root / "agent").is_dir():
-        compile_dirs.append("agent")
+    for optional_dir in ("agent", "comfy_assets", "clients"):
+        if (project_root / optional_dir).is_dir():
+            compile_dirs.append(optional_dir)
     results = [
         check_compileall(project_root, compile_dirs),
         check_node_js(project_root),

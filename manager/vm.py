@@ -5,6 +5,7 @@ This module is the manager's single integration point importing `agent.protocol`
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
@@ -17,11 +18,14 @@ from pathlib import Path
 from typing import Any
 
 from agent import protocol
+from manager.catalog_comfy import validate_comfy_graph_loaders
 from manager.contract import ALLOWED_IDLE_MINUTES
 from manager.ssh_link import MachineSshTarget, SshLink
 
 _SAFE_LOG_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SAFE_SMOKE_PREFIX_RE = re.compile(r"^consolesmoke_[0-9a-f]{8,}$")
+_COMFY_ASSETS_DIRNAME = "comfy_assets"
+_COMFY_MANIFEST_ARCNAME = "comfy_assets/.manifest.json"
 
 _REMOTE_CLEANUP_SMOKE_SCRIPT = "\n".join(
     [
@@ -223,6 +227,122 @@ def build_bundle_tar(
                 e_info.mode = 0o644
                 tf.addfile(e_info, io.BytesIO(raw))
     return buf.getvalue()
+
+
+def _resolve_comfy_asset_path(project_root: Path, rel_source: str, expected_prefix: str) -> Path:
+    if (
+        not isinstance(rel_source, str)
+        or not rel_source.startswith(expected_prefix)
+        or rel_source.startswith("/")
+        or "\\" in rel_source
+        or "://" in rel_source
+    ):
+        raise ValueError(f"非法 ComfyUI 资产路径：{rel_source!r}（必须位于 {expected_prefix} 下）")
+    assets_root = (project_root / _COMFY_ASSETS_DIRNAME).resolve()
+    resolved = (project_root / rel_source).resolve()
+    if not resolved.is_relative_to(assets_root):
+        raise ValueError(f"ComfyUI 资产路径逃逸 {_COMFY_ASSETS_DIRNAME} 目录：{rel_source!r}")
+    return resolved
+
+
+def collect_comfy_bundle_files(
+    project_root: Path,
+    plan: Mapping[str, Any],
+) -> dict[str, bytes]:
+    """Collect declared ComfyUI custom_nodes/workflows + manifest for upload_bundle(extra_files=...).
+
+    Validates symlink containment, __init__.py presence, workflow JSON validity, and runs the
+    shared `validate_comfy_graph_loaders` cross-check against each instance's declared weights.
+    """
+    extra: dict[str, bytes] = {}
+    manifest_nodes: dict[str, dict[str, str]] = {}
+    manifest_workflows: dict[str, str] = {}
+
+    for inst in plan.get("instances", []):
+        if not isinstance(inst, Mapping) or inst.get("engine") != "comfyui":
+            continue
+        entry = inst.get("entry")
+        if not isinstance(entry, Mapping):
+            continue
+        entry_id = str(inst.get("entry_id") or entry.get("id") or "")
+        args = entry.get("engine_args")
+        if not isinstance(args, Mapping):
+            continue
+
+        declared_targets: list[str] = []
+        for fitem in args.get("files") or []:
+            if isinstance(fitem, Mapping) and isinstance(fitem.get("target"), str):
+                declared_targets.append(fitem["target"])
+        for citem in args.get("convert") or []:
+            if isinstance(citem, Mapping) and isinstance(citem.get("target"), str):
+                declared_targets.append(citem["target"])
+
+        for cn in args.get("custom_nodes") or []:
+            if not isinstance(cn, Mapping):
+                raise ValueError(f"实例 {entry_id} 的 custom_nodes 条目无效")
+            name = str(cn.get("name") or "")
+            if not _SAFE_LOG_NAME_RE.match(name) or name in (".", ".."):
+                raise ValueError(f"非法 custom_node 名称：{name!r}")
+            src_dir = _resolve_comfy_asset_path(
+                project_root, str(cn.get("source") or ""), "comfy_assets/custom_nodes/"
+            )
+            if not src_dir.is_dir():
+                raise FileNotFoundError(f"custom_node 源码目录不存在：{src_dir}")
+            if not (src_dir / "__init__.py").is_file():
+                raise FileNotFoundError(f"custom_node {name} 缺少 __init__.py：{src_dir}")
+
+            file_hashes: dict[str, str] = {}
+            for py_path in sorted(src_dir.rglob("*.py")):
+                rel = py_path.relative_to(src_dir)
+                if "__pycache__" in rel.parts:
+                    continue
+                resolved_file = py_path.resolve()
+                if not resolved_file.is_relative_to(src_dir):
+                    raise ValueError(f"custom_node {name} 内文件符号链接逃逸：{py_path}")
+                raw = resolved_file.read_bytes()
+                rel_posix = rel.as_posix()
+                arcname = f"comfy_assets/custom_nodes/{name}/{rel_posix}"
+                extra[arcname] = raw
+                file_hashes[rel_posix] = hashlib.sha256(raw).hexdigest()
+            manifest_nodes[name] = file_hashes
+
+        for wf in args.get("workflows") or []:
+            if not isinstance(wf, Mapping):
+                raise ValueError(f"实例 {entry_id} 的 workflows 条目无效")
+            name = str(wf.get("name") or "")
+            if not _SAFE_LOG_NAME_RE.match(name) or name in (".", "..") or not name.endswith(".json"):
+                raise ValueError(f"非法 workflow 文件名：{name!r}")
+            src_file = _resolve_comfy_asset_path(
+                project_root, str(wf.get("source") or ""), "comfy_assets/workflows/"
+            )
+            if not src_file.is_file():
+                raise FileNotFoundError(f"workflow 文件不存在：{src_file}")
+            raw = src_file.read_bytes()
+            try:
+                wf_doc = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(f"workflow {name} 不是有效 JSON：{exc}") from exc
+            if not isinstance(wf_doc, dict):
+                raise ValueError(f"workflow {name} 顶层必须是 JSON 对象")
+            validate_comfy_graph_loaders(
+                wf_doc,
+                declared_targets,
+                context=f"workflow:{name}",
+                entry_id=entry_id or None,
+            )
+            extra[f"comfy_assets/workflows/{name}"] = raw
+            manifest_workflows[name] = hashlib.sha256(raw).hexdigest()
+
+    if extra:
+        manifest_doc = {
+            "version": 1,
+            "custom_nodes": manifest_nodes,
+            "workflows": manifest_workflows,
+        }
+        extra[_COMFY_MANIFEST_ARCNAME] = (
+            json.dumps(manifest_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+    return extra
 
 
 def upload_bundle(

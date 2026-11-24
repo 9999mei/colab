@@ -110,7 +110,14 @@ class TestContractFixtures(unittest.TestCase):
 
     def test_image_test_result_union_and_instance_view_optional_fields(self) -> None:
         from pydantic import TypeAdapter, ValidationError
-        from manager.contract import ImageTestResult, InstanceView, LlmTestResult, ModelKind, TestResult
+        from manager.contract import (
+            ImageTestResult,
+            InstanceView,
+            LlmTestResult,
+            ModelKind,
+            TestResult,
+            VideoTestResult,
+        )
 
         adapter = TypeAdapter(TestResult)
         llm_res = adapter.validate_python(
@@ -123,8 +130,18 @@ class TestContractFixtures(unittest.TestCase):
         self.assertIsInstance(img_res, ImageTestResult)
         self.assertEqual((img_res.width, img_res.height), (64, 48))
 
+        vid_res = adapter.validate_python(
+            {"kind": "video", "width": 64, "height": 48, "bytes_size": 2048, "elapsed_s": 0.9}
+        )
+        self.assertIsInstance(vid_res, VideoTestResult)
+        self.assertEqual((vid_res.width, vid_res.height, vid_res.bytes_size), (64, 48, 2048))
+
         with self.assertRaises(ValidationError):
             adapter.validate_python({"kind": "image", "width": 0, "height": 48, "elapsed_s": 1.0})
+        with self.assertRaises(ValidationError):
+            adapter.validate_python(
+                {"kind": "video", "width": 64, "height": 48, "bytes_size": 0, "elapsed_s": 1.0}
+            )
 
         inst = InstanceView(
             entry_id="qwen-image-2.1-uc",

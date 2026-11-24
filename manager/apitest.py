@@ -8,13 +8,16 @@ import struct
 import time
 import urllib.parse
 import uuid
+from collections.abc import Iterator
 from typing import Any, Callable
 
-from manager.contract import ImageTestResult, LlmTestResult
+from manager.contract import ImageTestResult, LlmTestResult, VideoTestResult
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _LIGHT_SMOKE_WIDTH = 64
 _LIGHT_SMOKE_HEIGHT = 48
+_LIGHT_VIDEO_FRAMES = 4
+_LIGHT_VIDEO_FPS = 8.0
 
 
 class ApiTestError(RuntimeError):
@@ -140,7 +143,35 @@ def _build_light_image_smoke_graph(prefix: str) -> dict[str, Any]:
     }
 
 
-def _extract_job_image_output(job: dict[str, Any]) -> dict[str, str] | None:
+def _build_light_video_smoke_graph(prefix: str) -> dict[str, Any]:
+    """Zero-weight 3-node built-in ComfyUI graph (EmptyImage -> CreateVideo -> SaveVideo MP4)."""
+    return {
+        "1": {
+            "class_type": "EmptyImage",
+            "inputs": {
+                "width": _LIGHT_SMOKE_WIDTH,
+                "height": _LIGHT_SMOKE_HEIGHT,
+                "batch_size": _LIGHT_VIDEO_FRAMES,
+                "color": 3368601,
+            },
+        },
+        "2": {
+            "class_type": "CreateVideo",
+            "inputs": {"images": ["1", 0], "fps": _LIGHT_VIDEO_FPS},
+        },
+        "3": {
+            "class_type": "SaveVideo",
+            "inputs": {
+                "video": ["2", 0],
+                "filename_prefix": prefix,
+                "format": "mp4",
+                "format.codec": "h264",
+            },
+        },
+    }
+
+
+def _extract_job_media_output(job: dict[str, Any]) -> dict[str, str] | None:
     preview = job.get("preview_output")
     if isinstance(preview, dict) and isinstance(preview.get("filename"), str):
         return {
@@ -153,15 +184,16 @@ def _extract_job_image_output(job: dict[str, Any]) -> dict[str, str] | None:
         for node_out in outputs.values():
             if not isinstance(node_out, dict):
                 continue
-            images = node_out.get("images")
-            if isinstance(images, list):
-                for item in images:
-                    if isinstance(item, dict) and isinstance(item.get("filename"), str):
-                        return {
-                            "filename": str(item["filename"]),
-                            "subfolder": str(item.get("subfolder") or ""),
-                            "type": str(item.get("type") or "output"),
-                        }
+            for key in ("images", "videos", "gifs"):
+                items = node_out.get(key)
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and isinstance(item.get("filename"), str):
+                            return {
+                                "filename": str(item["filename"]),
+                                "subfolder": str(item.get("subfolder") or ""),
+                                "type": str(item.get("type") or "output"),
+                            }
     return None
 
 
@@ -172,6 +204,93 @@ def _parse_png_dimensions(data: bytes) -> tuple[int, int]:
     if width <= 0 or height <= 0:
         raise ApiTestError(f"PNG 尺寸无效：{width}x{height}")
     return width, height
+
+
+def _iter_mp4_boxes(data: bytes, start: int, end: int) -> Iterator[tuple[bytes, int, int]]:
+    """Iterate ISO BMFF boxes within data[start:end], supporting 32-bit, 64-bit, and size==0."""
+    pos = start
+    while pos < end:
+        if end - pos < 8:
+            raise ApiTestError(f"MP4 box 头截断（剩余 {end - pos} B）")
+        raw_size, box_type = struct.unpack(">I4s", data[pos : pos + 8])
+        if raw_size == 0:
+            box_size = end - pos
+            hdr_len = 8
+        elif raw_size == 1:
+            if end - pos < 16:
+                raise ApiTestError(f"MP4 64 位 box {box_type!r} 头截断")
+            box_size = struct.unpack(">Q", data[pos + 8 : pos + 16])[0]
+            if box_size < 16:
+                raise ApiTestError(f"MP4 64 位 box {box_type!r} 长度非法：{box_size}")
+            hdr_len = 16
+        elif raw_size < 8:
+            raise ApiTestError(f"MP4 box {box_type!r} 长度非法：{raw_size}")
+        else:
+            box_size = raw_size
+            hdr_len = 8
+
+        box_end = pos + box_size
+        if box_end > end:
+            raise ApiTestError(
+                f"MP4 box {box_type!r} 越界截断（需要至 {box_end}，容器末尾 {end}）"
+            )
+        yield box_type, pos + hdr_len, box_end
+        pos = box_end
+
+
+def _parse_tkhd_dimensions(payload: bytes) -> tuple[int, int]:
+    """Parse ISO/IEC 14496-12 tkhd v0/v1 width, height & 90/270-degree rotation matrix."""
+    if len(payload) < 4:
+        raise ApiTestError("MP4 tkhd box 过短")
+    version = payload[0]
+    if version == 0:
+        if len(payload) < 84:
+            raise ApiTestError(f"MP4 tkhd v0 长度不足：{len(payload)} B")
+        matrix_off, w_off, h_off = 40, 76, 80
+    elif version == 1:
+        if len(payload) < 96:
+            raise ApiTestError(f"MP4 tkhd v1 长度不足：{len(payload)} B")
+        matrix_off, w_off, h_off = 52, 88, 92
+    else:
+        raise ApiTestError(f"不支持的 MP4 tkhd 版本：{version}")
+
+    width = struct.unpack(">I", payload[w_off : w_off + 4])[0] >> 16
+    height = struct.unpack(">I", payload[h_off : h_off + 4])[0] >> 16
+    if width == 0 or height == 0:
+        return 0, 0
+    a, b, _u, c, d = struct.unpack(">iiiii", payload[matrix_off : matrix_off + 20])
+    if a == 0 and d == 0 and b != 0 and c != 0:
+        return height, width
+    return width, height
+
+
+def _parse_mp4_dimensions(data: bytes) -> tuple[int, int]:
+    """Validate ISO BMFF MP4 (leading ftyp box + valid box framing) and extract video dimensions."""
+    if len(data) < 16:
+        raise ApiTestError(f"上游返回内容不是有效 MP4（仅 {len(data)} B）")
+
+    top_boxes = list(_iter_mp4_boxes(data, 0, len(data)))
+    if not top_boxes:
+        raise ApiTestError("MP4 缺少顶层 box")
+    first_type, first_start, first_end = top_boxes[0]
+    if first_type != b"ftyp" or (first_end - first_start) < 8:
+        raise ApiTestError(
+            f"MP4 首个顶层 box 必须为合法 ftyp（实际 {first_type!r}, payload={first_end - first_start} B）"
+        )
+
+    for box_type, m_start, m_end in top_boxes:
+        if box_type != b"moov":
+            continue
+        for child_type, t_start, t_end in _iter_mp4_boxes(data, m_start, m_end):
+            if child_type != b"trak":
+                continue
+            for trak_type, k_start, k_end in _iter_mp4_boxes(data, t_start, t_end):
+                if trak_type != b"tkhd":
+                    continue
+                w, h = _parse_tkhd_dimensions(data[k_start:k_end])
+                if w > 0 and h > 0:
+                    return w, h
+    raise ApiTestError("MP4 中未找到有效正宽高视频轨（moov/trak/tkhd）")
 
 
 def _gateway_http_request(
@@ -197,26 +316,27 @@ def _gateway_http_request(
         conn.close()
 
 
-def test_image_via_gateway(
+def _run_comfy_smoke_via_gateway(
     *,
+    route_prefix: str,
+    served_name: str,
+    graph: dict[str, Any],
+    label: str,
     gateway_port: int,
     api_key: str,
-    served_name: str,
     host: str = "127.0.0.1",
     timeout: float = 30.0,
-    prefix: str | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
-) -> ImageTestResult:
-    """Run lightweight 64x48 ComfyUI smoke through local gateway with API key and parse PNG IHDR."""
-    eff_prefix = prefix or f"consolesmoke_{uuid.uuid4().hex[:8]}"
-    base_prefix = f"/image/{urllib.parse.quote(served_name, safe='')}"
+) -> tuple[bytes, float]:
+    """Shared ComfyUI gateway self-test runner: /prompt -> /api/jobs/{id} -> /view."""
+    base_prefix = f"{route_prefix.rstrip('/')}/{urllib.parse.quote(served_name, safe='')}"
     auth_headers = {"Authorization": f"Bearer {api_key}"}
 
     t_start = clock_fn()
     deadline = t_start + max(1.0, timeout)
 
-    payload = json.dumps({"prompt": _build_light_image_smoke_graph(eff_prefix)}).encode("utf-8")
+    payload = json.dumps({"prompt": graph}).encode("utf-8")
     status, body = _gateway_http_request(
         host,
         gateway_port,
@@ -261,17 +381,17 @@ def test_image_via_gateway(
             break
         if state in ("failed", "cancelled"):
             err = job.get("execution_error") or state
-            raise ApiTestError(f"生图自测任务执行失败：{err}")
+            raise ApiTestError(f"{label}自测任务执行失败：{err}")
         if clock_fn() >= deadline:
-            raise ApiTestError(f"生图自测超时（>{timeout:g}s，job_id={prompt_id}）")
+            raise ApiTestError(f"{label}自测超时（>{timeout:g}s，job_id={prompt_id}）")
         sleep_fn(0.25)
 
-    out_info = _extract_job_image_output(job_doc or {})
+    out_info = _extract_job_media_output(job_doc or {})
     if out_info is None:
-        raise ApiTestError("生图自测任务完成但未返回图像输出")
+        raise ApiTestError(f"{label}自测任务完成但未返回媒体输出")
 
     qs = urllib.parse.urlencode(out_info)
-    v_status, img_bytes = _gateway_http_request(
+    v_status, media_bytes = _gateway_http_request(
         host,
         gateway_port,
         "GET",
@@ -280,14 +400,77 @@ def test_image_via_gateway(
         timeout=min(max(1.0, deadline - clock_fn()), 15.0),
     )
     if v_status != 200:
-        detail = img_bytes[:4096].decode("utf-8", errors="replace").strip()
-        raise ApiTestError(f"拉取输出图返回 HTTP {v_status}：{detail}")
+        detail = media_bytes[:4096].decode("utf-8", errors="replace").strip()
+        raise ApiTestError(f"拉取输出文件返回 HTTP {v_status}：{detail}")
 
-    width, height = _parse_png_dimensions(img_bytes)
     elapsed = max(0.0, clock_fn() - t_start)
+    return media_bytes, elapsed
+
+
+def test_image_via_gateway(
+    *,
+    gateway_port: int,
+    api_key: str,
+    served_name: str,
+    host: str = "127.0.0.1",
+    timeout: float = 30.0,
+    prefix: str | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> ImageTestResult:
+    """Run lightweight 64x48 ComfyUI smoke through local gateway with API key and parse PNG IHDR."""
+    eff_prefix = prefix or f"consolesmoke_{uuid.uuid4().hex[:8]}"
+    img_bytes, elapsed = _run_comfy_smoke_via_gateway(
+        route_prefix="/image",
+        served_name=served_name,
+        graph=_build_light_image_smoke_graph(eff_prefix),
+        label="生图",
+        gateway_port=gateway_port,
+        api_key=api_key,
+        host=host,
+        timeout=timeout,
+        clock_fn=clock_fn,
+        sleep_fn=sleep_fn,
+    )
+    width, height = _parse_png_dimensions(img_bytes)
     return ImageTestResult(
         kind="image",
         width=width,
         height=height,
+        elapsed_s=round(elapsed, 3),
+    )
+
+
+def test_video_via_gateway(
+    *,
+    gateway_port: int,
+    api_key: str,
+    served_name: str,
+    host: str = "127.0.0.1",
+    timeout: float = 30.0,
+    prefix: str | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> VideoTestResult:
+    """Run lightweight 64x48 MP4 ComfyUI smoke through local /video gateway and parse MP4 tkhd."""
+    eff_prefix = prefix or f"consolesmoke_{uuid.uuid4().hex[:8]}"
+    mp4_bytes, elapsed = _run_comfy_smoke_via_gateway(
+        route_prefix="/video",
+        served_name=served_name,
+        graph=_build_light_video_smoke_graph(eff_prefix),
+        label="视频",
+        gateway_port=gateway_port,
+        api_key=api_key,
+        host=host,
+        timeout=timeout,
+        clock_fn=clock_fn,
+        sleep_fn=sleep_fn,
+    )
+    width, height = _parse_mp4_dimensions(mp4_bytes)
+    return VideoTestResult(
+        kind="video",
+        width=width,
+        height=height,
+        bytes_size=len(mp4_bytes),
         elapsed_s=round(elapsed, 3),
     )

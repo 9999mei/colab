@@ -12,12 +12,12 @@
       {
         "id": "A100",
         "vram_gib": 40.0,
-        "disk_gib": 166.0,
-        "disk_estimated": true
+        "disk_gib": 235.0,
+        "disk_estimated": false
       },
       {
         "id": "L4",
-        "vram_gib": 24.0,
+        "vram_gib": 22.0,
         "disk_gib": 166.0,
         "disk_estimated": true
       },
@@ -107,7 +107,7 @@
         {
           "id": "L4",
           "eligible": true,
-          "vram_gib": 24.0
+          "vram_gib": 22.0
         },
         {
           "id": "T4",
@@ -129,8 +129,8 @@
       "email": "acct2@example.test",
       "auth": "ok",
       "balance": 52.1,
-      "rate_hourly": 0.0,
-      "hours_left": null,
+      "rate_hourly": 8.71,
+      "hours_left": 6.0,
       "threshold": 10.0,
       "action": "release",
       "below_threshold": false,
@@ -143,7 +143,7 @@
         {
           "id": "L4",
           "eligible": true,
-          "vram_gib": 24.0
+          "vram_gib": 22.0
         },
         {
           "id": "T4",
@@ -161,9 +161,9 @@
           "vram_gib": 80.0
         }
       ],
-      "machines_count": 0,
-      "deletable": true,
-      "delete_reason": null
+      "machines_count": 1,
+      "deletable": false,
+      "delete_reason": "有运行中的机器，先释放"
     }
   ],
   "presets": [
@@ -278,8 +278,8 @@
             },
             "disk": {
               "need": 22.0,
-              "have": 166.0,
-              "estimated": true
+              "have": 235.0,
+              "estimated": false
             },
             "reasons": [
               {
@@ -345,6 +345,8 @@
         "ram_total_gib": 180.0,
         "disk_used_gib": 56.8,
         "disk_total_gib": 235.0,
+        "cpu_percent": 18.0,
+        "cpu_cores": 12,
         "at": 1795420795.0
       },
       "idle": {
@@ -355,8 +357,63 @@
       },
       "started_at": 1795414680.0,
       "data_at": 1795420795.0,
+      "ended_at": null,
       "spend": {
         "value": 14.81,
+        "includes_others": false,
+        "final": false
+      },
+      "failure": null,
+      "release_error": null,
+      "ended": null
+    },
+    {
+      "id": "adhoc-m1-9f2a",
+      "preset_id": null,
+      "preset_name": "生图测试（临时微调）",
+      "index": 0,
+      "account": "acct2@example.test",
+      "gpu": "G4",
+      "session_name": "cm-adhoc-m1-9f2a1024",
+      "phase": "running",
+      "alert": null,
+      "allocating": null,
+      "steps": [],
+      "instances": [
+        {
+          "entry_id": "qwen-image-2.1-uc",
+          "name": "Qwen-Image 2.1 无审查完整版",
+          "kind": "image",
+          "served_name": "qwen-image-2.1",
+          "state": "ready",
+          "progress": null,
+          "error": null,
+          "compute_backend": "cuda",
+          "images_done": 2
+        }
+      ],
+      "resources": {
+        "vram_used_gib": 58.2,
+        "vram_total_gib": 96.0,
+        "ram_used_gib": 29.4,
+        "ram_total_gib": 180.0,
+        "disk_used_gib": 74.0,
+        "disk_total_gib": 235.0,
+        "cpu_percent": 26.5,
+        "cpu_cores": 12,
+        "at": 1795420796.0
+      },
+      "idle": {
+        "minutes": 60,
+        "idle_seconds": 180.0,
+        "release_at": 1795424220.0,
+        "busy": false
+      },
+      "started_at": 1795418520.0,
+      "data_at": 1795420796.0,
+      "ended_at": null,
+      "spend": {
+        "value": 4.12,
         "includes_others": false,
         "final": false
       },
@@ -390,6 +447,15 @@
         "kind": "llm",
         "machine_id": "p1-m1",
         "machine_label": "机器 1 · G4 · a1***",
+        "state": "available",
+        "detail": null
+      },
+      {
+        "prefix": "/image",
+        "served_name": "qwen-image-2.1",
+        "kind": "image",
+        "machine_id": "adhoc-m1-9f2a",
+        "machine_label": "机器 1 · G4 · a2***",
         "state": "available",
         "detail": null
       },

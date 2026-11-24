@@ -27,6 +27,7 @@ from manager.contract import (
     MachinePhase,
     MachineView,
     ModelKind,
+    PresetDraft,
     TERMINAL_PHASES,
 )
 from manager.deploy_models import (
@@ -38,7 +39,13 @@ from manager.deploy_models import (
 )
 from manager.logbook import MachineLogBook
 from manager.placement import ActiveMachineInfo
-from manager.presets import PresetManager, PresetRecord
+from manager.presets import (
+    PresetManager,
+    PresetRecord,
+    apply_create_in_doc,
+    apply_update_in_doc,
+    same_draft,
+)
 from manager.routes import (
     InstanceRouteInput,
     MachineRouteInput,
@@ -324,43 +331,112 @@ class DeployManager:
             for m in active:
                 m.includes_others = True
 
-    def start_preset(self, preset_id: str) -> list[str]:
-        """Lock-protected fit check + intent write (partial redeploy starts only missing machines)."""
-        preset = self._presets.get(preset_id)
-        started_ids: list[str] = []
+    def _mark_terminal_locked(
+        self,
+        m: MachineRecord,
+        phase: MachinePhase,
+        *,
+        ended_reason: str | None = None,
+        clear_forwards: bool = True,
+        stop_instances: bool = False,
+    ) -> None:
+        m.phase = phase
+        if m.ended_at is None:
+            m.ended_at = self._clock()
+        if phase == MachinePhase.ended:
+            m.alert = None
+            if ended_reason is not None:
+                m.ended_reason = ended_reason
+        if clear_forwards:
+            for mi in m.instances:
+                if stop_instances:
+                    mi.state = InstanceState.stopped
+                mi.forward_ready = False
+                mi.sock_path = None
 
-        with self._lock:
-            starting_indices = self.starting_indices_for_preset(preset)
-            if not starting_indices:
-                raise ApiError(ErrorCode.preset_busy, f"预设「{preset.name}」所有机器都在运行中")
+    def _spawn_worker_threads(self, machine_ids: Sequence[str]) -> None:
+        if not self._spawn_workers:
+            return
+        for mid in machine_ids:
+            threading.Thread(
+                target=self.run_machine_worker,
+                args=(mid,),
+                daemon=True,
+                name=f"deploy-{mid}",
+            ).start()
 
-            catalog = self._catalog_store.last_good
-            cat_err = self._catalog_store.error
-            acct_facts = self._accounts.placement_facts(
-                managed_endpoints_by_account=self.managed_endpoints_by_account(),
+    def _launch_draft_locked(
+        self,
+        *,
+        preset_id: str | None,
+        draft: PresetDraft,
+        starting_indices: list[int],
+        preset_op: str | None,
+    ) -> tuple[list[str], str | None]:
+        """Validate fit, precompute overlaps outside JsonStore._lock, and atomically persist."""
+        catalog = self._catalog_store.last_good
+        cat_err = self._catalog_store.error
+        acct_facts = self._accounts.placement_facts(
+            managed_endpoints_by_account=self.managed_endpoints_by_account(),
+            in_alloc_window=self.is_in_allocation_window,
+        )
+        fit_view = placement.fit(
+            draft,
+            catalog=catalog,
+            catalog_error=cat_err,
+            accounts=acct_facts,
+            active_machines=self.active_machine_infos(),
+            starting_indices=starting_indices,
+        )
+        if not fit_view.ok:
+            raise ApiError(
+                ErrorCode.deploy_refused,
+                "部署前检查未通过：" + "；".join(r.message for r in fit_view.reasons),
+                details=fit_view.model_dump(mode="json"),
+            )
+        assert catalog is not None
+
+        # Precompute account overlaps and start balances BEFORE entering JsonStore._lock
+        # so JsonStore._lock never nests with AccountManager._lock (B-3 lock-order rule).
+        affected_accounts = {draft.machines[idx].account for idx in starting_indices}
+        overlap_accounts: set[str] = set()
+        acct_balances: dict[str, float | None] = {}
+        for acct in affected_accounts:
+            acct_balances[acct] = self._accounts.get_facts(acct).balance
+            managed_eps = {
+                m.endpoint
+                for m in self._machines.values()
+                if m.account == acct and m.endpoint and m.phase not in TERMINAL_PHASES
+            }
+            unmanaged = self._accounts.unmanaged_assignments(
+                acct,
+                managed_endpoints=managed_eps,
                 in_alloc_window=self.is_in_allocation_window,
             )
-            fit_view = placement.fit(
-                preset.to_draft(),
-                catalog=catalog,
-                catalog_error=cat_err,
-                accounts=acct_facts,
-                active_machines=self.active_machine_infos(),
-                starting_indices=starting_indices,
+            existing_active = sum(
+                1
+                for m in self._machines.values()
+                if m.account == acct and m.phase not in TERMINAL_PHASES
             )
-            if not fit_view.ok:
-                raise ApiError(
-                    ErrorCode.deploy_refused,
-                    "部署前检查未通过：" + "；".join(r.message for r in fit_view.reasons),
-                    details=fit_view.model_dump(mode="json"),
-                )
-            assert catalog is not None
+            adding = sum(1 for idx in starting_indices if draft.machines[idx].account == acct)
+            if existing_active + adding + len(unmanaged) > 1:
+                overlap_accounts.add(acct)
 
+        base_machines_snapshot: dict[str, dict[str, Any]] = {}
+        for mid_old, m_old in self._machines.items():
+            d_old = m_old.to_dict()
+            if m_old.account in overlap_accounts and m_old.phase not in TERMINAL_PHASES:
+                d_old["includes_others"] = True
+            base_machines_snapshot[mid_old] = d_old
+
+        def _build_staged_records(bound_pid: str | None) -> dict[str, MachineRecord]:
+            staged: dict[str, MachineRecord] = {}
+            id_prefix = bound_pid or "adhoc"
             for idx in starting_indices:
-                pm = preset.machines[idx]
+                pm = draft.machines[idx]
                 dep_id = secrets.token_hex(8)
-                mid = f"{preset.id}-m{idx + 1}-{dep_id[:4]}"
-                session_name = f"cm-{preset.id}-m{idx + 1}-{dep_id[:8]}"
+                mid = f"{id_prefix}-m{idx + 1}-{dep_id[:4]}"
+                session_name = f"cm-{id_prefix}-m{idx + 1}-{dep_id[:8]}"
                 entries = placement.order_entries([catalog.models[e_id] for e_id in pm.models])
                 plan = placement.instance_plan(
                     machine_id=mid,
@@ -368,9 +444,8 @@ class DeployManager:
                     gpu=catalog.gpus[pm.gpu],
                     entries=entries,
                     engines=catalog.engines,
-                    idle_minutes=preset.idle_minutes,
+                    idle_minutes=draft.idle_minutes,
                 )
-                acct_rt = self._accounts.get_facts(pm.account)
                 instances = [
                     MachineInstanceRecord(
                         index=i,
@@ -385,39 +460,114 @@ class DeployManager:
                     )
                     for i, e in enumerate(entries)
                 ]
-                rec = MachineRecord(
+                bal = acct_balances.get(pm.account)
+                staged[mid] = MachineRecord(
                     id=mid,
                     deployment_id=dep_id,
-                    preset_id=preset.id,
-                    preset_name=preset.name,
+                    preset_id=bound_pid,
+                    preset_name=draft.name,
                     index=idx,
                     account=pm.account,
                     gpu=pm.gpu,
                     session_name=session_name,
-                    idle_minutes=preset.idle_minutes,
+                    idle_minutes=draft.idle_minutes,
                     phase=MachinePhase.allocating,
                     instances=instances,
-                    start_balance=acct_rt.balance,
-                    current_balance=acct_rt.balance,
+                    start_balance=bal,
+                    current_balance=bal,
+                    includes_others=(pm.account in overlap_accounts),
                     plan=plan,
                 )
-                self._machines[mid] = rec
-                self._cancel_events[mid] = threading.Event()
-                self._mark_overlap_locked(pm.account)
-                started_ids.append(mid)
+            return staged
 
-            self._persist_locked()
-            self._republish_routes()
+        def _atomic_commit(doc: dict[str, Any]) -> tuple[str | None, dict[str, MachineRecord]]:
+            bound_pid = preset_id
+            if preset_op == "update":
+                assert bound_pid is not None
+                apply_update_in_doc(doc, bound_pid, draft)
+            elif preset_op == "create":
+                bound_pid = apply_create_in_doc(doc, draft)
+            new_records = _build_staged_records(bound_pid)
+            merged_machines = dict(base_machines_snapshot)
+            for new_mid, new_rec in new_records.items():
+                merged_machines[new_mid] = new_rec.to_dict()
+            doc["machines"] = merged_machines
+            return bound_pid, new_records
 
-        if self._spawn_workers:
-            for mid in started_ids:
-                threading.Thread(
-                    target=self.run_machine_worker,
-                    args=(mid,),
-                    daemon=True,
-                    name=f"deploy-{mid}",
-                ).start()
+        committed_pid, staged_records = self._store.update(_atomic_commit)
+
+        # Commit in-memory state only AFTER atomic disk write succeeds.
+        for m_old in self._machines.values():
+            if m_old.account in overlap_accounts and m_old.phase not in TERMINAL_PHASES:
+                m_old.includes_others = True
+        for new_mid, new_rec in staged_records.items():
+            self._machines[new_mid] = new_rec
+            self._cancel_events[new_mid] = threading.Event()
+        self._republish_routes()
+        return list(staged_records.keys()), committed_pid
+
+    def start_preset(self, preset_id: str) -> list[str]:
+        """Lock-protected fit check + intent write (partial redeploy starts only missing machines)."""
+        with self._lock:
+            preset = self._presets.get(preset_id)
+            starting_indices = self.starting_indices_for_preset(preset)
+            if not starting_indices:
+                raise ApiError(ErrorCode.preset_busy, f"预设「{preset.name}」所有机器都在运行中")
+            started_ids, _ = self._launch_draft_locked(
+                preset_id=preset.id,
+                draft=preset.to_draft(),
+                starting_indices=starting_indices,
+                preset_op=None,
+            )
+        self._spawn_worker_threads(started_ids)
         return started_ids
+
+    def start_deploy(
+        self,
+        draft: PresetDraft,
+        *,
+        source_preset_id: str | None = None,
+        update_preset: bool = False,
+    ) -> tuple[list[str], str | None]:
+        """Deploy from a template (unmodified, tweaked one-shot, or atomic preset update/create)."""
+        with self._lock:
+            if source_preset_id is not None:
+                source = self._presets.get(source_preset_id)
+                if update_preset:
+                    if self.has_non_terminal_for_preset(source_preset_id):
+                        raise ApiError(
+                            ErrorCode.preset_busy,
+                            "预设有未结束的机器记录，不能编辑，请先停止",
+                        )
+                    target_pid: str | None = source_preset_id
+                    starting_indices = list(range(len(draft.machines)))
+                    preset_op: str | None = "update"
+                elif same_draft(draft, source.to_draft()):
+                    starting_indices = self.starting_indices_for_preset(source)
+                    if not starting_indices:
+                        raise ApiError(
+                            ErrorCode.preset_busy,
+                            f"预设「{source.name}」所有机器都在运行中",
+                        )
+                    target_pid = source.id
+                    preset_op = None
+                else:
+                    target_pid = None
+                    starting_indices = list(range(len(draft.machines)))
+                    preset_op = None
+            else:
+                target_pid = None
+                starting_indices = list(range(len(draft.machines)))
+                preset_op = "create" if update_preset else None
+
+            started_ids, committed_pid = self._launch_draft_locked(
+                preset_id=target_pid,
+                draft=draft,
+                starting_indices=starting_indices,
+                preset_op=preset_op,
+            )
+        self._spawn_worker_threads(started_ids)
+        return started_ids, committed_pid
 
     def run_machine_worker(self, machine_id: str) -> None:
         """Execute allocation -> open_master -> upload_bundle -> start_exec for one machine."""
@@ -494,15 +644,16 @@ class DeployManager:
             m.allocating = None
             if res.cancelled:
                 if m.phase != MachinePhase.ended:
-                    m.phase = MachinePhase.ended
-                    m.ended_reason = "cancelled"
+                    self._mark_terminal_locked(
+                        m, MachinePhase.ended, ended_reason="cancelled", clear_forwards=False
+                    )
             elif res.ok and res.assignment is not None:
                 m.endpoint = res.assignment.endpoint
                 m.phase = MachinePhase.deploying
                 m.started_at = self._clock()
                 self._mark_overlap_locked(m.account)
             else:
-                m.phase = MachinePhase.alloc_failed
+                self._mark_terminal_locked(m, MachinePhase.alloc_failed, clear_forwards=False)
                 m.failure = {"message": res.error or "申请失败", "deterministic": False, "auto_release_at": None}
             self._persist_locked()
             self._republish_routes()
@@ -770,12 +921,9 @@ class DeployManager:
                     MachinePhase.allocating,
                     MachinePhase.releasing,
                 }:
-                    m.phase = MachinePhase.ended
-                    m.alert = None
-                    m.ended_reason = m.ended_reason or "idle"
-                    for mi in m.instances:
-                        mi.forward_ready = False
-                        mi.sock_path = None
+                    self._mark_terminal_locked(
+                        m, MachinePhase.ended, ended_reason=m.ended_reason or "idle"
+                    )
                     changed = True
             self._mark_overlap_locked(norm)
             if changed:
@@ -852,12 +1000,9 @@ class DeployManager:
                 with self._lock:
                     m = self._machines.get(machine_id)
                     if m is not None and m.phase not in TERMINAL_PHASES:
-                        m.phase = MachinePhase.ended
-                        m.alert = None
-                        m.ended_reason = m.ended_reason or "idle"
-                        for mi in m.instances:
-                            mi.forward_ready = False
-                            mi.sock_path = None
+                        self._mark_terminal_locked(
+                            m, MachinePhase.ended, ended_reason=m.ended_reason or "idle"
+                        )
                         self._persist_locked()
                         self._republish_routes()
                 self.append_log(
@@ -1007,14 +1152,10 @@ class DeployManager:
                 if m is None:
                     return
                 if res.ok:
-                    m.phase = MachinePhase.ended
-                    m.alert = None
                     m.release_error = None
-                    m.ended_reason = reason
-                    for mi in m.instances:
-                        mi.state = InstanceState.stopped
-                        mi.forward_ready = False
-                        mi.sock_path = None
+                    self._mark_terminal_locked(
+                        m, MachinePhase.ended, ended_reason=reason, stop_instances=True
+                    )
                 else:
                     m.phase = MachinePhase.release_failed
                     m.release_error = res.error or "释放失败"
@@ -1048,6 +1189,43 @@ class DeployManager:
         for mid in mids:
             self.stop_machine(mid, reason="low_balance", async_run=async_run)
         return mids
+
+    def clear_ended_machines(self) -> int:
+        """Delete all terminal (ended / alloc_failed) machine records, caches, and local log files."""
+        removed_books: list[MachineLogBook] = []
+        with self._lock:
+            removed_ids = [
+                mid for mid, m in self._machines.items() if m.phase in TERMINAL_PHASES
+            ]
+            if not removed_ids:
+                return 0
+            for mid in removed_ids:
+                self._machines.pop(mid, None)
+                book = self._logbooks.pop(mid, None)
+                if book is not None:
+                    removed_books.append(book)
+                self._cancel_events.pop(mid, None)
+                self._alloc_windows.pop(mid, None)
+                self._log_sync_locks.pop(mid, None)
+                self._connect_locks.pop(mid, None)
+                self._reconnecting.discard(mid)
+                self._bootstrapping.discard(mid)
+            self._persist_locked()
+
+        deleted_paths: set[Path] = set()
+        for book in removed_books:
+            deleted_paths.add(book.path)
+            book.delete_files()
+        for mid in removed_ids:
+            log_path = self._config.machine_log_path(mid)
+            if log_path not in deleted_paths:
+                MachineLogBook(log_path, clock_fn=self._clock).delete_files()
+            exec_log = self._config.logs_dir / f"{mid}.exec.log"
+            try:
+                exec_log.unlink()
+            except FileNotFoundError:
+                pass
+        return len(removed_ids)
 
     def update_idle(self, machine_id: str, idle_minutes: IdleMinutes) -> None:
         rec = self.get_record(machine_id)

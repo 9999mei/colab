@@ -85,7 +85,7 @@ class MachineInstanceRecord:
 class MachineRecord:
     id: str
     deployment_id: str
-    preset_id: str
+    preset_id: str | None
     preset_name: str
     index: int
     account: str
@@ -105,6 +105,7 @@ class MachineRecord:
     idle: dict[str, Any] | None = None
     started_at: float | None = None
     data_at: float | None = None
+    ended_at: float | None = None
     start_balance: float | None = None
     current_balance: float | None = None
     end_balance: float | None = None
@@ -139,6 +140,7 @@ class MachineRecord:
             "idle": self.idle,
             "started_at": self.started_at,
             "data_at": self.data_at,
+            "ended_at": self.ended_at,
             "start_balance": self.start_balance,
             "current_balance": self.current_balance,
             "end_balance": self.end_balance,
@@ -152,10 +154,14 @@ class MachineRecord:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> MachineRecord:
+        raw_pid = raw.get("preset_id")
+        preset_id = str(raw_pid) if raw_pid is not None and raw_pid != "" else None
+        raw_ended_at = raw.get("ended_at")
+        ended_at = float(raw_ended_at) if raw_ended_at is not None else None
         return cls(
             id=str(raw["id"]),
             deployment_id=str(raw["deployment_id"]),
-            preset_id=str(raw["preset_id"]),
+            preset_id=preset_id,
             preset_name=str(raw["preset_name"]),
             index=int(raw["index"]),
             account=str(raw["account"]),
@@ -177,6 +183,7 @@ class MachineRecord:
             idle=raw.get("idle"),
             started_at=raw.get("started_at"),
             data_at=raw.get("data_at"),
+            ended_at=ended_at,
             start_balance=raw.get("start_balance"),
             current_balance=raw.get("current_balance"),
             end_balance=raw.get("end_balance"),
@@ -366,6 +373,7 @@ def build_machine_views(records: Sequence[MachineRecord]) -> list[MachineView]:
                 idle=idle_view,
                 started_at=m.started_at,
                 data_at=m.data_at,
+                ended_at=m.ended_at,
                 spend=spend_view,
                 failure=failure_view,
                 release_error=m.release_error,

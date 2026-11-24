@@ -12,12 +12,12 @@
       {
         "id": "A100",
         "vram_gib": 40.0,
-        "disk_gib": 166.0,
-        "disk_estimated": true
+        "disk_gib": 235.0,
+        "disk_estimated": false
       },
       {
         "id": "L4",
-        "vram_gib": 24.0,
+        "vram_gib": 22.0,
         "disk_gib": 166.0,
         "disk_estimated": true
       },
@@ -107,7 +107,7 @@
         {
           "id": "L4",
           "eligible": true,
-          "vram_gib": 24.0
+          "vram_gib": 22.0
         },
         {
           "id": "T4",
@@ -143,7 +143,7 @@
         {
           "id": "L4",
           "eligible": true,
-          "vram_gib": 24.0
+          "vram_gib": 22.0
         },
         {
           "id": "T4",
@@ -232,6 +232,7 @@
       "idle": null,
       "started_at": null,
       "data_at": null,
+      "ended_at": null,
       "spend": null,
       "failure": {
         "message": "磁盘剩余 40 GB 小于所需 53 GB",
@@ -258,6 +259,7 @@
       "idle": null,
       "started_at": null,
       "data_at": null,
+      "ended_at": null,
       "spend": null,
       "failure": {
         "message": "vLLM 启动超时，30 分钟内未就绪",
@@ -284,6 +286,7 @@
       "idle": null,
       "started_at": null,
       "data_at": null,
+      "ended_at": 1795420680.0,
       "spend": null,
       "failure": {
         "message": "412 TooManyAssignments：该账号会话数达上限",

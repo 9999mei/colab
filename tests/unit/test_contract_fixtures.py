@@ -139,6 +139,70 @@ class TestContractFixtures(unittest.TestCase):
         self.assertEqual(dumped["compute_backend"], "cuda")
         self.assertEqual(dumped["images_done"], 3)
 
+    def test_uiv2_contract_models_and_resources_bounds(self) -> None:
+        from pydantic import ValidationError
+        from manager.contract import (
+            ClearEndedResponse,
+            DeployRequest,
+            DeployResponse,
+            MachineView,
+            PresetCheckRequest,
+            PresetDraft,
+            PresetMachineDraft,
+        )
+
+        # ResourcesView validates legacy 7-key and new 9-key dicts and enforces bounds.
+        base_res = {
+            "vram_used_gib": 10.0,
+            "vram_total_gib": 40.0,
+            "ram_used_gib": 12.0,
+            "ram_total_gib": 80.0,
+            "disk_used_gib": 30.0,
+            "disk_total_gib": 235.0,
+            "at": 1_700_000_000.0,
+        }
+        r_leg = ResourcesView.model_validate(base_res)
+        self.assertIsNone(r_leg.cpu_percent)
+        self.assertIsNone(r_leg.cpu_cores)
+
+        r_full = ResourcesView.model_validate({**base_res, "cpu_percent": 55.5, "cpu_cores": 12})
+        self.assertEqual((r_full.cpu_percent, r_full.cpu_cores), (55.5, 12))
+
+        for bad in ({"cpu_percent": -1.0}, {"cpu_percent": 100.1}, {"cpu_percent": float("nan")}, {"cpu_cores": 0}):
+            with self.assertRaises(ValidationError):
+                ResourcesView.model_validate({**base_res, **bad})
+
+        # PresetCheckRequest.to_draft() returns a pure PresetDraft.
+        chk = PresetCheckRequest(
+            name="临时测试",
+            idle_minutes=30,
+            machines=[PresetMachineDraft(account="a@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+            source_preset_id="p-1",
+            update_preset=False,
+        )
+        pure = chk.to_draft()
+        self.assertIs(type(pure), PresetDraft)
+        self.assertEqual(pure.name, "临时测试")
+
+        dep_req = DeployRequest(draft=pure, source_preset_id="p-1", update_preset=True)
+        self.assertTrue(dep_req.update_preset)
+        self.assertEqual(DeployResponse(machine_ids=["m1"]).preset_id, None)
+        self.assertEqual(ClearEndedResponse(cleared=2).cleared, 2)
+
+        mv = MachineView(
+            id="adhoc-m1-abcd",
+            preset_id=None,
+            preset_name="临时测试",
+            index=0,
+            account="a@example.test",
+            gpu="G4",
+            session_name="cm-adhoc-m1-abcd1234",
+            phase=MachinePhase.ended,
+            ended_at=1_700_000_123.0,
+        )
+        self.assertIsNone(mv.preset_id)
+        self.assertEqual(mv.ended_at, 1_700_000_123.0)
+
 
 if __name__ == "__main__":
     unittest.main()

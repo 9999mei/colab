@@ -91,7 +91,7 @@ INSTANCE_KEYS: frozenset[str] = frozenset(
     {"entry_id", "port", "state", "error", "busy", "activity", "view"}
 )
 
-RESOURCES_KEYS: frozenset[str] = frozenset(
+RESOURCES_REQUIRED_KEYS: frozenset[str] = frozenset(
     {
         "vram_used_gib",
         "vram_total_gib",
@@ -102,5 +102,9 @@ RESOURCES_KEYS: frozenset[str] = frozenset(
         "at",
     }
 )
+
+RESOURCES_OPTIONAL_KEYS: frozenset[str] = frozenset({"cpu_percent", "cpu_cores"})
+
+RESOURCES_KEYS: frozenset[str] = RESOURCES_REQUIRED_KEYS | RESOURCES_OPTIONAL_KEYS
 
 IDLE_KEYS: frozenset[str] = frozenset({"minutes", "idle_seconds", "kind", "since"})

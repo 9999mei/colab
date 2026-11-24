@@ -267,12 +267,35 @@ class PresetDraft(ContractModel):
     machines: list[PresetMachineDraft] = Field(min_length=1)
 
 
+class PresetCheckRequest(PresetDraft):
+    source_preset_id: str | None = None
+    update_preset: bool = False
+
+    def to_draft(self) -> PresetDraft:
+        return PresetDraft(
+            name=self.name,
+            idle_minutes=self.idle_minutes,
+            machines=list(self.machines),
+        )
+
+
 class PresetCreateResponse(ContractModel):
     id: str
 
 
+class DeployRequest(ContractModel):
+    draft: PresetDraft
+    source_preset_id: str | None = None
+    update_preset: bool = False
+
+
 class DeployResponse(ContractModel):
     machine_ids: list[str]
+    preset_id: str | None = None
+
+
+class ClearEndedResponse(ContractModel):
+    cleared: int = Field(ge=0)
 
 
 class IdleUpdateRequest(ContractModel):
@@ -464,6 +487,8 @@ class ResourcesView(ContractModel):
     ram_total_gib: float
     disk_used_gib: float
     disk_total_gib: float
+    cpu_percent: float | None = Field(default=None, ge=0.0, le=100.0, allow_inf_nan=False)
+    cpu_cores: int | None = Field(default=None, ge=1)
     at: float  # Unix timestamp (seconds)
 
 
@@ -492,7 +517,7 @@ class EndedView(ContractModel):
 
 class MachineView(ContractModel):
     id: str
-    preset_id: str
+    preset_id: str | None = None
     preset_name: str
     index: int
     account: str
@@ -507,6 +532,7 @@ class MachineView(ContractModel):
     idle: IdleView | None = None
     started_at: float | None = None  # Unix timestamp (seconds)
     data_at: float | None = None  # Unix timestamp (seconds)
+    ended_at: float | None = None  # Unix timestamp (seconds)
     spend: SpendView | None = None
     failure: FailureView | None = None
     release_error: str | None = None

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless Chrome UI screenshot sweep (4 tabs x key fixtures) + real ManagerServer live-wiring check.
+"""Headless Chrome UI v2 screenshot sweep (5 tabs x all fixtures) + real ManagerServer live-wiring check.
 
 Usage:
     python3 scripts/gate/ui_shots.py
@@ -30,7 +30,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_T0_MS = 1795420800000  # Matches scripts/gate/ui_fixtures.py:_T0 (2026-11-23T08:00:00Z)
 DESKTOP_WIDTH = 1280
 MOBILE_WIDTH = 375
-ALL_TABS = ("deploy", "accounts", "gateway", "catalog")
+ALL_TABS = ("running", "presets", "accounts", "gateway", "catalog")
 
 
 def _find_colab_python() -> Path | None:
@@ -225,7 +225,10 @@ class _CdpClient:
             if val:
                 return val
             if time.monotonic() >= deadline:
-                raise TimeoutError(f"Timed out waiting for {desc}")
+                raise TimeoutError(
+                    f"Timed out waiting for {desc} "
+                    f"(console_errors={self.console_errors}, page_errors={self.page_errors})"
+                )
             time.sleep(0.05)
 
     def navigate_and_wait_ready(self, url: str, width: int) -> None:
@@ -371,6 +374,7 @@ class _FixtureServer:
         self.fixtures = fixtures
         self.current_name = next(iter(fixtures))
         self.state_requests = 0
+        self.log_requests = 0
         self._httpd: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -402,14 +406,20 @@ class _FixtureServer:
                     data = parent.fixtures[parent.current_name]
                     self._send(200, "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False).encode("utf-8"))
                 elif p.startswith("/api/machines/") and p.endswith("/log"):
-                    payload = {
-                        "lines": [
-                            {"seq": 1, "time": "08:00:01", "src": "local", "tag": "local", "text": "已连接机器并启动代理"},
-                            {"seq": 2, "time": "08:00:05", "src": "agent", "tag": "agent", "text": "READY"},
-                        ],
-                        "next": 3,
-                        "truncated": False,
-                    }
+                    parent.log_requests += 1
+                    q = urlsplit(self.path).query
+                    after = 0
+                    for part in q.split("&"):
+                        if part.startswith("after="):
+                            after = int(part.split("=", 1)[1] or "0")
+                    all_lines = [
+                        {"seq": 1, "time": "08:00:01", "src": "local", "tag": "local", "text": "已连接机器并启动代理"},
+                        {"seq": 2, "time": "08:00:05", "src": "agent", "tag": "agent", "text": "READY"},
+                        {"seq": 3, "time": "08:00:09", "src": "engine", "tag": "engine", "text": "engine warmup ok"},
+                        {"seq": 4, "time": "08:00:12", "src": "gateway", "tag": "gateway", "text": "route published"},
+                    ]
+                    lines = [ln for ln in all_lines if ln["seq"] > after]
+                    payload = {"lines": lines, "next": 5, "truncated": False}
                     self._send(200, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
                 else:
                     self._send(404, "application/json; charset=utf-8", b'{"error":{"code":"not_found","message":"not found"}}')
@@ -422,7 +432,10 @@ class _FixtureServer:
                 if p == "/api/presets/check":
                     state = parent.fixtures[parent.current_name]
                     presets = state.get("presets") or []
-                    matched = next((pr for pr in presets if pr.get("name") == body.get("name")), None)
+                    src_id = body.get("source_preset_id")
+                    matched = next((pr for pr in presets if src_id and pr.get("id") == src_id), None)
+                    if matched is None:
+                        matched = next((pr for pr in presets if pr.get("name") == body.get("name")), None)
                     fit = (matched or (presets[-1] if presets else {})).get("fit") or {
                         "ok": True,
                         "reasons": [],
@@ -459,20 +472,20 @@ _DOM_HEALTH_JS = """(() => {
   for (const a of document.querySelectorAll('#todo a[href^="#"]')) {
     if (a.hidden) continue;
     const id = a.getAttribute("href").slice(1);
+    // Machine anchors (#m-*) may reside in the opposite active/history sub-tab and are verified via click navigation.
+    if (id.startsWith("m-")) continue;
     if (!document.getElementById(id)) brokenAnchors.push(id);
   }
-  const barMisalign = [];
-  for (const meters of document.querySelectorAll(".meters")) {
-    if (meters.offsetParent === null) continue;
-    const rects = [...meters.querySelectorAll(".bar")].map((b) => b.getBoundingClientRect());
-    for (let i = 1; i < rects.length; i++) {
-      if (Math.abs(rects[i].left - rects[0].left) > 0.5 || Math.abs(rects[i].right - rects[0].right) > 0.5) {
-        barMisalign.push({ i, dl: rects[i].left - rects[0].left, dr: rects[i].right - rects[0].right });
-      }
+  const visibleViews = [...document.querySelectorAll("section.view")].filter((v) => !v.hidden).map((v) => v.dataset.view);
+  const clippedTables = [];
+  if (window.innerWidth >= 1200) {
+    for (const w of document.querySelectorAll(".tbl-wrap")) {
+      if (w.offsetParent === null) continue;
+      const diff = w.scrollWidth - w.clientWidth;
+      if (diff > 1) clippedTables.push({ view: w.closest("section.view")?.dataset.view || "", diff });
     }
   }
-  const visibleViews = [...document.querySelectorAll("section.view")].filter((v) => !v.hidden).map((v) => v.dataset.view);
-  return { hiddenLeaks, overflowX, brokenAnchors, barMisalign, visibleViews };
+  return { hiddenLeaks, overflowX, brokenAnchors, visibleViews, clippedTables };
 })()"""
 
 _NAV_SHIFT_CHECK_JS = """(() => {
@@ -499,60 +512,39 @@ _NAV_SHIFT_CHECK_JS = """(() => {
   return shifts;
 })()"""
 
-_PRESET_SWITCH_SHIFT_JS = """(() => {
-  const btns = [...document.querySelectorAll('.plist-btn')];
-  if (btns.length < 2) return [];
-  const base = btns.map((b) => b.getBoundingClientRect());
+_SUB_SHIFT_CHECK_JS = """(() => {
+  const seg = document.querySelector(".seg");
+  if (!seg || seg.offsetParent === null) return [];
+  const r0 = seg.getBoundingClientRect();
   const shifts = [];
-  for (let round = 0; round < 3; round++) {
-    for (const btn of btns) {
-      btn.click();
-      btns.forEach((b, idx) => {
-        const r = b.getBoundingClientRect();
-        if (Math.abs(r.left - base[idx].left) > 0.5 || Math.abs(r.top - base[idx].top) > 0.5 || Math.abs(r.height - base[idx].height) > 0.5) {
-          shifts.push({ ctrl: "plist-item", round, idx, dx: r.left - base[idx].left, dy: r.top - base[idx].top, dh: r.height - base[idx].height });
-        }
-      });
+  const bAct = document.querySelector('[data-slot="sub-btn-active"]');
+  const bHis = document.querySelector('[data-slot="sub-btn-history"]');
+  for (let i = 0; i < 3; i++) {
+    bHis.click();
+    const r1 = seg.getBoundingClientRect();
+    if (Math.abs(r1.left - r0.left) > 0.5 || Math.abs(r1.top - r0.top) > 0.5 || Math.abs(r1.width - r0.width) > 0.5) {
+      shifts.push({ ctrl: "seg-history", i, dx: r1.left - r0.left, dy: r1.top - r0.top, dw: r1.width - r0.width });
+    }
+    bAct.click();
+    const r2 = seg.getBoundingClientRect();
+    if (Math.abs(r2.left - r0.left) > 0.5 || Math.abs(r2.top - r0.top) > 0.5 || Math.abs(r2.width - r0.width) > 0.5) {
+      shifts.push({ ctrl: "seg-active", i, dx: r2.left - r0.left, dy: r2.top - r0.top, dw: r2.width - r0.width });
     }
   }
   return shifts;
 })()"""
 
-_EDITOR_SHIFT_CHECK_JS = """(() => {
+_MODAL_SHIFT_CHECK_JS = """(() => {
   const shifts = [];
-  const form = document.getElementById("preset-editor");
-  const gpuRadios = [...form.querySelectorAll('.machine-edit:first-child input[type="radio"]:not(:disabled)')];
-  const meters0 = form.querySelector('[data-slot="em-meters"]').getBoundingClientRect();
-  if (gpuRadios.length >= 2) {
-    for (let i = 0; i < 3; i++) {
-      gpuRadios[1].click();
-      gpuRadios[0].click();
-      const r = form.querySelector('[data-slot="em-meters"]').getBoundingClientRect();
-      if (Math.abs(r.top - meters0.top) > 0.5 || Math.abs(r.left - meters0.left) > 0.5) {
-        shifts.push({ ctrl: "gpu-radio", iter: i, dx: r.left - meters0.left, dy: r.top - meters0.top });
-      }
-    }
-  }
-  const idleRadios = [...form.querySelectorAll('input[name="editor-idle"]')];
-  const act0 = form.querySelector(".actions").getBoundingClientRect();
+  const form = document.getElementById("deploy-modal-form");
+  const idleRadios = [...form.querySelectorAll('input[name="dm-idle"]')];
+  const foot0 = form.querySelector(".modal-foot").getBoundingClientRect();
   for (let i = 0; i < 3; i++) {
     idleRadios[0].click();
     idleRadios[2].click();
-    const r = form.querySelector(".actions").getBoundingClientRect();
-    if (Math.abs(r.top - act0.top) > 0.5 || Math.abs(r.left - act0.left) > 0.5) {
-      shifts.push({ ctrl: "idle-radio", iter: i, dx: r.left - act0.left, dy: r.top - act0.top });
-    }
-  }
-  const cbs = [...form.querySelectorAll('.machine-edit:first-child input[type="checkbox"]')];
-  if (cbs.length >= 1) {
-    const m0 = form.querySelector('[data-slot="em-meters"]').getBoundingClientRect();
-    for (let i = 0; i < 3; i++) {
-      cbs[0].click();
-      cbs[0].click();
-      const r = form.querySelector('[data-slot="em-meters"]').getBoundingClientRect();
-      if (Math.abs(r.top - m0.top) > 0.5 || Math.abs(r.left - m0.left) > 0.5) {
-        shifts.push({ ctrl: "model-cb", iter: i, dx: r.left - m0.left, dy: r.top - m0.top });
-      }
+    const r = form.querySelector(".modal-foot").getBoundingClientRect();
+    if (Math.abs(r.top - foot0.top) > 0.5 || Math.abs(r.left - foot0.left) > 0.5) {
+      shifts.push({ ctrl: "dm-idle", i, dx: r.left - foot0.left, dy: r.top - foot0.top });
     }
   }
   return shifts;
@@ -570,10 +562,10 @@ def _assert_health(label: str, health: dict[str, Any], console_errors: list[str]
         raise AssertionError(f"[{label}] horizontal overflow: {health['overflowX']}px")
     if health["brokenAnchors"]:
         raise AssertionError(f"[{label}] broken #todo anchors: {health['brokenAnchors']}")
-    if health["barMisalign"]:
-        raise AssertionError(f"[{label}] meter bar misalignment: {health['barMisalign']}")
     if len(health["visibleViews"]) != 1:
         raise AssertionError(f"[{label}] expected exactly 1 visible tab view, got {health['visibleViews']}")
+    if health.get("clippedTables"):
+        raise AssertionError(f"[{label}] desktop .tbl-wrap horizontal clipping: {health['clippedTables']}")
 
 
 def _capture_shot(
@@ -602,7 +594,6 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
     base = f"http://127.0.0.1:{port}"
     records: list[dict[str, Any]] = []
 
-    # Freeze Date.now() to fixture _T0 so countdowns & elapsed durations are deterministic.
     clock_script = cdp.call(
         "Page.addScriptToEvaluateOnNewDocument",
         {"source": f"window.__nowMs = {FIXTURE_T0_MS}; Date.now = () => window.__nowMs;"},
@@ -610,152 +601,140 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
     script_id = clock_script["identifier"]
 
     try:
-        # 1. Sweep all 15 fixtures on unified `deploy` tab + dedicated tab shots for key states.
         for name in sorted(fixtures):
             srv.current_name = name
-            cdp.navigate_and_wait_ready(f"{base}/?fixture={name}#tab=deploy", DESKTOP_WIDTH)
-            # For active log phases, wait for auto-open log fetch before capturing screenshot so logs are visible.
-            if name in ("alloc", "deploy", "failed", "image_deploy", "low"):
-                cdp.wait_until(
-                    'Boolean(document.querySelector(\'details[data-slot="log-details"][open] [data-slot="log-pre"]\')?.textContent.includes("已连接机器并启动代理"))',
-                    desc=f"[{name}] auto-open log populated",
-                )
+            cdp.navigate_and_wait_ready(f"{base}/?fixture={name}#tab=running", DESKTOP_WIDTH)
             _capture_shot(cdp, out_dir, name, DESKTOP_WIDTH, records)
 
             if name == "empty":
                 onboard_vis = cdp.eval_js('!document.querySelector(\'[data-slot="onboarding-card"]\').hidden')
                 if not onboard_vis:
                     raise AssertionError("[empty] onboarding 3-step guide should be visible")
+                if not cdp.eval_js('document.querySelector(\'[data-slot="btn-open-deploy"]\').disabled'):
+                    raise AssertionError("[empty] + 部署设备 must be disabled with 0 accounts")
 
             elif name == "alloc":
-                if not cdp.eval_js('document.querySelector(\'#m-p1-m1 details[data-slot="log-details"]\').open'):
-                    raise AssertionError("[alloc] allocating machine log must auto-open")
+                cdp.eval_js('document.querySelector(\'#m-p1-m1 [data-action="open-machine-log"]\').click()')
+                cdp.wait_until(
+                    '!document.getElementById("log-drawer").hidden && document.querySelector(\'[data-slot="dr-log-pre"]\').textContent.includes("已连接机器并启动代理")',
+                    desc="[alloc] right drawer opened and fetched log",
+                )
+                _capture_shot(cdp, out_dir, "alloc-drawer", DESKTOP_WIDTH, records)
 
             elif name == "deploy":
-                if not cdp.eval_js('document.querySelector(\'#m-p1-m1 details[data-slot="log-details"]\').open'):
-                    raise AssertionError("[deploy] deploying machine log must auto-open")
-                # User manually collapses log drawer -> must stay collapsed across next 2s /api/state poll.
-                cdp.eval_js('document.querySelector(\'#m-p1-m1 details[data-slot="log-details"] summary\').click()')
+                cdp.eval_js('document.querySelector(\'#m-p1-m1 [data-action="open-machine-log"]\').click()')
                 cdp.wait_until(
-                    '!document.querySelector(\'#m-p1-m1 details[data-slot="log-details"]\').open',
-                    desc="[deploy] log manually collapsed",
+                    '!document.getElementById("log-drawer").hidden && document.querySelector(\'[data-slot="dr-log-pre"]\').textContent.includes("engine warmup ok")',
+                    desc="[deploy] drawer populated with multi-source logs",
                 )
-                req_before = srv.state_requests
-                deadline = time.monotonic() + 5.0
-                while srv.state_requests <= req_before:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("Timed out waiting for 2s /api/state poll after manual log collapse")
-                    time.sleep(0.05)
-                cdp.wait_until("true", desc="flush frame after poll")
-                if cdp.eval_js('document.querySelector(\'#m-p1-m1 details[data-slot="log-details"]\').open'):
-                    raise AssertionError("[deploy] manually collapsed log drawer was forcibly reopened on 2s poll")
+                # Source filter must filter purely client-side with zero extra /log requests.
+                log_reqs_before = srv.log_requests
+                cdp.eval_js('document.querySelector(\'#log-drawer [data-action="filter-log"][data-src="engine"]\').click()')
+                eng_txt = cdp.eval_js('document.querySelector(\'[data-slot="dr-log-pre"]\').textContent')
+                if "engine warmup ok" not in eng_txt or "已连接机器并启动代理" in eng_txt:
+                    raise AssertionError(f"[deploy] engine source filter broken: {eng_txt!r}")
+                if srv.log_requests != log_reqs_before:
+                    raise AssertionError("[deploy] log source filter should not issue extra /log HTTP requests")
+                cdp.eval_js('document.querySelector(\'#log-drawer [data-action="filter-log"][data-src="all"]\').click()')
+                dep_idle_note = cdp.eval_js('document.querySelector(\'[data-slot="dr-idle-note"]\').textContent')
+                if "正在释放" in dep_idle_note or "部署完成后启用空闲自动释放" not in dep_idle_note:
+                    raise AssertionError(f"[deploy] drawer idle note wrong for deploying phase: {dep_idle_note!r}")
+                _capture_shot(cdp, out_dir, "deploy-drawer", DESKTOP_WIDTH, records)
 
             elif name == "failed":
-                open_states = cdp.eval_js(
-                    """({
-                      m1: document.querySelector('#m-p1-m1 details[data-slot="log-details"]').open,
-                      m2: document.querySelector('#m-p1-m2 details[data-slot="log-details"]').open,
-                      m3: document.querySelector('#m-p2-m1 details[data-slot="log-details"]').open,
-                    })"""
+                counts = cdp.eval_js(
+                    '({ active: document.querySelector(\'[data-slot="cnt-active"]\').textContent, history: document.querySelector(\'[data-slot="cnt-history"]\').textContent })'
                 )
-                if not (open_states["m1"] and open_states["m2"] and not open_states["m3"]):
-                    raise AssertionError(f"[failed] unexpected log auto-open states: {open_states}")
+                if counts != {"active": "2", "history": "1"}:
+                    raise AssertionError(f"[failed] expected active=2 history=1, got {counts}")
+                # Click #todo anchor pointing to terminal alloc_failed machine p2-m1 -> auto-switches to history + opens drawer.
+                cdp.eval_js('document.querySelector(\'#todo a[href="#m-p2-m1"]\').click()')
+                cdp.wait_until(
+                    'document.querySelector(\'[data-slot="sub-btn-history"]\').classList.contains("is-active") && Boolean(document.getElementById("m-p2-m1")) && !document.getElementById("log-drawer").hidden && document.getElementById("log-drawer").dataset.machineId === "p2-m1"',
+                    desc="[failed] #todo jump switched to history and opened drawer for p2-m1",
+                )
+                _capture_shot(cdp, out_dir, "failed-history-drawer", DESKTOP_WIDTH, records)
 
             elif name == "run":
-                # Verify exactly 4 left navigation tabs (deploy / accounts / gateway / catalog).
                 tab_ids = cdp.eval_js('[...document.querySelectorAll(".nav-item[data-tab]")].map((b) => b.dataset.tab)')
                 if tuple(tab_ids) != ALL_TABS:
-                    raise AssertionError(f"[run] expected 4 tabs {ALL_TABS}, got {tab_ids}")
-                # Verify unified deploy page shows presets + machines simultaneously and drops mini routes card.
-                unified_ok = cdp.eval_js(
-                    """(!document.getElementById("deploy").hidden
-                        && document.querySelectorAll('#deploy .plist-item').length >= 2
-                        && document.querySelectorAll('#deploy .machine').length >= 1
-                        && !document.querySelector('[data-slot="overview-routes-card"]'))"""
-                )
-                if not unified_ok:
-                    raise AssertionError("[run] deploy page must render presets + machines together without duplicate mini routes")
-                if cdp.eval_js('document.querySelector(\'#m-p1-m1 details[data-slot="log-details"]\').open'):
-                    raise AssertionError("[run] initially running machine log must remain collapsed until user opens it")
+                    raise AssertionError(f"[run] expected 5 tabs {ALL_TABS}, got {tab_ids}")
+                run_txt = cdp.eval_js('document.getElementById("running").textContent')
+                for expected in ("日常对话", "生图测试（临时微调）", "剩 13.6/96G", "18% · 12核", "26.5% · 12核"):
+                    if expected not in run_txt:
+                        raise AssertionError(f"[run] missing expected UI v2 table text {expected!r}")
 
-                # Verify 3x tab-switch zero layout shift on desktop across 4 tabs.
                 nav_shifts = cdp.eval_js(_NAV_SHIFT_CHECK_JS)
                 if nav_shifts:
                     raise AssertionError(f"[run] desktop nav tab-switch shifts: {nav_shifts}")
+                sub_shifts = cdp.eval_js(_SUB_SHIFT_CHECK_JS)
+                if sub_shifts:
+                    raise AssertionError(f"[run] active/history segmented switch shifts: {sub_shifts}")
 
-                # Verify 3x preset selection zero-shift & 2s poll stability on unified deploy tab.
-                p_shifts = cdp.eval_js(_PRESET_SWITCH_SHIFT_JS)
-                if p_shifts:
-                    raise AssertionError(f"[run] preset selection shifts: {p_shifts}")
-                cdp.eval_js('document.querySelectorAll(".plist-btn")[1].click()')
-                sel_before = cdp.eval_js('document.querySelector(\'[data-slot="pd-name"]\').textContent')
+                # Open right drawer on p1-m1 -> verify 2s poll stability preserves drawer & tab.
+                cdp.eval_js('document.querySelector("#m-p1-m1").click()')
+                cdp.wait_until(
+                    '!document.getElementById("log-drawer").hidden && document.querySelector(\'[data-slot="dr-log-pre"]\').textContent.includes("已连接机器并启动代理")',
+                    desc="[run] drawer opened on row click",
+                )
+                _capture_shot(cdp, out_dir, "run-drawer", DESKTOP_WIDTH, records)
                 req_before = srv.state_requests
                 deadline = time.monotonic() + 5.0
                 while srv.state_requests <= req_before:
                     if time.monotonic() >= deadline:
-                        raise TimeoutError("Timed out waiting for 2s /api/state poll on deploy tab")
+                        raise TimeoutError("Timed out waiting for 2s /api/state poll on running tab")
                     time.sleep(0.05)
                 cdp.wait_until("true", desc="flush frame after poll")
-                if cdp.eval_js('document.getElementById("deploy").hidden') or cdp.eval_js("location.hash") != "#tab=deploy":
-                    raise AssertionError("[run] active deploy tab reset after 2s /api/state poll")
-                sel_after = cdp.eval_js('document.querySelector(\'[data-slot="pd-name"]\').textContent')
-                if sel_after != sel_before:
-                    raise AssertionError(f"[run] preset selection reset across poll: {sel_before!r} -> {sel_after!r}")
-                cdp.eval_js('document.querySelector(".plist-btn").click()')
+                if document_check := cdp.eval_js(
+                    'document.getElementById("running").hidden || document.getElementById("log-drawer").hidden || document.getElementById("log-drawer").dataset.machineId !== "p1-m1"'
+                ):
+                    raise AssertionError(f"[run] 2s poll disrupted running tab or open drawer: {document_check}")
+                cdp.eval_js('document.querySelector(\'[data-action="close-drawer"]\').click()')
 
-                # Capture remaining 3 tabs (`accounts`, `gateway`, `catalog`).
-                for tab in ("accounts", "gateway", "catalog"):
+                for tab in ("presets", "accounts", "gateway", "catalog"):
                     cdp.select_tab(tab)
                     _capture_shot(cdp, out_dir, f"run-{tab}", DESKTOP_WIDTH, records)
 
-                # Legacy hash compatibility: #tab=overview and #tab=presets map to #tab=deploy.
-                for legacy_hash in ("#tab=overview", "#tab=presets"):
+                # Legacy hash compatibility (NB-2): #tab=deploy & #tab=overview -> running; #tab=presets -> presets.
+                for legacy_hash, expect_tab in (("#tab=deploy", "running"), ("#tab=overview", "running"), ("#tab=presets", "presets")):
                     cdp.navigate_and_wait_ready(f"{base}/?fixture=run&legacy={legacy_hash[5:]}{legacy_hash}", DESKTOP_WIDTH)
-                    if cdp.eval_js('document.getElementById("deploy").hidden') or cdp.eval_js("location.hash") != "#tab=deploy":
-                        raise AssertionError(f"[run] legacy hash {legacy_hash} did not map cleanly to #tab=deploy")
+                    ok = cdp.eval_js(f'!document.getElementById({json.dumps(expect_tab)}).hidden && location.hash === "#tab={expect_tab}"')
+                    if not ok:
+                        raise AssertionError(f"[run] legacy hash {legacy_hash} did not map cleanly to #tab={expect_tab}")
 
-                # Mobile 375px check: zero horizontal overflow + 3x tab-switch zero shift.
-                cdp.navigate_and_wait_ready(f"{base}/?fixture=run&mobile=1#tab=deploy", MOBILE_WIDTH)
+                # Mobile 375px check: zero overflow + zero nav shift.
+                cdp.navigate_and_wait_ready(f"{base}/?fixture=run&mobile=1#tab=running", MOBILE_WIDTH)
                 mob_nav_shifts = cdp.eval_js(_NAV_SHIFT_CHECK_JS)
                 if mob_nav_shifts:
-                    raise AssertionError(f"[run-mobile] mobile nav tab-switch shifts: {mob_nav_shifts}")
+                    raise AssertionError(f"[run-mobile] mobile nav shifts: {mob_nav_shifts}")
                 _capture_shot(cdp, out_dir, "run-mobile", MOBILE_WIDTH, records)
                 cdp.select_tab("accounts")
                 _capture_shot(cdp, out_dir, "run-mobile-accounts", MOBILE_WIDTH, records)
 
             elif name == "refuse":
+                cdp.select_tab("presets")
+                presets_txt = cdp.eval_js('document.getElementById("presets").textContent')
+                if "超限演示" not in presets_txt or "放不下" not in presets_txt:
+                    raise AssertionError("[refuse] presets table missing refused preset badge")
+                _capture_shot(cdp, out_dir, "refuse-presets", DESKTOP_WIDTH, records)
+
                 cdp.eval_js(
                     """(() => {
-                      const items = [...document.querySelectorAll('#presets .plist-item')];
-                      const target = items.find((p) => p.textContent.includes('超限演示')) || items[items.length - 1];
-                      target.querySelector('.plist-btn').click();
+                      const rows = [...document.querySelectorAll('#presets-table tbody tr.preset-row')];
+                      const target = rows.find((r) => r.textContent.includes('超限演示')) || rows[rows.length - 1];
+                      target.querySelector('[data-action="deploy-preset"]').click();
                     })()"""
                 )
                 cdp.wait_until(
-                    'document.querySelector(\'[data-slot="pd-name"]\').textContent.includes("超限演示")',
-                    desc="refuse preset selected in split detail",
+                    '!document.getElementById("deploy-modal").hidden && document.querySelectorAll("#deploy-modal .verdict-no").length > 0 && document.querySelector(\'[data-slot="dm-submit"]\').disabled',
+                    desc="[refuse] deploy modal shows backend refusal and disables submit",
                 )
-                _capture_shot(cdp, out_dir, "refuse-detail", DESKTOP_WIDTH, records)
-
-                cdp.eval_js('document.querySelector(\'[data-slot="preset-detail"] [data-action="edit-preset"]\').click()')
-                cdp.wait_until(
-                    '(!document.getElementById("preset-editor").hidden) && document.querySelectorAll("#preset-editor .verdict-no").length > 0',
-                    desc="refuse preset editor populated",
-                )
-                shifts = cdp.eval_js(_EDITOR_SHIFT_CHECK_JS)
+                shifts = cdp.eval_js(_MODAL_SHIFT_CHECK_JS)
                 if shifts:
-                    raise AssertionError(f"refuse-editor layout shifts detected: {shifts}")
-                _capture_shot(cdp, out_dir, "refuse-editor", DESKTOP_WIDTH, records)
+                    raise AssertionError(f"[refuse] deploy modal layout shifts: {shifts}")
+                _capture_shot(cdp, out_dir, "refuse-modal", DESKTOP_WIDTH, records)
 
             elif name == "low":
-                low_open = cdp.eval_js(
-                    """({
-                      runM: document.querySelector('#m-p1-m1 details[data-slot="log-details"]').open,
-                      relM: document.querySelector('#m-p2-m1 details[data-slot="log-details"]').open,
-                    })"""
-                )
-                if low_open["runM"] or not low_open["relM"]:
-                    raise AssertionError(f"[low] releasing machine must auto-open log while running stays closed: {low_open}")
                 cdp.select_tab("accounts")
                 _capture_shot(cdp, out_dir, "low-accounts", DESKTOP_WIDTH, records)
 
@@ -768,42 +747,47 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
                 _capture_shot(cdp, out_dir, "catalog-tab", DESKTOP_WIDTH, records)
 
             elif name == "image_deploy":
-                if not cdp.eval_js('document.querySelector(\'#m-p-img-m1 details[data-slot="log-details"]\').open'):
-                    raise AssertionError("[image_deploy] deploying ComfyUI machine log must auto-open")
-                steps_txt = cdp.eval_js('document.querySelector(\'[data-slot="steps-list"]\').textContent')
+                cdp.eval_js('document.querySelector(\'#m-p-img-m1 [data-action="open-machine-log"]\').click()')
+                cdp.wait_until(
+                    '!document.getElementById("log-drawer").hidden && document.querySelector(\'[data-slot="dr-steps"]\').textContent.includes("转换中 168/297 张量")',
+                    desc="[image_deploy] ComfyUI steps in right drawer",
+                )
+                steps_txt = cdp.eval_js('document.querySelector(\'[data-slot="dr-steps"]\').textContent')
                 for expected in ("安装 ComfyUI", "下载", "转换", "启动", "冒烟测试", "转换中 168/297 张量"):
                     if expected not in steps_txt:
-                        raise AssertionError(f"[image_deploy] missing ComfyUI step text {expected!r} in {steps_txt!r}")
+                        raise AssertionError(f"[image_deploy] missing ComfyUI step {expected!r}")
+                tbl_clip = cdp.eval_js('(() => { const w = document.querySelector("#running .tbl-wrap"); return w ? w.scrollWidth - w.clientWidth : 0; })()')
+                if tbl_clip > 1:
+                    raise AssertionError(f"[image_deploy] running table clipped by {tbl_clip}px when drawer is open")
+                _capture_shot(cdp, out_dir, "image_deploy-drawer", DESKTOP_WIDTH, records)
 
             elif name == "image_run":
-                dep_txt = cdp.eval_js('document.getElementById("deploy").textContent')
-                for expected in ("计算后端 cuda", "已出图 4 张", "计算后端 triton（慢路径）", "已出图 1 张", "未在服务超时自动释放"):
-                    if expected not in dep_txt:
-                        raise AssertionError(f"[image_run] deploy page missing {expected!r}")
+                act_txt = cdp.eval_js('document.getElementById("running").textContent')
+                for expected in ("计算后端 cuda", "已出图 4 张", "24.5% · 12核"):
+                    if expected not in act_txt:
+                        raise AssertionError(f"[image_run] active table missing {expected!r}")
+                cdp.eval_js('document.querySelector(\'[data-slot="sub-btn-history"]\').click()')
+                cdp.wait_until('Boolean(document.getElementById("m-p-img-m2"))', desc="[image_run] history row rendered")
+                hist_txt = cdp.eval_js('document.getElementById("running").textContent')
+                for expected in ("计算后端 triton（慢路径）", "已出图 1 张", "未在服务超时自动释放"):
+                    if expected not in hist_txt:
+                        raise AssertionError(f"[image_run] history table missing {expected!r}")
                 non_cuda_warn = cdp.eval_js(
-                    """(() => {
-                      const tags = [...document.querySelectorAll('[data-slot="inst-backend"]')];
-                      return tags.some((t) => !t.hidden && t.textContent.includes("triton（慢路径）") && t.classList.contains("tag-warn"));
-                    })()"""
+                    'document.querySelector(\'#m-p-img-m2 [data-slot="mrm-backend"]\').classList.contains("tag-warn")'
                 )
                 if not non_cuda_warn:
-                    raise AssertionError("[image_run] non-cuda compute_backend must render with tag-warn")
+                    raise AssertionError("[image_run] non-cuda compute_backend must carry tag-warn")
+                _capture_shot(cdp, out_dir, "image_run-history", DESKTOP_WIDTH, records)
 
                 cdp.select_tab("gateway")
                 img_test_ready = cdp.eval_js(
-                    """(() => {
-                      const btn = document.querySelector('tr[data-served-name="qwen-image-2.1"] [data-action="test-route"]');
-                      return Boolean(btn) && !btn.hidden && !btn.disabled;
-                    })()"""
+                    '(() => { const b = document.querySelector(\'tr[data-served-name="qwen-image-2.1"] [data-action="test-route"]\'); return Boolean(b) && !b.hidden && !b.disabled; })()'
                 )
                 if not img_test_ready:
-                    raise AssertionError("[image_run-gateway] available /image route must show enabled 测试 button")
-                gw_txt = cdp.eval_js('document.getElementById("gateway").textContent')
-                if "/image/<模型名>/ws" not in gw_txt:
-                    raise AssertionError("[image_run-gateway] missing API-client-only /image/<模型名>/ws guidance")
-                comfy_links = cdp.eval_js(
-                    """[...document.querySelectorAll('#gateway a[href]')].filter((a) => !a.hidden).map((a) => a.href)"""
-                )
+                    raise AssertionError("[image_run-gateway] /image route must show enabled 测试 button")
+                if "/image/<模型名>/ws" not in cdp.eval_js('document.getElementById("gateway").textContent'):
+                    raise AssertionError("[image_run-gateway] missing API-client-only /image/<模型名>/ws note")
+                comfy_links = cdp.eval_js('[...document.querySelectorAll("#gateway a[href]")].filter((a) => !a.hidden).map((a) => a.href)')
                 if comfy_links:
                     raise AssertionError(f"[image_run-gateway] Decision #12 forbids browser ComfyUI links: {comfy_links}")
                 _capture_shot(cdp, out_dir, "image_run-gateway", DESKTOP_WIDTH, records)
@@ -815,28 +799,44 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
                         raise AssertionError(f"[image_run-catalog] missing {expected!r}")
                 _capture_shot(cdp, out_dir, "image_run-catalog", DESKTOP_WIDTH, records)
 
-                cdp.navigate_and_wait_ready(f"{base}/?fixture=image_run&mobile=1#tab=deploy", MOBILE_WIDTH)
-                mob_shifts = cdp.eval_js(_NAV_SHIFT_CHECK_JS)
-                if mob_shifts:
+                cdp.navigate_and_wait_ready(f"{base}/?fixture=image_run&mobile=1#tab=running", MOBILE_WIDTH)
+                if mob_shifts := cdp.eval_js(_NAV_SHIFT_CHECK_JS):
                     raise AssertionError(f"[image_run-mobile] mobile nav shifts: {mob_shifts}")
                 _capture_shot(cdp, out_dir, "image_run-mobile", MOBILE_WIDTH, records)
 
             elif name == "ended":
-                # Verify NB-1: ended machine duration stays frozen at (data_at - started_at) even as Date.now() advances across polls.
-                elapsed_before = cdp.eval_js('document.querySelector(\'[data-slot="meta-elapsed"]\').textContent')
-                if "1 小时 41 分" not in elapsed_before:
-                    raise AssertionError(f"[ended] unexpected frozen duration: {elapsed_before!r}")
+                cdp.eval_js('document.querySelector(\'[data-slot="sub-btn-history"]\').click()')
+                cdp.wait_until(
+                    'Boolean(document.getElementById("m-p1-m1")) && Boolean(document.getElementById("m-adhoc-m1-nodata"))',
+                    desc="[ended] both history rows rendered",
+                )
+                # NB-1: Both ended rows (including data_at=null with ended_at set) must freeze duration across advancing clock + 2s poll.
+                dur_before = cdp.eval_js(
+                    """({
+                      m1: document.querySelector('#m-p1-m1 [data-slot="mr-sub"]').textContent,
+                      m2: document.querySelector('#m-adhoc-m1-nodata [data-slot="mr-sub"]').textContent,
+                    })"""
+                )
+                if "1 小时 41 分" not in dur_before["m1"] or "5 分 0 秒" not in dur_before["m2"]:
+                    raise AssertionError(f"[ended] unexpected initial frozen durations: {dur_before}")
+                _capture_shot(cdp, out_dir, "ended-history", DESKTOP_WIDTH, records)
+
                 req_before = srv.state_requests
                 cdp.eval_js(f"window.__nowMs = {FIXTURE_T0_MS + 600_000};")
                 deadline = time.monotonic() + 5.0
                 while srv.state_requests <= req_before:
                     if time.monotonic() >= deadline:
-                        raise TimeoutError("Timed out waiting for next 2s /api/state poll in ended NB-1 check")
+                        raise TimeoutError("Timed out waiting for 2s /api/state poll in ended NB-1 check")
                     time.sleep(0.05)
                 cdp.wait_until("true", desc="flush frame")
-                elapsed_after = cdp.eval_js('document.querySelector(\'[data-slot="meta-elapsed"]\').textContent')
-                if elapsed_after != elapsed_before:
-                    raise AssertionError(f"[ended] NB-1 regression: elapsed ticked from {elapsed_before!r} to {elapsed_after!r}")
+                dur_after = cdp.eval_js(
+                    """({
+                      m1: document.querySelector('#m-p1-m1 [data-slot="mr-sub"]').textContent,
+                      m2: document.querySelector('#m-adhoc-m1-nodata [data-slot="mr-sub"]').textContent,
+                    })"""
+                )
+                if dur_after != dur_before:
+                    raise AssertionError(f"[ended] NB-1 regression: duration ticked {dur_before} -> {dur_after}")
     finally:
         cdp.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": script_id})
         srv.stop()
@@ -1058,6 +1058,8 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
                 "ram_total_gib": 180.0,
                 "disk_used_gib": 42.0,
                 "disk_total_gib": 235.0,
+                "cpu_percent": 19.5,
+                "cpu_cores": 12,
                 "at": time.time(),
             },
             idle={"minutes": 30, "idle_seconds": 120.0, "since": time.time() - 120.0, "kind": "idle"},
@@ -1088,7 +1090,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
     deploy.stop_machine(mid_end, reason="not_serving", async_run=False)
     presets.delete(pid_end, is_busy_fn=deploy.has_non_terminal_for_preset)
 
-    # Seed ComfyUI image machine initially in `deploying` phase (to test auto-open logs + stay-open transition to `running`).
+    # Seed ComfyUI image machine ready with eager backend, images_done=3, CPU telemetry, and multi-source logs.
     pid_img = presets.create(
         PresetDraft.model_validate(
             {
@@ -1110,39 +1112,46 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         VmStatus(
             deployment_id=rec_img.deployment_id,
             updated_at=time.time(),
-            phase="deploying",
+            phase="ready",
             steps=(
                 {"key": "install:comfyui", "state": "done", "progress": None},
-                {"key": "download:qwen-image-2.1-uc", "state": "current", "progress": "已完成 4/7 份"},
+                {"key": "download:qwen-image-2.1-uc", "state": "done", "progress": None},
+                {"key": "convert:qwen-image-2.1-uc", "state": "done", "progress": None},
+                {"key": "start:qwen-image-2.1-uc", "state": "done", "progress": None},
+                {"key": "smoke:qwen-image-2.1-uc", "state": "done", "progress": None},
             ),
             instances=(
                 {
                     "entry_id": "qwen-image-2.1-uc",
                     "port": 8188,
-                    "state": "downloading",
+                    "state": "ready",
                     "error": None,
                     "busy": False,
-                    "activity": None,
-                    "view": None,
+                    "activity": "生成中 0 | 排队 0 | 已出图 3",
+                    "view": {"compute_backend": "eager", "images_done": 3},
                 },
             ),
             resources={
-                "vram_used_gib": 0.0,
+                "vram_used_gib": 58.6,
                 "vram_total_gib": 96.0,
-                "ram_used_gib": 14.0,
+                "ram_used_gib": 30.0,
                 "ram_total_gib": 180.0,
-                "disk_used_gib": 36.0,
+                "disk_used_gib": 64.0,
                 "disk_total_gib": 235.0,
+                "cpu_percent": 31.0,
+                "cpu_cores": 12,
                 "at": time.time(),
             },
-            idle={"minutes": 30, "idle_seconds": None, "since": None, "kind": None},
+            idle={"minutes": 30, "idle_seconds": 60.0, "since": time.time() - 60.0, "kind": "serving_idle"},
             error=None,
             deterministic=False,
             release_reason=None,
             release_error=None,
         ),
     )
+    deploy.append_log(mid_img, LogSource.local, "local", "本机建立隧道完成")
     deploy.append_log(mid_img, LogSource.agent, "agent", "实时生图部署日志行 1")
+    deploy.append_log(mid_img, LogSource.engine, "engine", "ComfyUI eager backend ready")
 
     srv = ManagerServer(app, host="127.0.0.1", port=0)
     srv.start()
@@ -1150,100 +1159,45 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         url = f"http://127.0.0.1:{srv.bound_port}/"
         cdp.navigate_and_wait_ready(url, DESKTOP_WIDTH)
 
-        # 1. Initial hydration on unified `deploy` tab: presets + machines + auto-open deploying log + not_serving + no machine rate
+        # 1. Initial hydration on 5-tab `running` page: active/history split, CPU 4-pack, eager backend & unmanaged
         health = cdp.eval_js(_DOM_HEALTH_JS)
         _assert_health("live-init", health, cdp.console_errors, cdp.page_errors)
-        has_um = cdp.eval_js('!document.getElementById("unmanaged").hidden && document.querySelectorAll(".unmanaged-row").length === 1')
-        if not has_um:
-            raise AssertionError("live-init: unmanaged row not rendered")
-        if cdp.eval_js('document.querySelectorAll("#deploy .plist-item").length < 2 || document.querySelectorAll("#deploy .machine").length < 3'):
-            raise AssertionError("live-init: deploy page must render presets and machines on the same tab")
-        machine_meta = cdp.eval_js('document.querySelector(".machine-meta").textContent')
-        if "/ 小时" in machine_meta or "/ 时" in machine_meta:
-            raise AssertionError(f"live-init: per-machine hourly burn rate must not appear: {machine_meta!r}")
-        if "未在服务超时自动释放" not in cdp.eval_js('document.getElementById("deploy").textContent'):
-            raise AssertionError("live-init: deploy page missing not_serving label")
-
-        # 2. Deploying machine auto-opens log and fetches real log without clicking; stays open when transitioning to running!
-        cdp.wait_until(
-            f'document.querySelector(\'#m-{mid_img} details[data-slot="log-details"]\').open && document.querySelector(\'#m-{mid_img} [data-slot="log-pre"]\').textContent.includes("实时生图部署日志行 1")',
-            desc="deploying machine auto-opened log and fetched live lines",
+        init_check = cdp.eval_js(
+            """({
+              tabs: [...document.querySelectorAll(".nav-item[data-tab]")].map((b) => b.dataset.tab),
+              activeCnt: document.querySelector('[data-slot="cnt-active"]').textContent,
+              histCnt: document.querySelector('[data-slot="cnt-history"]').textContent,
+              umVis: !document.getElementById("unmanaged").hidden && document.querySelectorAll(".unmanaged-row").length === 1,
+              runTxt: document.getElementById("running").textContent,
+            })"""
         )
-        if cdp.eval_js(f'document.querySelector(\'#m-{mid} details[data-slot="log-details"]\').open'):
-            raise AssertionError("live-init: already-running LLM machine log should remain closed initially")
-
-        deploy.observe_probe(
-            mid_img,
-            VmStatus(
-                deployment_id=rec_img.deployment_id,
-                updated_at=time.time(),
-                phase="ready",
-                steps=(
-                    {"key": "install:comfyui", "state": "done", "progress": None},
-                    {"key": "download:qwen-image-2.1-uc", "state": "done", "progress": None},
-                    {"key": "convert:qwen-image-2.1-uc", "state": "done", "progress": None},
-                    {"key": "start:qwen-image-2.1-uc", "state": "done", "progress": None},
-                    {"key": "smoke:qwen-image-2.1-uc", "state": "done", "progress": None},
-                ),
-                instances=(
-                    {
-                        "entry_id": "qwen-image-2.1-uc",
-                        "port": 8188,
-                        "state": "ready",
-                        "error": None,
-                        "busy": False,
-                        "activity": "生成中 0 | 排队 0 | 已出图 3",
-                        "view": {"compute_backend": "eager", "images_done": 3},
-                    },
-                ),
-                resources={
-                    "vram_used_gib": 58.6,
-                    "vram_total_gib": 96.0,
-                    "ram_used_gib": 30.0,
-                    "ram_total_gib": 180.0,
-                    "disk_used_gib": 64.0,
-                    "disk_total_gib": 235.0,
-                    "at": time.time(),
-                },
-                idle={"minutes": 30, "idle_seconds": 60.0, "since": time.time() - 60.0, "kind": "serving_idle"},
-                error=None,
-                deterministic=False,
-                release_reason=None,
-                release_error=None,
-            ),
-        )
-        cdp.wait_until(
-            f'document.querySelector(\'#m-{mid_img}\').textContent.includes("计算后端 eager（慢路径）") && document.querySelector(\'#m-{mid_img}\').textContent.includes("已出图 3 张")',
-            desc="image machine transitioned to running with eager backend & images_done",
-        )
-        if not cdp.eval_js(f'document.querySelector(\'#m-{mid_img} details[data-slot="log-details"]\').open'):
-            raise AssertionError("auto-opened log must stay open when machine transitions from deploying to running")
-        eager_warn = cdp.eval_js(
-            f'document.querySelector(\'#m-{mid_img} [data-slot="inst-backend"]\').classList.contains("tag-warn")'
-        )
-        if not eager_warn:
+        if tuple(init_check["tabs"]) != ALL_TABS:
+            raise AssertionError(f"live-init: expected 5 tabs {ALL_TABS}, got {init_check['tabs']}")
+        if init_check["activeCnt"] != "2" or init_check["histCnt"] != "1" or not init_check["umVis"]:
+            raise AssertionError(f"live-init: unexpected initial counts/unmanaged: {init_check}")
+        for expected in ("19.5% · 12核", "31% · 12核", "计算后端 eager（慢路径）", "已出图 3 张"):
+            if expected not in init_check["runTxt"]:
+                raise AssertionError(f"live-init: missing {expected!r} in running table")
+        if not cdp.eval_js(f'document.querySelector(\'#m-{mid_img} [data-slot="mrm-backend"]\').classList.contains("tag-warn")'):
             raise AssertionError("live-init: non-cuda compute_backend must have tag-warn class")
 
-        # 3. Tab persistence across URL hash reload + legacy hash redirect
-        cdp.select_tab("accounts")
-        if cdp.eval_js("location.hash") != "#tab=accounts":
-            raise AssertionError(f"expected #tab=accounts, got {cdp.eval_js('location.hash')!r}")
-        cdp.reload_and_wait_ready(DESKTOP_WIDTH)
-        if cdp.eval_js('document.getElementById("accounts").hidden') or cdp.eval_js("location.hash") != "#tab=accounts":
-            raise AssertionError("URL hash #tab=accounts did not persist on reload")
-        cdp.select_tab("deploy")
-
-        # 4. On-demand log polling when <details> opens (+ single-line log-span check)
-        cdp.eval_js(f'document.querySelector(\'#m-{mid} details[data-slot="log-details"] summary\').click()')
+        # 2. Right slide-out drawer + live multi-source log fetch & client-side source filter
+        cdp.eval_js(f'document.querySelector(\'#m-{mid_img} [data-action="open-machine-log"]\').click()')
         cdp.wait_until(
-            f'document.querySelector(\'#m-{mid} [data-slot="log-pre"]\').textContent.includes("实时接线测试日志行 1")',
-            desc="on-demand machine log line",
+            '(!document.getElementById("log-drawer").hidden) && document.querySelector(\'[data-slot="dr-log-pre"]\').textContent.includes("ComfyUI eager backend ready")',
+            desc="drawer opened and fetched multi-source live logs",
         )
-        log_time_display = cdp.eval_js(f'getComputedStyle(document.querySelector(\'#m-{mid} [data-slot="log-time"]\')).display')
+        log_time_display = cdp.eval_js('getComputedStyle(document.querySelector(\'#log-drawer [data-slot="log-time"]\')).display')
         if log_time_display != "inline":
             raise AssertionError(f"log-time span must stay inline (got display={log_time_display!r})")
+        cdp.eval_js('document.querySelector(\'#log-drawer [data-action="filter-log"][data-src="engine"]\').click()')
+        eng_only = cdp.eval_js('document.querySelector(\'[data-slot="dr-log-pre"]\').textContent')
+        if "ComfyUI eager backend ready" not in eng_only or "本机建立隧道完成" in eng_only:
+            raise AssertionError(f"live drawer engine filter broken: {eng_only!r}")
+        cdp.eval_js('document.querySelector(\'#log-drawer [data-action="filter-log"][data-src="all"]\').click()')
+        cdp.eval_js('document.querySelector(\'[data-action="close-drawer"]\').click()')
 
-        # 5. Unmanaged release -> 502 upstream inline error on deploy tab + screenshot
+        # 3. Unmanaged release -> 502 upstream inline error + screenshot, then 200 immediate removal
         cdp.eval_js('document.querySelector(\'[data-action="release-unmanaged"]\').click()')
         cdp.wait_until(
             '!document.querySelector(\'[data-slot="um-error"]\').hidden && document.querySelector(\'[data-slot="um-error"]\').textContent.includes("google 502 boom") && !document.querySelector(\'[data-action="release-unmanaged"]\').disabled',
@@ -1251,13 +1205,11 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         )
         shot_502 = out_dir / "shot-unmanaged-502.png"
         w502, h502 = cdp.screenshot(shot_502, DESKTOP_WIDTH)
-
-        # 6. Unmanaged release -> 200 {released: true} immediate refresh removes row
         unmanaged_fail[0] = False
         cdp.eval_js('document.querySelector(\'[data-action="release-unmanaged"]\').click()')
         cdp.wait_until('document.getElementById("unmanaged").hidden', desc="unmanaged block hidden after 200")
 
-        # 7. Machine idle update on deploy tab
+        # 4. Machine idle update inline in running table
         cdp.eval_js(
             f"""(() => {{
               const sel = document.querySelector('#m-{mid} [data-action="set-idle"]');
@@ -1272,20 +1224,18 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         if app.deploy.get_record(mid).idle_minutes != 60:
             raise AssertionError("backend idle_minutes did not update to 60")
 
-        # 8. Gateway tab: key reveal + 3x toggle zero-shift check + regenerate + LLM & Image route tests
+        # 5. Gateway tab: key reveal + 3x toggle zero-shift + regenerate + LLM & Image route tests
         cdp.select_tab("gateway")
         regen_left_0 = cdp.eval_js('document.querySelector(\'[data-action="regen-gw-key"]\').getBoundingClientRect().left')
         for _ in range(3):
             cdp.eval_js('document.querySelector(\'[data-action="toggle-gw-key"]\').click()')
             cdp.wait_until('document.querySelector(\'[data-action="toggle-gw-key"]\').textContent === "隐藏"', desc="gateway key shown")
-            left_shown = cdp.eval_js('document.querySelector(\'[data-action="regen-gw-key"]\').getBoundingClientRect().left')
-            if abs(left_shown - regen_left_0) > 0.5:
-                raise AssertionError(f"gateway key show shifted regen button: {left_shown - regen_left_0}px")
+            if abs(cdp.eval_js('document.querySelector(\'[data-action="regen-gw-key"]\').getBoundingClientRect().left') - regen_left_0) > 0.5:
+                raise AssertionError("gateway key show shifted regen button")
             cdp.eval_js('document.querySelector(\'[data-action="toggle-gw-key"]\').click()')
             cdp.wait_until('document.querySelector(\'[data-action="toggle-gw-key"]\').textContent === "显示"', desc="gateway key hidden")
-            left_hidden = cdp.eval_js('document.querySelector(\'[data-action="regen-gw-key"]\').getBoundingClientRect().left')
-            if abs(left_hidden - regen_left_0) > 0.5:
-                raise AssertionError(f"gateway key hide shifted regen button: {left_hidden - regen_left_0}px")
+            if abs(cdp.eval_js('document.querySelector(\'[data-action="regen-gw-key"]\').getBoundingClientRect().left') - regen_left_0) > 0.5:
+                raise AssertionError("gateway key hide shifted regen button")
         cdp.eval_js('document.querySelector(\'[data-action="toggle-gw-key"]\').click()')
         cdp.wait_until(
             'document.querySelector(\'[data-slot="gw-key"]\').textContent.startsWith("sk-colab-") && !document.querySelector(\'[data-slot="gw-key"]\').textContent.includes("•")',
@@ -1308,80 +1258,180 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
             desc="gateway image route test result",
         )
 
-        # 9. Deploy tab presets section: new preset -> debounced check -> save -> detail selected -> 3x selection zero-shift -> delete
-        cdp.select_tab("deploy")
-        cdp.eval_js('document.querySelector(\'[data-slot="btn-new-preset"]\').click()')
-        cdp.wait_until('!document.getElementById("preset-editor").hidden', desc="preset editor opened")
+        # 6. + 部署设备 modal live chain: running preset disables update_preset + shows running-slot hint -> blank custom -> L4 refusal -> G4 POST /api/deploy -> auto-opens drawer without modifying presets
+        cdp.select_tab("running")
+        presets_before_deploy = len(app.presets.list_presets())
+        cdp.eval_js('document.querySelector(\'[data-slot="btn-open-deploy"]\').click()')
+        cdp.wait_until('!document.getElementById("deploy-modal").hidden', desc="deploy modal opened")
+        modal_running_guard = cdp.eval_js(
+            """({
+              cbDisabled: document.querySelector('[data-slot="dm-update-preset"]').disabled,
+              reasonVis: !document.querySelector('[data-slot="dm-update-disabled-reason"]').hidden,
+              hintVis: !document.querySelector('[data-slot="dmm-running-hint"]').hidden,
+            })"""
+        )
+        if not (modal_running_guard["cbDisabled"] and modal_running_guard["reasonVis"] and modal_running_guard["hintVis"]):
+            raise AssertionError(f"running source preset must disable update_preset & show running-slot hint: {modal_running_guard}")
+
+        # Switch to blank custom, select account a2 + L4 + qwen3.8-27b-official-1m (65G > 22G -> backend rejects)
+        cdp.eval_js(
+            f"""(() => {{
+              const psel = document.querySelector('[data-slot="dm-preset-sel"]');
+              psel.value = "";
+              psel.dispatchEvent(new Event("change", {{ bubbles: true }}));
+              const nameInp = document.querySelector('[data-slot="dm-name"]');
+              nameInp.value = "实时临时微调";
+              nameInp.dispatchEvent(new Event("input", {{ bubbles: true }}));
+              const asel = document.querySelector('[data-slot="dmm-account"]');
+              asel.value = {json.dumps(email2)};
+              asel.dispatchEvent(new Event("change", {{ bubbles: true }}));
+            }})()"""
+        )
         cdp.eval_js(
             """(() => {
-              const inp = document.querySelector('[data-slot="editor-name"]');
+              const l4 = document.querySelector('#deploy-modal input[data-slot="gpu-radio"][value="L4"]');
+              l4.click();
+              for (const cb of document.querySelectorAll('#deploy-modal input[data-slot="model-check"]')) {
+                const want = cb.value === "qwen3.8-27b-official-1m";
+                if (cb.checked !== want) cb.click();
+              }
+            })()"""
+        )
+        cdp.wait_until(
+            'document.querySelector(\'[data-slot="dm-fit-box"]\').classList.contains("is-no") && document.querySelector(\'[data-slot="dm-submit"]\').disabled',
+            desc="backend /api/presets/check rejected 27B on L4",
+        )
+        # Switch GPU to G4 -> backend approves -> submit POST /api/deploy (update_preset stays unchecked)
+        cdp.eval_js('document.querySelector(\'#deploy-modal input[data-slot="gpu-radio"][value="G4"]\').click()')
+        cdp.wait_until(
+            'document.querySelector(\'[data-slot="dm-fit-box"]\').classList.contains("is-ok") && !document.querySelector(\'[data-slot="dm-submit"]\').disabled',
+            desc="backend /api/presets/check approved 27B on G4",
+        )
+        cdp.eval_js('document.querySelector(\'[data-slot="dm-submit"]\').click()')
+        cdp.wait_until(
+            'document.getElementById("deploy-modal").hidden && document.querySelector(\'[data-slot="cnt-active"]\').textContent === "3" && !document.getElementById("log-drawer").hidden && document.getElementById("log-drawer").dataset.machineId.startsWith("adhoc-")',
+            desc="POST /api/deploy launched ad-hoc machine and auto-opened right drawer",
+        )
+        if len(app.presets.list_presets()) != presets_before_deploy:
+            raise AssertionError("unchecked temporary deploy must not modify or add presets")
+        shot_deploy_drawer = out_dir / "shot-live-deploy-drawer.png"
+        wdep, hdep = cdp.screenshot(shot_deploy_drawer, DESKTOP_WIDTH)
+
+        # 7. Presets 6-col table: create (edit mode) -> edit -> delete, plus stop running preset pid_img
+        cdp.select_tab("presets")
+        cdp.eval_js('document.querySelector(\'[data-slot="btn-new-preset"]\').click()')
+        cdp.wait_until(
+            '!document.getElementById("deploy-modal").hidden && document.querySelector(\'[data-slot="dm-preset-wrap"]\').hidden && document.querySelector(\'[data-slot="dm-update-wrap"]\').hidden',
+            desc="preset create modal opened in edit mode",
+        )
+        cdp.eval_js(
+            """(() => {
+              const inp = document.querySelector('[data-slot="dm-name"]');
               inp.value = "新测试预设";
               inp.dispatchEvent(new Event("input", { bubbles: true }));
             })()"""
         )
+        cdp.eval_js('document.querySelector(\'[data-slot="dm-submit"]\').click()')
         cdp.wait_until(
-            '!document.querySelector(\'#preset-editor [data-slot="em-verdict"]\').hidden',
-            desc="debounced /api/presets/check FitView",
+            'document.getElementById("deploy-modal").hidden && document.querySelector(\'[data-slot="presets-tbody"]\').textContent.includes("新测试预设")',
+            desc="new preset saved into 6-col table without deploying",
         )
-        cdp.eval_js('document.querySelector(\'[data-action="save-preset"]\').click()')
-        cdp.wait_until(
-            'document.getElementById("preset-editor").hidden && document.querySelector(\'[data-slot="pd-name"]\').textContent === "新测试预设"',
-            desc="saved preset selected in detail pane",
-        )
-        p_shifts = cdp.eval_js(_PRESET_SWITCH_SHIFT_JS)
-        if p_shifts:
-            raise AssertionError(f"live preset selection shifts: {p_shifts}")
         cdp.eval_js(
             """(() => {
-              const item = [...document.querySelectorAll('#presets .plist-item')].find((x) => x.textContent.includes("新测试预设"));
-              item.querySelector('.plist-btn').click();
+              const row = [...document.querySelectorAll('#presets-table tbody tr.preset-row')].find((r) => r.textContent.includes("新测试预设"));
+              row.querySelector('[data-action="edit-preset"]').click();
             })()"""
         )
-        cdp.wait_until('document.querySelector(\'[data-slot="pd-name"]\').textContent === "新测试预设"', desc="reselect new preset")
-        cdp.eval_js('document.querySelector(\'[data-slot="preset-detail"] [data-action="delete-preset"]\').click()')
+        cdp.wait_until('!document.getElementById("deploy-modal").hidden && document.querySelector(\'[data-slot="dm-name"]\').value === "新测试预设"', desc="edit preset modal opened")
+        cdp.eval_js(
+            """(() => {
+              const inp = document.querySelector('[data-slot="dm-name"]');
+              inp.value = "已更新预设";
+              inp.dispatchEvent(new Event("input", { bubbles: true }));
+            })()"""
+        )
+        cdp.eval_js('document.querySelector(\'[data-slot="dm-submit"]\').click()')
         cdp.wait_until(
-            '!document.querySelector(\'[data-slot="presets-list"]\').textContent.includes("新测试预设")',
-            desc="deleted preset removed",
+            'document.getElementById("deploy-modal").hidden && document.querySelector(\'[data-slot="presets-tbody"]\').textContent.includes("已更新预设")',
+            desc="edited preset updated in table",
+        )
+        cdp.eval_js(
+            """(() => {
+              const row = [...document.querySelectorAll('#presets-table tbody tr.preset-row')].find((r) => r.textContent.includes("已更新预设"));
+              row.querySelector('[data-action="delete-preset"]').click();
+            })()"""
+        )
+        cdp.wait_until(
+            '!document.querySelector(\'[data-slot="presets-tbody"]\').textContent.includes("已更新预设")',
+            desc="deleted preset removed from table",
+        )
+        # Stop running preset pid_img via preset table 停止 button
+        cdp.eval_js(f'document.querySelector(\'tr.preset-row[data-preset-id="{pid_img}"] [data-action="stop-preset"]\').click()')
+        cdp.wait_until(
+            f'document.querySelector(\'tr.preset-row[data-preset-id="{pid_img}"] [data-action="stop-preset"]\').hidden',
+            desc="running preset stopped from presets table",
         )
 
-        # 10. Accounts tab: raise threshold to trigger real #todo item -> cross-tab jump from deploy to accounts -> restore threshold
+        # 8. Running -> History sub-tab: verify not_serving label + open drawer on mid_end -> DELETE /api/machines/ended auto-closes drawer
+        cdp.select_tab("running")
+        cdp.eval_js('document.querySelector(\'[data-slot="sub-btn-history"]\').click()')
+        cdp.wait_until(
+            f'Boolean(document.getElementById("m-{mid_end}")) && document.getElementById("running").textContent.includes("未在服务超时自动释放")',
+            desc="history sub-tab shows ended not_serving machine",
+        )
+        cdp.eval_js(f'document.querySelector(\'#m-{mid_end} [data-action="open-machine-log"]\').click()')
+        cdp.wait_until(
+            f'!document.getElementById("log-drawer").hidden && document.getElementById("log-drawer").dataset.machineId === {json.dumps(mid_end)}',
+            desc="drawer opened on ended machine before clear",
+        )
+        cdp.eval_js('document.querySelector(\'[data-slot="btn-clear-ended"]\').click()')
+        cdp.wait_until(
+            'document.querySelector(\'[data-slot="cnt-history"]\').textContent === "0" && document.getElementById("log-drawer").hidden',
+            desc="DELETE /api/machines/ended cleared history and auto-closed drawer",
+        )
+
+        # 9. Accounts tab threshold -> real #todo cross-tab jump from running to accounts -> restore
         cdp.select_tab("accounts")
         cdp.eval_js(
-            """(() => {
-              const inp = document.querySelector('#acct-a1 [data-slot="threshold-input"]');
+            f"""(() => {{
+              const inp = document.querySelector('tr.acct[data-account="{email}"] [data-slot="threshold-input"]');
               inp.value = "150";
-              inp.dispatchEvent(new Event("change", { bubbles: true }));
-            })()"""
+              inp.dispatchEvent(new Event("change", {{ bubbles: true }}));
+            }})()"""
         )
         cdp.wait_until(
-            '!document.querySelector(\'#acct-a1 [data-slot="threshold-input"]\').disabled && Number(document.querySelector(\'#acct-a1 [data-slot="threshold-input"]\').value) === 150',
+            f'!document.querySelector(\'tr.acct[data-account="{email}"] [data-slot="threshold-input"]\').disabled && Number(document.querySelector(\'tr.acct[data-account="{email}"] [data-slot="threshold-input"]\').value) === 150',
             desc="threshold updated to 150",
         )
-        cdp.select_tab("deploy")
+        cdp.select_tab("running")
+        acct_anchor = f"#acct-{email.split('@', 1)[0]}"
         cdp.wait_until(
-            'Boolean(document.querySelector(\'#todo a[href="#acct-a1"]\'))',
-            desc="todo low_balance anchor rendered on deploy page",
+            f'Boolean(document.querySelector(\'#todo a[href="{acct_anchor}"]\'))',
+            desc="todo low_balance anchor rendered on running tab",
         )
-        cdp.eval_js('document.querySelector(\'#todo a[href="#acct-a1"]\').click()')
+        cdp.eval_js(f'document.querySelector(\'#todo a[href="{acct_anchor}"]\').click()')
         cdp.wait_until(
             '!document.getElementById("accounts").hidden && location.hash === "#tab=accounts"',
             desc="cross-tab #todo click switched to accounts tab",
         )
         cdp.eval_js(
-            """(() => {
-              const inp = document.querySelector('#acct-a1 [data-slot="threshold-input"]');
+            f"""(() => {{
+              const inp = document.querySelector('tr.acct[data-account="{email}"] [data-slot="threshold-input"]');
               inp.value = "25";
-              inp.dispatchEvent(new Event("change", { bubbles: true }));
-            })()"""
+              inp.dispatchEvent(new Event("change", {{ bubbles: true }}));
+            }})()"""
         )
         cdp.wait_until(
-            '!document.querySelector(\'#acct-a1 [data-slot="threshold-input"]\').disabled && Number(document.querySelector(\'#acct-a1 [data-slot="threshold-input"]\').value) === 25',
+            f'!document.querySelector(\'tr.acct[data-account="{email}"] [data-slot="threshold-input"]\').disabled && Number(document.querySelector(\'tr.acct[data-account="{email}"] [data-slot="threshold-input"]\').value) === 25',
             desc="threshold restored to 25",
         )
         if app.accounts.get_config(email).threshold != 25.0:
             raise AssertionError("backend threshold did not update to 25.0")
 
-        # 11. Catalog tab: reload catalog
+        # 10. URL hash reload persistence + Catalog reload
+        cdp.reload_and_wait_ready(DESKTOP_WIDTH)
+        if cdp.eval_js('document.getElementById("accounts").hidden') or cdp.eval_js("location.hash") != "#tab=accounts":
+            raise AssertionError("URL hash #tab=accounts did not persist on reload")
         cdp.select_tab("catalog")
         cdp.eval_js('document.querySelector(\'[data-action="reload-catalog"]\').click()')
         cdp.wait_until('!document.querySelector(\'[data-action="reload-catalog"]\').disabled', desc="catalog reload completed")
@@ -1392,20 +1442,21 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
             "ok": True,
             "shot_unmanaged_502": str(shot_502),
             "shot_unmanaged_502_size": f"{w502}x{h502}",
+            "shot_deploy_drawer": str(shot_deploy_drawer),
+            "shot_deploy_drawer_size": f"{wdep}x{hdep}",
             "console_errors": len(cdp.console_errors),
             "page_errors": len(cdp.page_errors),
             "checks": [
-                "unified_deploy_presets_machines_and_not_serving",
-                "auto_open_deploying_log_and_stay_open_on_running",
-                "tab_hash_persistence_on_reload",
-                "on_demand_machine_log",
-                "unmanaged_release_502_inline_error",
-                "unmanaged_release_200_immediate_refresh",
+                "running_5tab_cpu_4pack_and_eager_image_metrics",
+                "right_drawer_multi_source_log_fetch_and_client_filter",
+                "unmanaged_release_502_and_200",
                 "machine_idle_update",
-                "gateway_key_reveal_3x_zero_shift_regen_llm_and_image_route_test",
-                "preset_split_editor_check_create_select_zero_shift_delete",
-                "cross_tab_todo_anchor_jump_and_account_threshold",
-                "catalog_reload",
+                "gateway_key_3x_zero_shift_regen_llm_and_image_route_test",
+                "deploy_modal_running_guard_l4_refusal_g4_adhoc_deploy_auto_drawer",
+                "presets_6col_create_edit_delete_and_stop_running",
+                "history_subtab_not_serving_and_clear_ended_auto_close_drawer",
+                "cross_tab_todo_jump_and_account_threshold",
+                "tab_hash_reload_persistence_and_catalog_reload",
             ],
         }
     finally:
@@ -1426,6 +1477,7 @@ def main() -> int:
     for rec in fixture_records:
         print(f"  - {rec['name']}: {rec['path']} ({rec['size']})")
     print(f"  - unmanaged-502 (live): {live_summary['shot_unmanaged_502']} ({live_summary['shot_unmanaged_502_size']})")
+    print(f"  - live-deploy-drawer (live): {live_summary['shot_deploy_drawer']} ({live_summary['shot_deploy_drawer_size']})")
     print(
         f"[ui_shots] PASS - fixtures={len(fixture_records)} live_checks={len(live_summary['checks'])} "
         f"console_errors={live_summary['console_errors']} page_errors={live_summary['page_errors']} layout_shifts=0"

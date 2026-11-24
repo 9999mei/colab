@@ -12,12 +12,12 @@
       {
         "id": "A100",
         "vram_gib": 40.0,
-        "disk_gib": 166.0,
-        "disk_estimated": true
+        "disk_gib": 235.0,
+        "disk_estimated": false
       },
       {
         "id": "L4",
-        "vram_gib": 24.0,
+        "vram_gib": 22.0,
         "disk_gib": 166.0,
         "disk_estimated": true
       },

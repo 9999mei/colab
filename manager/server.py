@@ -20,12 +20,14 @@ from manager.contract import (
     AccountAddRequest,
     AccountThresholdRequest,
     ApiError,
+    DeployRequest,
     ErrorCode,
     ErrorDetail,
     ErrorResponse,
     GatewayTestRequest,
     IdleUpdateRequest,
     OAuthStartRequest,
+    PresetCheckRequest,
     PresetDraft,
     UnmanagedReleaseRequest,
 )
@@ -101,8 +103,8 @@ def _h_delete_account(
 
 
 def _h_check_preset(app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]):
-    draft = _parse_model(PresetDraft, b)
-    return 200, app.check_preset(draft)
+    req = _parse_model(PresetCheckRequest, b)
+    return 200, app.check_preset(req)
 
 
 def _h_create_preset(
@@ -133,6 +135,13 @@ def _h_deploy_preset(
     return 202, app.deploy_preset(p["id"])
 
 
+def _h_deploy_draft(
+    app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]
+):
+    req = _parse_model(DeployRequest, b)
+    return 202, app.deploy_draft(req)
+
+
 def _h_stop_preset(
     app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], _b: dict[str, Any]
 ):
@@ -145,6 +154,12 @@ def _h_stop_machine(
 ):
     app.stop_machine(p["id"])
     return 202, {}
+
+
+def _h_clear_ended_machines(
+    app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], _b: dict[str, Any]
+):
+    return 200, app.clear_ended_machines()
 
 
 def _h_update_idle(
@@ -187,7 +202,7 @@ def _h_reload_catalog(
     return 200, app.reload_catalog()
 
 
-# Single authoritative management API route table (§4.1 — all 20 endpoints).
+# Single authoritative management API route table (22 endpoints).
 ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", re.compile(r"^/api/ping$"), _h_ping, "ping"),
     RouteSpec("GET", re.compile(r"^/api/state$"), _h_state, "state"),
@@ -201,8 +216,10 @@ ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("PUT", re.compile(r"^/api/presets/(?P<id>[^/]+)$"), _h_update_preset, "preset_update"),
     RouteSpec("DELETE", re.compile(r"^/api/presets/(?P<id>[^/]+)$"), _h_delete_preset, "preset_delete"),
     RouteSpec("POST", re.compile(r"^/api/presets/(?P<id>[^/]+)/deploy$"), _h_deploy_preset, "preset_deploy"),
+    RouteSpec("POST", re.compile(r"^/api/deploy$"), _h_deploy_draft, "deploy_draft"),
     RouteSpec("POST", re.compile(r"^/api/presets/(?P<id>[^/]+)/stop$"), _h_stop_preset, "preset_stop"),
     RouteSpec("POST", re.compile(r"^/api/machines/(?P<id>[^/]+)/stop$"), _h_stop_machine, "machine_stop"),
+    RouteSpec("DELETE", re.compile(r"^/api/machines/ended$"), _h_clear_ended_machines, "machines_clear_ended"),
     RouteSpec("PUT", re.compile(r"^/api/machines/(?P<id>[^/]+)/idle$"), _h_update_idle, "machine_idle"),
     RouteSpec("POST", re.compile(r"^/api/unmanaged/release$"), _h_release_unmanaged, "unmanaged_release"),
     RouteSpec("GET", re.compile(r"^/api/gateway/key$"), _h_get_gateway_key, "gateway_key_get"),

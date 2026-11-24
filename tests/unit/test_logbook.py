@@ -55,6 +55,31 @@ class TestLogbook(unittest.TestCase):
             self.assertGreater(view.lines[0].seq, 2)
             self.assertEqual(view.next, 9)
 
+    def test_delete_files_and_concurrent_read_returns_empty(self) -> None:
+        from unittest.mock import patch
+
+        clock = FakeClock()
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "m1.log"
+            book = MachineLogBook(log_path, max_bytes=220, clock_fn=clock.now)
+            for i in range(1, 10):
+                book.append(LogSource.agent, "部署", f"line-{i}-" + "x" * 40)
+
+            backup = log_path.with_suffix(".log.1")
+            self.assertTrue(log_path.is_file())
+            self.assertTrue(backup.is_file())
+
+            book.delete_files()
+            self.assertFalse(log_path.exists())
+            self.assertFalse(backup.exists())
+            # Idempotent second delete and clean empty read.
+            book.delete_files()
+            self.assertEqual(book.read(after=0).lines, [])
+
+            # Simulate TOCTOU race: file unlinked between is_file() and open() -> empty list, no FileNotFoundError.
+            with patch.object(Path, "is_file", return_value=True):
+                self.assertEqual(book.read(after=0).lines, [])
+
 
 if __name__ == "__main__":
     unittest.main()

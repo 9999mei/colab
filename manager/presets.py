@@ -61,6 +61,36 @@ def _draft_to_dict(pid: str, draft: PresetDraft) -> dict[str, Any]:
     }
 
 
+def same_draft(a: PresetDraft, b: PresetDraft) -> bool:
+    """Compare two pure PresetDrafts with case/whitespace-normalized accounts."""
+    if a.name != b.name or a.idle_minutes != b.idle_minutes or len(a.machines) != len(b.machines):
+        return False
+    return all(
+        ma.account.strip().lower() == mb.account.strip().lower()
+        and ma.gpu == mb.gpu
+        and ma.models == mb.models
+        for ma, mb in zip(a.machines, b.machines)
+    )
+
+
+def apply_create_in_doc(doc: dict[str, Any], draft: PresetDraft) -> str:
+    """Allocate a unique preset ID and write draft into a JsonStore document."""
+    presets = doc.setdefault("presets", {})
+    pid = f"p-{secrets.token_hex(3)}"
+    while pid in presets:
+        pid = f"p-{secrets.token_hex(3)}"
+    presets[pid] = _draft_to_dict(pid, draft)
+    return pid
+
+
+def apply_update_in_doc(doc: dict[str, Any], preset_id: str, draft: PresetDraft) -> None:
+    """Overwrite an existing preset in a JsonStore document (raises 404 if absent)."""
+    presets = doc.get("presets") or {}
+    if preset_id not in presets:
+        raise ApiError(ErrorCode.not_found, f"预设不存在：{preset_id}")
+    presets[preset_id] = _draft_to_dict(preset_id, draft)
+
+
 class PresetManager:
     """Manages persisted preset definitions and enforces preset_busy on edit/delete."""
 
@@ -80,15 +110,7 @@ class PresetManager:
         return _record_from_dict(preset_id, raw)
 
     def create(self, draft: PresetDraft) -> str:
-        def _mut(doc: dict[str, Any]) -> str:
-            presets = doc.setdefault("presets", {})
-            pid = f"p-{secrets.token_hex(3)}"
-            while pid in presets:
-                pid = f"p-{secrets.token_hex(3)}"
-            presets[pid] = _draft_to_dict(pid, draft)
-            return pid
-
-        return self._store.update(_mut)
+        return self._store.update(lambda doc: apply_create_in_doc(doc, draft))
 
     def update(
         self,
@@ -101,13 +123,7 @@ class PresetManager:
         if is_busy_fn(preset_id):
             raise ApiError(ErrorCode.preset_busy, "预设有未结束的机器记录，不能编辑，请先停止")
 
-        def _mut(doc: dict[str, Any]) -> None:
-            presets = doc.get("presets") or {}
-            if preset_id not in presets:
-                raise ApiError(ErrorCode.not_found, f"预设不存在：{preset_id}")
-            presets[preset_id] = _draft_to_dict(preset_id, draft)
-
-        self._store.update(_mut)
+        self._store.update(lambda doc: apply_update_in_doc(doc, preset_id, draft))
         return self.get(preset_id)
 
     def delete(

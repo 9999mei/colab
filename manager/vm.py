@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 import shlex
 import tarfile
@@ -87,6 +88,32 @@ def protocol_keys() -> dict[str, frozenset[str]]:
     }
 
 
+def _validate_resources(obj: Any) -> dict[str, Any]:
+    if not isinstance(obj, dict):
+        raise VmProtocolError(f"status.resources must be an object, got {type(obj).__name__}")
+    actual = set(obj.keys())
+    missing = protocol.RESOURCES_REQUIRED_KEYS - actual
+    extra = actual - protocol.RESOURCES_KEYS
+    if missing or extra:
+        raise VmProtocolError(
+            f"status.resources key mismatch: missing={sorted(missing)}, extra={sorted(extra)}"
+        )
+    if "cpu_percent" in obj and obj["cpu_percent"] is not None:
+        cp = obj["cpu_percent"]
+        if (
+            isinstance(cp, bool)
+            or not isinstance(cp, (int, float))
+            or not math.isfinite(float(cp))
+            or not (0.0 <= float(cp) <= 100.0)
+        ):
+            raise VmProtocolError(f"invalid status.resources.cpu_percent: {cp!r}")
+    if "cpu_cores" in obj and obj["cpu_cores"] is not None:
+        cc = obj["cpu_cores"]
+        if isinstance(cc, bool) or not isinstance(cc, int) or cc < 1:
+            raise VmProtocolError(f"invalid status.resources.cpu_cores: {cc!r}")
+    return dict(obj)
+
+
 def _check_exact_keys(obj: Any, expected: frozenset[str], label: str) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise VmProtocolError(f"{label} must be an object, got {type(obj).__name__}")
@@ -139,7 +166,7 @@ def parse_status(raw_text: str) -> VmStatus:
 
     resources = doc["resources"]
     if resources is not None:
-        resources = dict(_check_exact_keys(resources, protocol.RESOURCES_KEYS, "status.resources"))
+        resources = _validate_resources(resources)
 
     idle = doc["idle"]
     if idle is not None:

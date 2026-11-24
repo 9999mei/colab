@@ -11,12 +11,17 @@ from pathlib import Path
 
 from agent.main import run_agent
 from agent.plan import parse_plan
+from agent.protocol import RESOURCES_KEYS
 from agent.resources import (
+    CpuSampler,
     VRAM_REPORT_TOLERANCE,
     check_preflight,
+    compute_cpu_percent,
     parse_meminfo,
     parse_nvidia_smi,
+    parse_proc_stat,
     run_preflight,
+    sample_resources,
 )
 from manager.catalog import GpuSpec, load_catalog
 from manager.placement import instance_plan
@@ -297,6 +302,69 @@ class TestAgentResources(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 alive_hb = [t for t in threading.enumerate() if t.name == "agent-heartbeat" and t.is_alive()]
                 self.assertEqual(alive_hb, [], "agent-heartbeat thread still alive after run_agent returned!")
+
+    def test_cpu_sampler_proc_stat_delta_cores_and_fallback(self) -> None:
+        """ST-1: /proc/stat parsing, delta_total<=0 -> 0.0, clamp, CpuSampler zero-block & fallback."""
+        # Standard 10-column Linux /proc/stat line: guest/guest_nice (cols 8..9) excluded from total.
+        stat0 = "cpu  100 0 50 800 50 0 0 0 999 999\ncpu0 50 0 25 400 25 0 0 0 0 0\n"
+        # idle = 800 + 50 = 850, total = 100+0+50+800+50+0+0+0 = 1000
+        self.assertEqual(parse_proc_stat(stat0), (850, 1000))
+        with self.assertRaises(ValueError):
+            parse_proc_stat("intr 123\n")
+
+        # delta_total <= 0 returns 0.0 (no ZeroDivisionError); out-of-range deltas clamp to [0.0, 100.0].
+        self.assertEqual(compute_cpu_percent((850, 1000), (850, 1000)), 0.0)
+        self.assertEqual(compute_cpu_percent((850, 1000), (800, 900)), 0.0)
+        self.assertEqual(compute_cpu_percent((850, 1000), (800, 1200)), 100.0)  # idle decreased -> clamped 100.0
+        self.assertEqual(compute_cpu_percent((850, 1000), (1100, 1100)), 0.0)  # idle grew > total -> clamped 0.0
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            stat_p = base / "stat"
+            mem_p = base / "meminfo"
+            mem_p.write_text("MemTotal: 10485760 kB\nMemAvailable: 5242880 kB\n", encoding="utf-8")
+
+            # Snapshots: s0 -> s1 (busy 50/200 = 25.0%), s1 -> s2 (busy 150/200 = 75.0%)
+            snapshots = [
+                "cpu  100 0 50 800 50 0 0 0\n",  # idle=850, total=1000
+                "cpu  150 0 50 950 50 0 0 0\n",  # idle=1000 (+150), total=1200 (+200) -> 25.0%
+                "cpu  250 0 100 1000 50 0 0 0\n",  # idle=1050 (+50), total=1400 (+200) -> 75.0%
+            ]
+            stat_p.write_text(snapshots[0], encoding="utf-8")
+            sleeps: list[float] = []
+
+            def fake_sleep(dt: float) -> None:
+                sleeps.append(dt)
+                stat_p.write_text(snapshots[1], encoding="utf-8")
+
+            sampler = CpuSampler(
+                stat_path=stat_p,
+                cpu_count_fn=lambda: 12,
+                first_sample_interval_s=0.1,
+                sleep_fn=fake_sleep,
+            )
+            # First sample uses short interval once and yields immediate percentage + core count.
+            pct1, cores1 = sampler.sample()
+            self.assertEqual(sleeps, [0.1])
+            self.assertEqual((pct1, cores1), (25.0, 12))
+
+            # Second sample via sample_resources is zero-blocking (no additional sleep).
+            stat_p.write_text(snapshots[2], encoding="utf-8")
+            res = sample_resources(
+                vram_fn=lambda: (10.0, 40.0),
+                meminfo_path=mem_p,
+                disk_path=base,
+                cpu_sampler=sampler,
+                clock_fn=lambda: 1700000000.0,
+            )
+            self.assertEqual(sleeps, [0.1])
+            self.assertEqual(set(res.keys()), set(RESOURCES_KEYS))
+            self.assertEqual(res["cpu_percent"], 75.0)
+            self.assertEqual(res["cpu_cores"], 12)
+
+            # Missing /proc/stat degrades gracefully to (None, cores) without raising.
+            broken = CpuSampler(stat_path=base / "missing_stat", cpu_count_fn=lambda: 8, sleep_fn=lambda _: None)
+            self.assertEqual(broken.sample(), (None, 8))
 
 
 if __name__ == "__main__":

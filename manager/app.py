@@ -25,6 +25,8 @@ from manager.contract import (
     AuthStatus,
     BaseUrlsView,
     CatalogView,
+    ClearEndedResponse,
+    DeployRequest,
     DeployResponse,
     ErrorCode,
     FitView,
@@ -43,6 +45,7 @@ from manager.contract import (
     OAuthStartRequest,
     OAuthStartResponse,
     PingView,
+    PresetCheckRequest,
     PresetCreateResponse,
     PresetDeployActionView,
     PresetDraft,
@@ -65,7 +68,7 @@ from manager.deploy import DeployManager, MachineRecord
 from manager.gateway import GatewayKeyStore, GatewayServer
 from manager.monitor import Monitor
 from manager.oauth import OAuthManager
-from manager.presets import PresetManager, PresetRecord
+from manager.presets import PresetManager, PresetRecord, same_draft
 from manager.ssh_link import SshLink
 from manager.store import JsonStore
 
@@ -252,7 +255,7 @@ class ManagerApp:
         # Index active machine IDs per (preset_id, machine_index).
         active_id_by_slot: dict[tuple[str, int], str] = {}
         for rec in records:
-            if rec.phase not in TERMINAL_PHASES:
+            if rec.phase not in TERMINAL_PHASES and rec.preset_id is not None:
                 active_id_by_slot[(rec.preset_id, rec.index)] = rec.id
 
         preset_views: list[PresetView] = []
@@ -487,17 +490,32 @@ class ManagerApp:
 
     # ---------- Presets ----------
 
-    def check_preset(self, draft: PresetDraft) -> FitView:
+    def check_preset(self, req: PresetDraft | PresetCheckRequest) -> FitView:
+        pure_draft = req.to_draft() if isinstance(req, PresetCheckRequest) else req
+        source_id = req.source_preset_id if isinstance(req, PresetCheckRequest) else None
+        update_preset = req.update_preset if isinstance(req, PresetCheckRequest) else False
+
+        starting_indices: list[int] | None = None
+        if source_id is not None:
+            source = self.presets.get(source_id)  # 404 not_found when missing
+            if not update_preset and same_draft(pure_draft, source.to_draft()):
+                starts = self.deploy.starting_indices_for_preset(source)
+                if len(starts) > 0:
+                    starting_indices = starts
+                # When len(starts) == 0 (all machines active), keep starting_indices=None
+                # so placement.fit() reports ok=False (model_taken) instead of a fake green.
+
         placement_facts = self.accounts.placement_facts(
             managed_endpoints_by_account=self.deploy.managed_endpoints_by_account(),
             in_alloc_window=self.deploy.is_in_allocation_window,
         )
         return self.presets.check(
-            draft,
+            pure_draft,
             catalog=self.catalog_store.last_good,
             catalog_error=self.catalog_store.error,
             accounts=placement_facts,
             active_machines=self.deploy.active_machine_infos(),
+            starting_indices=starting_indices,
         )
 
     def create_preset(self, draft: PresetDraft) -> PresetCreateResponse:
@@ -516,13 +534,24 @@ class ManagerApp:
 
     def deploy_preset(self, preset_id: str) -> DeployResponse:
         mids = self.deploy.start_preset(preset_id)
-        return DeployResponse(machine_ids=mids)
+        return DeployResponse(machine_ids=mids, preset_id=preset_id)
+
+    def deploy_draft(self, req: DeployRequest) -> DeployResponse:
+        mids, pid = self.deploy.start_deploy(
+            req.draft,
+            source_preset_id=req.source_preset_id,
+            update_preset=req.update_preset,
+        )
+        return DeployResponse(machine_ids=mids, preset_id=pid)
 
     def stop_preset(self, preset_id: str) -> None:
         self.deploy.stop_preset(preset_id, async_run=self._async_stop)
 
     def stop_machine(self, machine_id: str) -> None:
         self.deploy.stop_machine(machine_id, reason="user_stop", async_run=self._async_stop)
+
+    def clear_ended_machines(self) -> ClearEndedResponse:
+        return ClearEndedResponse(cleared=self.deploy.clear_ended_machines())
 
     def update_idle(self, machine_id: str, req: IdleUpdateRequest) -> None:
         self.deploy.update_idle(machine_id, req.idle_minutes)

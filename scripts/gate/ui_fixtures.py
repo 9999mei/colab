@@ -73,8 +73,8 @@ def _sample_catalog(error: CatalogErrorView | None = None) -> CatalogView:
         error=error,
         gpus=[
             GpuView(id="G4", vram_gib=96, disk_gib=235, disk_estimated=True),
-            GpuView(id="A100", vram_gib=40, disk_gib=166, disk_estimated=True),
-            GpuView(id="L4", vram_gib=24, disk_gib=166, disk_estimated=True),
+            GpuView(id="A100", vram_gib=40, disk_gib=235, disk_estimated=False),
+            GpuView(id="L4", vram_gib=22, disk_gib=166, disk_estimated=True),
             GpuView(id="T4", vram_gib=15, disk_gib=78, disk_estimated=True),
             GpuView(id="H100", vram_gib=80, disk_gib=166, disk_estimated=True),
         ],
@@ -164,7 +164,7 @@ def _sample_accounts(
             gpus=[
                 AccountGpuView(id="G4", eligible=True, vram_gib=96),
                 AccountGpuView(id="A100", eligible=True, vram_gib=40),
-                AccountGpuView(id="L4", eligible=True, vram_gib=24),
+                AccountGpuView(id="L4", eligible=True, vram_gib=22),
                 AccountGpuView(id="T4", eligible=True, vram_gib=15),
                 AccountGpuView(id="H100", eligible=False, vram_gib=80),
             ],
@@ -184,7 +184,7 @@ def _sample_accounts(
             below_threshold=a2_below,
             gpus=[
                 AccountGpuView(id="G4", eligible=True, vram_gib=96),
-                AccountGpuView(id="L4", eligible=True, vram_gib=24),
+                AccountGpuView(id="L4", eligible=True, vram_gib=22),
                 AccountGpuView(id="T4", eligible=True, vram_gib=15),
                 AccountGpuView(id="A100", eligible=False, vram_gib=40),
                 AccountGpuView(id="H100", eligible=False, vram_gib=80),
@@ -262,7 +262,7 @@ def _preset_refused() -> PresetView:
             MachineFitView(
                 ok=False,
                 vram=VramFitView(need=18, have=40),
-                disk=DiskFitView(need=22, have=166, estimated=True),
+                disk=DiskFitView(need=22, have=235, estimated=False),
                 reasons=[r_gpu],
             ),
         ],
@@ -325,6 +325,8 @@ def _route(
 def _running_machine(
     *,
     machine_id: str = "p1-m1",
+    preset_id: str | None = "p1",
+    preset_name: str = "日常对话",
     account: str = "acct1@example.test",
     phase: MachinePhase = MachinePhase.running,
     alert: MachineAlertView | None = None,
@@ -332,16 +334,20 @@ def _running_machine(
     final_spend: bool = False,
     release_error: str | None = None,
     ended: EndedView | None = None,
+    ended_at: float | None = None,
+    cpu_percent: float | None = 18.0,
+    cpu_cores: int | None = 12,
 ) -> MachineView:
     inst_state = (
         InstanceState.unknown
         if alert and alert.kind == MachineAlert.status_unknown
         else (InstanceState.stopped if phase in {MachinePhase.releasing, MachinePhase.release_failed, MachinePhase.ended} else InstanceState.ready)
     )
+    eff_ended_at = (_T0 - 5.0) if (phase == MachinePhase.ended and ended_at is None) else ended_at
     return MachineView(
         id=machine_id,
-        preset_id="p1",
-        preset_name="日常对话",
+        preset_id=preset_id,
+        preset_name=preset_name,
         index=0,
         account=account,
         gpu="G4",
@@ -373,6 +379,8 @@ def _running_machine(
             ram_total_gib=180.0,
             disk_used_gib=56.8,
             disk_total_gib=235.0,
+            cpu_percent=cpu_percent,
+            cpu_cores=cpu_cores,
             at=_T0 - 5,
         ),
         idle=None
@@ -380,6 +388,7 @@ def _running_machine(
         else IdleView(minutes=30, idle_seconds=720.0, release_at=_T0 + 1080.0, busy=False),
         started_at=_T0 - 6120.0,
         data_at=_T0 - 5.0,
+        ended_at=eff_ended_at,
         spend=SpendView(value=14.81, includes_others=includes_others, final=final_spend),
         release_error=release_error,
         ended=ended,
@@ -503,16 +512,59 @@ def build_all_fixtures() -> dict[str, StateView]:
         ),
     )
 
-    # 4. run
+    # 4. run (includes a preset-bound machine + an ad-hoc tweaked deployment with preset_id=None)
+    adhoc_img_machine = MachineView(
+        id="adhoc-m1-9f2a",
+        preset_id=None,
+        preset_name="生图测试（临时微调）",
+        index=0,
+        account="acct2@example.test",
+        gpu="G4",
+        session_name="cm-adhoc-m1-9f2a1024",
+        phase=MachinePhase.running,
+        instances=[
+            InstanceView(
+                entry_id="qwen-image-2.1-uc",
+                name="Qwen-Image 2.1 无审查完整版",
+                kind=ModelKind.image,
+                served_name="qwen-image-2.1",
+                state=InstanceState.ready,
+                compute_backend="cuda",
+                images_done=2,
+            )
+        ],
+        resources=ResourcesView(
+            vram_used_gib=58.2,
+            vram_total_gib=96.0,
+            ram_used_gib=29.4,
+            ram_total_gib=180.0,
+            disk_used_gib=74.0,
+            disk_total_gib=235.0,
+            cpu_percent=26.5,
+            cpu_cores=12,
+            at=_T0 - 4.0,
+        ),
+        idle=IdleView(minutes=60, idle_seconds=180.0, release_at=_T0 + 3420.0, busy=False),
+        started_at=_T0 - 2280.0,
+        data_at=_T0 - 4.0,
+        spend=SpendView(value=4.12, includes_others=False, final=False),
+    )
     fixtures["run"] = StateView(
         catalog=cat,
-        accounts=_sample_accounts(a2_machines=0, a2_rate=0.0),
+        accounts=_sample_accounts(a1_machines=1, a2_machines=1),
         presets=[_preset_running(PresetStatus.running), _preset_refused()],
-        machines=[_running_machine()],
+        machines=[_running_machine(), adhoc_img_machine],
         gateway=_gateway(
             [
                 _route("qwen3.8-27b", RouteState.available),
                 _route("qwen3-8b", RouteState.available),
+                _route(
+                    "qwen-image-2.1",
+                    RouteState.available,
+                    "adhoc-m1-9f2a",
+                    "机器 1 · G4 · a2***",
+                    kind=ModelKind.image,
+                ),
                 _route("qwen3.8-27b-official", RouteState.not_running, None, None),
             ]
         ),
@@ -671,7 +723,7 @@ def build_all_fixtures() -> dict[str, StateView]:
         ],
     )
 
-    # 11. ended with final spend + includes_others (§11-2, B3)
+    # 11. ended with final spend + includes_others + no-data_at ended_at-only ad-hoc sample
     fixtures["ended"] = StateView(
         catalog=cat,
         accounts=_sample_accounts(a1_machines=0, a1_rate=0.0, a2_machines=0, a2_rate=0.0),
@@ -682,7 +734,34 @@ def build_all_fixtures() -> dict[str, StateView]:
                 includes_others=True,
                 final_spend=True,
                 ended=EndedView(reason="idle"),
-            )
+                ended_at=_T0 - 5.0,
+            ),
+            MachineView(
+                id="adhoc-m1-nodata",
+                preset_id=None,
+                preset_name="临时微调 · L4",
+                index=0,
+                account="acct2@example.test",
+                gpu="L4",
+                session_name="cm-adhoc-m1-nodata01",
+                phase=MachinePhase.ended,
+                instances=[
+                    InstanceView(
+                        entry_id="qwen3-8b-fp8",
+                        name="Qwen3-8B FP8",
+                        kind=ModelKind.llm,
+                        served_name="qwen3-8b",
+                        state=InstanceState.stopped,
+                    )
+                ],
+                resources=None,
+                idle=None,
+                started_at=_T0 - 900.0,
+                data_at=None,
+                ended_at=_T0 - 600.0,
+                spend=SpendView(value=0.18, includes_others=False, final=True),
+                ended=EndedView(reason="user_stop"),
+            ),
         ],
         gateway=_gateway([_route("qwen3.8-27b", RouteState.not_running, None, None)]),
     )
@@ -732,6 +811,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 gpu="G4",
                 session_name="cm-p2-m1-alloc003",
                 phase=MachinePhase.alloc_failed,
+                ended_at=_T0 - 120.0,
                 failure=FailureView(message="412 TooManyAssignments：该账号会话数达上限"),
             ),
         ],
@@ -886,6 +966,8 @@ def build_all_fixtures() -> dict[str, StateView]:
                     ram_total_gib=180.0,
                     disk_used_gib=68.2,
                     disk_total_gib=235.0,
+                    cpu_percent=78.0,
+                    cpu_cores=12,
                     at=_T0 - 4.0,
                 ),
                 idle=IdleView(minutes=30, idle_seconds=None, release_at=None, busy=False),
@@ -965,6 +1047,8 @@ def build_all_fixtures() -> dict[str, StateView]:
                     ram_total_gib=180.0,
                     disk_used_gib=63.4,
                     disk_total_gib=235.0,
+                    cpu_percent=24.5,
+                    cpu_cores=12,
                     at=_T0 - 3.0,
                 ),
                 idle=IdleView(minutes=30, idle_seconds=180.0, release_at=_T0 + 1620.0, busy=False),
@@ -994,6 +1078,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 ],
                 started_at=_T0 - 7200.0,
                 data_at=_T0 - 3600.0,
+                ended_at=_T0 - 3600.0,
                 spend=SpendView(value=8.71, includes_others=True, final=True),
                 ended=EndedView(reason="not_serving"),
             ),

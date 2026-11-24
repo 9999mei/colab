@@ -12,12 +12,12 @@
       {
         "id": "A100",
         "vram_gib": 40.0,
-        "disk_gib": 166.0,
-        "disk_estimated": true
+        "disk_gib": 235.0,
+        "disk_estimated": false
       },
       {
         "id": "L4",
-        "vram_gib": 24.0,
+        "vram_gib": 22.0,
         "disk_gib": 166.0,
         "disk_estimated": true
       },
@@ -107,7 +107,7 @@
         {
           "id": "L4",
           "eligible": true,
-          "vram_gib": 24.0
+          "vram_gib": 22.0
         },
         {
           "id": "T4",
@@ -143,7 +143,7 @@
         {
           "id": "L4",
           "eligible": true,
-          "vram_gib": 24.0
+          "vram_gib": 22.0
         },
         {
           "id": "T4",
@@ -277,6 +277,8 @@
         "ram_total_gib": 180.0,
         "disk_used_gib": 63.4,
         "disk_total_gib": 235.0,
+        "cpu_percent": 24.5,
+        "cpu_cores": 12,
         "at": 1795420797.0
       },
       "idle": {
@@ -287,6 +289,7 @@
       },
       "started_at": 1795418400.0,
       "data_at": 1795420797.0,
+      "ended_at": null,
       "spend": {
         "value": 5.82,
         "includes_others": false,
@@ -325,6 +328,7 @@
       "idle": null,
       "started_at": 1795413600.0,
       "data_at": 1795417200.0,
+      "ended_at": 1795417200.0,
       "spend": {
         "value": 8.71,
         "includes_others": true,

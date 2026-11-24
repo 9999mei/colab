@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import time
@@ -87,16 +88,95 @@ def query_nvidia_smi() -> tuple[float, float]:
     return parse_nvidia_smi(proc.stdout)
 
 
+def parse_proc_stat(text: str) -> tuple[int, int]:
+    """Parse aggregate `cpu ` line from /proc/stat and return (idle_ticks, total_ticks)."""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if parts[0] != "cpu":
+            continue
+        if len(parts) < 5:
+            raise ValueError(f"unexpected /proc/stat cpu line: {line!r}")
+        ticks = [int(tok) for tok in parts[1:]]
+        if any(t < 0 for t in ticks):
+            raise ValueError(f"negative ticks in /proc/stat cpu line: {line!r}")
+        idle_ticks = ticks[3] + (ticks[4] if len(ticks) > 4 else 0)
+        # Columns 0..7 are user, nice, system, idle, iowait, irq, softirq, steal
+        # (guest/guest_nice at indices 8..9 are already included in user/nice).
+        total_ticks = sum(ticks[:8])
+        return idle_ticks, total_ticks
+    raise ValueError("aggregate cpu line missing from /proc/stat")
+
+
+def compute_cpu_percent(prev: tuple[int, int], cur: tuple[int, int]) -> float:
+    """Compute CPU utilization percent in [0.0, 100.0] from two (idle, total) snapshots."""
+    delta_total = cur[1] - prev[1]
+    if delta_total <= 0:
+        return 0.0
+    delta_idle = cur[0] - prev[0]
+    pct = (1.0 - (delta_idle / delta_total)) * 100.0
+    return round(max(0.0, min(100.0, pct)), 1)
+
+
+class CpuSampler:
+    """Stateful /proc/stat delta sampler (0.1s initial delta, zero-blocking across heartbeats)."""
+
+    def __init__(
+        self,
+        *,
+        stat_path: str | Path = "/proc/stat",
+        cpu_count_fn: Callable[[], int | None] = os.cpu_count,
+        first_sample_interval_s: float = 0.1,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._stat_path = Path(stat_path)
+        self._cpu_count_fn = cpu_count_fn
+        self._first_interval = float(first_sample_interval_s)
+        self._sleep_fn = sleep_fn
+        self._prev: tuple[int, int] | None = None
+
+    def _read_cores(self) -> int | None:
+        try:
+            count = self._cpu_count_fn()
+        except Exception:  # noqa: BLE001
+            return None
+        return int(count) if isinstance(count, int) and not isinstance(count, bool) and count >= 1 else None
+
+    def sample(self) -> tuple[float | None, int | None]:
+        cores = self._read_cores()
+        try:
+            cur = parse_proc_stat(self._stat_path.read_text(encoding="utf-8"))
+            if self._prev is None:
+                if self._first_interval > 0:
+                    self._sleep_fn(self._first_interval)
+                    nxt = parse_proc_stat(self._stat_path.read_text(encoding="utf-8"))
+                    self._prev = nxt
+                    return compute_cpu_percent(cur, nxt), cores
+                self._prev = cur
+                return None, cores
+            pct = compute_cpu_percent(self._prev, cur)
+            self._prev = cur
+            return pct, cores
+        except (OSError, ValueError):
+            return None, cores
+
+
 def sample_resources(
     *,
     vram_fn: Callable[[], tuple[float, float]] = query_nvidia_smi,
     meminfo_path: str | Path = "/proc/meminfo",
     disk_path: str | Path = "/content",
+    stat_path: str | Path = "/proc/stat",
+    cpu_sampler: CpuSampler | None = None,
     clock_fn: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     vram_used, vram_total = vram_fn()
     ram_used, ram_total = parse_meminfo(Path(meminfo_path).read_text(encoding="utf-8"))
     disk_used, disk_total, _ = sample_disk(disk_path)
+    sampler = cpu_sampler if cpu_sampler is not None else CpuSampler(stat_path=stat_path)
+    cpu_percent, cpu_cores = sampler.sample()
     return {
         "vram_used_gib": vram_used,
         "vram_total_gib": vram_total,
@@ -104,6 +184,8 @@ def sample_resources(
         "ram_total_gib": ram_total,
         "disk_used_gib": disk_used,
         "disk_total_gib": disk_total,
+        "cpu_percent": cpu_percent,
+        "cpu_cores": cpu_cores,
         "at": float(clock_fn()),
     }
 

@@ -304,7 +304,7 @@ class TestManagerServer(unittest.TestCase):
             srv.start()
             try:
                 p = srv.bound_port
-                self.assertEqual(len(ROUTES), 20)
+                self.assertEqual(len(ROUTES), 22)
 
                 # Static index.html + ping
                 st_idx, html = self._req(p, "GET", "/")
@@ -418,6 +418,131 @@ class TestManagerServer(unittest.TestCase):
                 st_cat, b_cat = self._req(p, "POST", "/api/catalog/reload", body={})
                 self.assertEqual(st_cat, 200)
                 self.assertIsNone(json.loads(b_cat)["error"])
+            finally:
+                srv.stop()
+
+    def test_deploy_clear_ended_and_preset_check_routes_mounted(self) -> None:
+        """ST-2 route-mount check: POST /api/deploy, DELETE /api/machines/ended, extended /api/presets/check."""
+        with tempfile.TemporaryDirectory() as td:
+            app, srv, _ = _build_app(Path(td))
+            _seed_account(app, "a1@example.test", balance=100.0, eligible=("G4", "A100", "L4", "T4"))
+            _seed_account(app, "a2@example.test", balance=100.0, eligible=("G4", "A100", "L4", "T4"))
+            pid = app.presets.create(
+                PresetDraft.model_validate(
+                    {
+                        "name": "双机预设",
+                        "idle_minutes": 30,
+                        "machines": [
+                            {"account": "a1@example.test", "gpu": "G4", "models": ["qwen3.8-27b-uc-1m"]},
+                            {"account": "a2@example.test", "gpu": "G4", "models": ["qwen3-8b-fp8"]},
+                        ],
+                    }
+                )
+            )
+            srv.start()
+            try:
+                p = srv.bound_port
+                # 1. Missing source_preset_id -> 404 on BOTH /api/presets/check and /api/deploy.
+                dual_body = {
+                    "name": "双机预设",
+                    "idle_minutes": 30,
+                    "machines": [
+                        {"account": "a1@example.test", "gpu": "G4", "models": ["qwen3.8-27b-uc-1m"]},
+                        {"account": "a2@example.test", "gpu": "G4", "models": ["qwen3-8b-fp8"]},
+                    ],
+                }
+                st_c404, b_c404 = self._req(
+                    p, "POST", "/api/presets/check", body={**dual_body, "source_preset_id": "p-nope"}
+                )
+                self.assertEqual(st_c404, 404)
+                self.assertEqual(ErrorResponse.model_validate_json(b_c404).error.code, "not_found")
+
+                st_d404, b_d404 = self._req(
+                    p, "POST", "/api/deploy", body={"draft": dual_body, "source_preset_id": "p-nope"}
+                )
+                self.assertEqual(st_d404, 404)
+                self.assertEqual(ErrorResponse.model_validate_json(b_d404).error.code, "not_found")
+
+                # 2. Deploy dual preset via POST /api/deploy -> 202 with preset_id bound.
+                st_d1, b_d1 = self._req(
+                    p,
+                    "POST",
+                    "/api/deploy",
+                    body={"draft": dual_body, "source_preset_id": pid, "update_preset": False},
+                )
+                self.assertEqual(st_d1, 202)
+                d1 = json.loads(b_d1)
+                self.assertEqual(d1["preset_id"], pid)
+                self.assertEqual(len(d1["machine_ids"]), 2)
+
+                # 3. Anti-fake-green (B-1): when ALL machines are active (starts==[]),
+                #    unmodified /api/presets/check MUST return ok=False (model_taken)!
+                st_all, b_all = self._req(
+                    p,
+                    "POST",
+                    "/api/presets/check",
+                    body={**dual_body, "source_preset_id": pid, "update_preset": False},
+                )
+                self.assertEqual(st_all, 200)
+                fit_all = json.loads(b_all)
+                self.assertFalse(fit_all["ok"])
+                self.assertTrue(any(r["code"] == "model_taken" for r in fit_all["reasons"]))
+
+                # 4. Partial state (machine 1 alloc_failed) -> unmodified /api/presets/check returns ok=True!
+                m_fail = d1["machine_ids"][1]
+                app.deploy.apply_allocation_result(m_fail, AllocationResult(ok=False, error="412"))
+                st_part, b_part = self._req(
+                    p,
+                    "POST",
+                    "/api/presets/check",
+                    body={**dual_body, "source_preset_id": pid, "update_preset": False},
+                )
+                self.assertEqual(st_part, 200)
+                self.assertTrue(json.loads(b_part)["ok"])
+
+                # 5. Tweaked one-shot deploy via POST /api/deploy -> 202 with preset_id=None.
+                adhoc_body = {
+                    "name": "临时生图",
+                    "idle_minutes": 60,
+                    "machines": [
+                        {"account": "a2@example.test", "gpu": "G4", "models": ["qwen-image-2.1-uc"]}
+                    ],
+                }
+                st_ad, b_ad = self._req(
+                    p,
+                    "POST",
+                    "/api/deploy",
+                    body={"draft": adhoc_body, "source_preset_id": pid, "update_preset": False},
+                )
+                self.assertEqual(st_ad, 202)
+                ad = json.loads(b_ad)
+                self.assertIsNone(ad["preset_id"])
+                self.assertEqual(len(ad["machine_ids"]), 1)
+
+                # 6. DELETE /api/machines/ended without Content-Type: application/json -> 415.
+                st_415, b_415 = self._req(
+                    p, "DELETE", "/api/machines/ended", json_header=False, headers={"Content-Type": "text/plain"}
+                )
+                self.assertEqual(st_415, 415)
+                self.assertEqual(
+                    ErrorResponse.model_validate_json(b_415).error.code, "unsupported_media_type"
+                )
+
+                # 7. DELETE /api/machines/ended clears alloc_failed (1) while keeping 2 active machines.
+                st_clr, b_clr = self._req(p, "DELETE", "/api/machines/ended", body={})
+                self.assertEqual(st_clr, 200)
+                self.assertEqual(json.loads(b_clr), {"cleared": 1})
+
+                st_clr2, b_clr2 = self._req(p, "DELETE", "/api/machines/ended", body={})
+                self.assertEqual(st_clr2, 200)
+                self.assertEqual(json.loads(b_clr2), {"cleared": 0})
+
+                # 8. StateView validates cleanly with ad-hoc preset_id=None and remaining active machines.
+                st_s, b_s = self._req(p, "GET", "/api/state")
+                self.assertEqual(st_s, 200)
+                sv = StateView.model_validate_json(b_s)
+                self.assertEqual(len(sv.machines), 2)
+                self.assertTrue(any(m.preset_id is None for m in sv.machines))
             finally:
                 srv.stop()
 

@@ -41,7 +41,7 @@ class ActiveMachineInfo:
 
     machine_id: str
     account: str
-    preset_id: str
+    preset_id: str | None
     preset_name: str
     served_names: frozenset[str]
 
@@ -245,10 +245,15 @@ def fit(
                     )
                 if entry.served_name in active_by_served:
                     owner = active_by_served[entry.served_name]
+                    owner_label = (
+                        f"预设「{owner.preset_name}」"
+                        if owner.preset_id
+                        else f"「{owner.preset_name}」"
+                    )
                     m_reasons.append(
                         FitReason(
                             code=FitReasonCode.model_taken,
-                            message=f"{label} 模型 {entry.served_name} 已由预设「{owner.preset_name}」提供",
+                            message=f"{label} 模型 {entry.served_name} 已由{owner_label}提供",
                         )
                     )
 

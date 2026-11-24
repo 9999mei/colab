@@ -87,16 +87,30 @@ class MachineLogBook:
         if not self.path.is_file():
             return []
         entries: list[LogLineView] = []
-        with open(self.path, "r", encoding="utf-8", errors="replace") as fp:
-            for raw in fp:
-                raw = raw.strip()
-                if not raw:
-                    continue
-                try:
-                    entries.append(LogLineView.model_validate(json.loads(raw)))
-                except Exception:  # noqa: BLE001
-                    continue
+        try:
+            with open(self.path, "r", encoding="utf-8", errors="replace") as fp:
+                for raw in fp:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        entries.append(LogLineView.model_validate(json.loads(raw)))
+                    except Exception:  # noqa: BLE001
+                        continue
+        except FileNotFoundError:
+            return []
         return entries
+
+    def delete_files(self) -> None:
+        """Delete primary and rotated log files under lock (safe with concurrent readers)."""
+        backup = self.path.with_suffix(self.path.suffix + ".1")
+        with self._lock:
+            for target in (self.path, backup):
+                try:
+                    target.unlink()
+                except FileNotFoundError:
+                    pass
+            self._seq = 0
 
     def read(self, *, after: int = 0) -> LogView:
         with self._lock:

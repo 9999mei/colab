@@ -97,6 +97,56 @@ class TestVm(unittest.TestCase):
         with self.assertRaises(vm.VmProtocolError):
             vm.parse_status(json.dumps(bad_phase))
 
+    def test_parse_status_resources_accepts_legacy_7_and_cpu_9_keys_rejects_invalid(self) -> None:
+        # 1. Legacy 7-key resources (missing cpu_percent/cpu_cores) passes cleanly.
+        legacy = _valid_status_dict()
+        st_leg = vm.parse_status(json.dumps(legacy))
+        self.assertIsNotNone(st_leg.resources)
+        assert st_leg.resources is not None
+        self.assertNotIn("cpu_percent", st_leg.resources)
+
+        # 2. 9-key resources with explicit None passes cleanly.
+        with_none = _valid_status_dict()
+        with_none["resources"]["cpu_percent"] = None
+        with_none["resources"]["cpu_cores"] = None
+        st_none = vm.parse_status(json.dumps(with_none))
+        assert st_none.resources is not None
+        self.assertIsNone(st_none.resources["cpu_percent"])
+        self.assertIsNone(st_none.resources["cpu_cores"])
+
+        # 3. 9-key resources with valid numeric bounds passes.
+        with_cpu = _valid_status_dict()
+        with_cpu["resources"]["cpu_percent"] = 42.5
+        with_cpu["resources"]["cpu_cores"] = 12
+        st_cpu = vm.parse_status(json.dumps(with_cpu))
+        assert st_cpu.resources is not None
+        self.assertEqual(st_cpu.resources["cpu_percent"], 42.5)
+        self.assertEqual(st_cpu.resources["cpu_cores"], 12)
+
+        # 4. Out-of-range, bool, non-finite, or unknown extra keys are rejected with VmProtocolError.
+        for bad_patch in (
+            {"cpu_percent": -0.1},
+            {"cpu_percent": 100.1},
+            {"cpu_percent": True},
+            {"cpu_percent": "50"},
+            {"cpu_cores": 0},
+            {"cpu_cores": -4},
+            {"cpu_cores": True},
+            {"cpu_cores": 4.5},
+            {"bogus_metric": 1},
+        ):
+            doc = _valid_status_dict()
+            doc["resources"].update(bad_patch)
+            with self.assertRaises(vm.VmProtocolError, msg=f"should reject {bad_patch}"):
+                vm.parse_status(json.dumps(doc))
+
+        # Non-finite float (NaN / Inf) rejected directly in validator as well.
+        for non_finite in (float("nan"), float("inf"), float("-inf")):
+            doc_nf = _valid_status_dict()["resources"]
+            doc_nf["cpu_percent"] = non_finite
+            with self.assertRaises(vm.VmProtocolError):
+                vm._validate_resources(doc_nf)
+
     def test_build_bundle_tar_contains_agent_package_and_plan_without_pycache(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent.parent
         tar_bytes = vm.build_bundle_tar(

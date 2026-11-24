@@ -12,12 +12,12 @@
       {
         "id": "A100",
         "vram_gib": 40.0,
-        "disk_gib": 166.0,
-        "disk_estimated": true
+        "disk_gib": 235.0,
+        "disk_estimated": false
       },
       {
         "id": "L4",
-        "vram_gib": 24.0,
+        "vram_gib": 22.0,
         "disk_gib": 166.0,
         "disk_estimated": true
       },
@@ -107,7 +107,7 @@
         {
           "id": "L4",
           "eligible": true,
-          "vram_gib": 24.0
+          "vram_gib": 22.0
         },
         {
           "id": "T4",
@@ -143,7 +143,7 @@
         {
           "id": "L4",
           "eligible": true,
-          "vram_gib": 24.0
+          "vram_gib": 22.0
         },
         {
           "id": "T4",
@@ -257,6 +257,7 @@
       "idle": null,
       "started_at": 1795414680.0,
       "data_at": 1795420795.0,
+      "ended_at": 1795420795.0,
       "spend": {
         "value": 14.81,
         "includes_others": true,
@@ -266,6 +267,47 @@
       "release_error": null,
       "ended": {
         "reason": "idle"
+      }
+    },
+    {
+      "id": "adhoc-m1-nodata",
+      "preset_id": null,
+      "preset_name": "临时微调 · L4",
+      "index": 0,
+      "account": "acct2@example.test",
+      "gpu": "L4",
+      "session_name": "cm-adhoc-m1-nodata01",
+      "phase": "ended",
+      "alert": null,
+      "allocating": null,
+      "steps": [],
+      "instances": [
+        {
+          "entry_id": "qwen3-8b-fp8",
+          "name": "Qwen3-8B FP8",
+          "kind": "llm",
+          "served_name": "qwen3-8b",
+          "state": "stopped",
+          "progress": null,
+          "error": null,
+          "compute_backend": null,
+          "images_done": null
+        }
+      ],
+      "resources": null,
+      "idle": null,
+      "started_at": 1795419900.0,
+      "data_at": null,
+      "ended_at": 1795420200.0,
+      "spend": {
+        "value": 0.18,
+        "includes_others": false,
+        "final": true
+      },
+      "failure": null,
+      "release_error": null,
+      "ended": {
+        "reason": "user_stop"
       }
     }
   ],

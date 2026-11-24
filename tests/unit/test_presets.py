@@ -16,7 +16,7 @@ from manager.contract import (
     PresetMachineDraft,
 )
 from manager.placement import AccountFacts
-from manager.presets import PresetManager
+from manager.presets import PresetManager, apply_create_in_doc, apply_update_in_doc, same_draft
 from manager.store import JsonStore
 from tests.fixtures.catalog import REAL_CATALOG_PATH
 
@@ -110,6 +110,33 @@ class TestPresets(unittest.TestCase):
             )
             self.assertFalse(over_res.ok)
             self.assertIn(FitReasonCode.vram_over, [r.code for r in over_res.reasons])
+
+    def test_same_draft_normalization_and_in_doc_mutators(self) -> None:
+        d1 = _sample_draft("日常对话", gpu="G4", models=["qwen3-8b-fp8"])
+        d_case = PresetDraft(
+            name="日常对话",
+            idle_minutes=30,
+            machines=[
+                PresetMachineDraft(
+                    account="  A1@Example.Test ",
+                    gpu="G4",
+                    models=["qwen3-8b-fp8"],
+                )
+            ],
+        )
+        self.assertTrue(same_draft(d1, d_case))
+        self.assertFalse(same_draft(d1, _sample_draft("日常对话", gpu="L4", models=["qwen3-8b-fp8"])))
+        self.assertFalse(same_draft(d1, _sample_draft("改名", gpu="G4", models=["qwen3-8b-fp8"])))
+
+        doc: dict = {}
+        pid = apply_create_in_doc(doc, d1)
+        self.assertIn(pid, doc["presets"])
+        apply_update_in_doc(doc, pid, _sample_draft("已更新", gpu="L4"))
+        self.assertEqual(doc["presets"][pid]["name"], "已更新")
+        self.assertEqual(doc["presets"][pid]["machines"][0]["gpu"], "L4")
+        with self.assertRaises(ApiError) as ctx:
+            apply_update_in_doc(doc, "p-nope", d1)
+        self.assertEqual(ctx.exception.code, ErrorCode.not_found)
 
 
 if __name__ == "__main__":

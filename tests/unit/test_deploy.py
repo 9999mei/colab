@@ -1377,6 +1377,316 @@ class TestDeploy(unittest.TestCase):
             self.assertFalse(env.deploy.is_bootstrapping(mid))
             self.assertEqual(env.deploy.get_record(mid).phase, MachinePhase.failed)
 
+    def test_ended_at_all_five_terminal_paths_and_clear_ended_machines(self) -> None:
+        """ST-2: all 5 terminal transitions stamp ended_at; clear_ended cleans files & skips disk write at 0."""
+        from manager.deploy_models import MachineRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            env = _Env(base, list_fn=lambda _p: [])
+            env.add_ready_account("a1@example.test")
+            env.add_ready_account("a2@example.test")
+
+            # 1. Cancelled allocation -> ended + ended_at
+            m_cancel_ids, pid_c = env.deploy.start_deploy(
+                PresetDraft(
+                    name="临时取消",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            self.assertIsNone(pid_c)
+            m_cancel = m_cancel_ids[0]
+            self.assertTrue(m_cancel.startswith("adhoc-m1-"))
+            # Verify ad-hoc socket paths stay well within MAX_UNIX_SOCKET_BYTES (100B).
+            self.assertLessEqual(len(str(env.cfg.master_socket(m_cancel)).encode("utf-8")), 100)
+            self.assertLessEqual(len(str(env.cfg.forward_socket(m_cancel, 0)).encode("utf-8")), 100)
+            env.clock.advance(10.0)
+            t_cancel = env.clock.now()
+            env.deploy.apply_allocation_result(
+                m_cancel, allocation.AllocationResult(ok=False, cancelled=True)
+            )
+            rec_cancel = env.deploy.get_record(m_cancel)
+            self.assertIsNone(rec_cancel.preset_id)
+            self.assertEqual(rec_cancel.ended_at, t_cancel)
+            # Persistence round-trip preserves preset_id=None (never "None") and ended_at.
+            rt = MachineRecord.from_dict(rec_cancel.to_dict())
+            self.assertIsNone(rt.preset_id)
+            self.assertEqual(rt.ended_at, t_cancel)
+
+            # 2. Allocation failure -> alloc_failed + ended_at
+            m_af = env.deploy.start_deploy(
+                PresetDraft(
+                    name="临时申请失败",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )[0][0]
+            env.clock.advance(10.0)
+            t_af = env.clock.now()
+            env.deploy.apply_allocation_result(
+                m_af, allocation.AllocationResult(ok=False, error="412")
+            )
+            self.assertEqual(env.deploy.get_record(m_af).phase, MachinePhase.alloc_failed)
+            self.assertEqual(env.deploy.get_record(m_af).ended_at, t_af)
+
+            # 3. observe_assignments disappearance -> ended + ended_at
+            m_obs = env.deploy.start_deploy(
+                PresetDraft(
+                    name="临时自释放",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )[0][0]
+            env.deploy.apply_allocation_result(
+                m_obs,
+                allocation.AllocationResult(
+                    ok=True, assignment=ServerAssignment("m-s-obs", "G4", "GPU", "STANDARD", "t", "u")
+                ),
+            )
+            env.clock.advance(15.0)
+            t_obs = env.clock.now()
+            env.deploy.observe_assignments("a1@example.test", [])
+            self.assertEqual(env.deploy.get_record(m_obs).ended_at, t_obs)
+
+            # 4. reconnect_machine missing endpoint -> ended + ended_at
+            m_rec = env.deploy.start_deploy(
+                PresetDraft(
+                    name="临时重连失踪",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )[0][0]
+            env.deploy.apply_allocation_result(
+                m_rec,
+                allocation.AllocationResult(
+                    ok=True, assignment=ServerAssignment("m-s-rec", "G4", "GPU", "STANDARD", "t", "u")
+                ),
+            )
+            env.clock.advance(15.0)
+            t_rec = env.clock.now()
+            self.assertFalse(env.deploy.reconnect_machine(m_rec))
+            self.assertEqual(env.deploy.get_record(m_rec).ended_at, t_rec)
+
+            # 5. stop_machine -> ended + ended_at
+            m_stop = env.deploy.start_deploy(
+                PresetDraft(
+                    name="临时手停",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )[0][0]
+            env.deploy.apply_allocation_result(
+                m_stop,
+                allocation.AllocationResult(
+                    ok=True, assignment=ServerAssignment("m-s-stop", "G4", "GPU", "STANDARD", "t", "u")
+                ),
+            )
+            env.clock.advance(15.0)
+            t_stop = env.clock.now()
+            env.deploy.stop_machine(m_stop, reason="user_stop", async_run=False)
+            self.assertEqual(env.deploy.get_record(m_stop).ended_at, t_stop)
+
+            # Keep 1 active machine + create log/.log.1/.exec.log files for m_stop.
+            m_live = env.deploy.start_deploy(
+                PresetDraft(
+                    name="活跃机",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a2@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )[0][0]
+            env.deploy.append_log(m_stop, LogSource.local, "本机", "hello")
+            p_log = env.cfg.machine_log_path(m_stop)
+            p_bak = p_log.with_suffix(".log.1")
+            p_exec = env.cfg.logs_dir / f"{m_stop}.exec.log"
+            p_bak.write_text("rotated\n", encoding="utf-8")
+            p_exec.write_text("exec\n", encoding="utf-8")
+
+            cleared = env.deploy.clear_ended_machines()
+            self.assertEqual(cleared, 5)
+            self.assertEqual([r.id for r in env.deploy.list_records()], [m_live])
+            self.assertFalse(p_log.exists())
+            self.assertFalse(p_bak.exists())
+            self.assertFalse(p_exec.exists())
+
+            # Second clear when 0 terminal machines exist returns 0 AND skips store.update write.
+            writes = 0
+            orig_update = env.store.update
+
+            def _counting_update(fn):
+                nonlocal writes
+                writes += 1
+                return orig_update(fn)
+
+            env.store.update = _counting_update  # type: ignore[method-assign]
+            self.assertEqual(env.deploy.clear_ended_machines(), 0)
+            self.assertEqual(writes, 0)
+
+    def test_start_deploy_four_branches_atomic_rollback_and_model_taken(self) -> None:
+        """ST-2: POST /api/deploy 4 branches, single JsonStore.update atomicity, and ad-hoc model_taken."""
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td))
+            env.add_ready_account("a1@example.test")
+            env.add_ready_account("a2@example.test")
+
+            pid_dual = env.presets.create(
+                PresetDraft(
+                    name="双机模板",
+                    idle_minutes=30,
+                    machines=[
+                        PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3.8-27b-uc-1m"]),
+                        PresetMachineDraft(account="a2@example.test", gpu="G4", models=["qwen3-8b-fp8"]),
+                    ],
+                )
+            )
+            # Branch 1 (unmodified partial redeploy — Decision #9).
+            mids_1, bound_1 = env.deploy.start_deploy(
+                env.presets.get(pid_dual).to_draft(), source_preset_id=pid_dual, update_preset=False
+            )
+            self.assertEqual(bound_1, pid_dual)
+            self.assertEqual(len(mids_1), 2)
+            env.deploy.apply_allocation_result(
+                mids_1[1], allocation.AllocationResult(ok=False, error="412")
+            )
+            mids_patch, bound_patch = env.deploy.start_deploy(
+                env.presets.get(pid_dual).to_draft(), source_preset_id=pid_dual, update_preset=False
+            )
+            self.assertEqual(bound_patch, pid_dual)
+            self.assertEqual(len(mids_patch), 1)
+            self.assertEqual(env.deploy.get_record(mids_patch[0]).index, 1)
+
+            # All machines running -> unmodified Branch 1 raises 409 preset_busy.
+            with self.assertRaises(ApiError) as ctx_busy:
+                env.deploy.start_deploy(
+                    env.presets.get(pid_dual).to_draft(), source_preset_id=pid_dual, update_preset=False
+                )
+            self.assertEqual(ctx_busy.exception.code, ErrorCode.preset_busy)
+
+            # Branch 3 with busy preset -> 409 preset_busy, preset NOT mutated.
+            tweaked_img = PresetDraft(
+                name="双机模板（改图）",
+                idle_minutes=60,
+                machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen-image-2.1-uc"])],
+            )
+            with self.assertRaises(ApiError) as ctx_b3_busy:
+                env.deploy.start_deploy(tweaked_img, source_preset_id=pid_dual, update_preset=True)
+            self.assertEqual(ctx_b3_busy.exception.code, ErrorCode.preset_busy)
+            self.assertEqual(env.presets.get(pid_dual).name, "双机模板")
+
+            # Branch 2 (tweaked template, update_preset=False) -> ad-hoc deploy, does NOT mutate or lock template!
+            pid_tpl = env.presets.create(
+                PresetDraft(
+                    name="空白参考模板",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="L4", models=["qwen3-8b-fp8"])],
+                )
+            )
+            mids_adhoc, bound_adhoc = env.deploy.start_deploy(
+                tweaked_img, source_preset_id=pid_tpl, update_preset=False
+            )
+            self.assertIsNone(bound_adhoc)
+            self.assertIsNone(env.deploy.get_record(mids_adhoc[0]).preset_id)
+            self.assertFalse(env.deploy.has_non_terminal_for_preset(pid_tpl))
+            self.assertEqual(env.presets.get(pid_tpl).name, "空白参考模板")
+
+            # Decision #8 + B-2: duplicate model against ad-hoc machine refused WITHOUT mislabeling as "预设".
+            with self.assertRaises(ApiError) as ctx_dup:
+                env.deploy.start_deploy(tweaked_img)
+            self.assertEqual(ctx_dup.exception.code, ErrorCode.deploy_refused)
+            self.assertIn("已由「双机模板（改图）」提供", ctx_dup.exception.message)
+            self.assertNotIn("已由预设「双机模板（改图）」提供", ctx_dup.exception.message)
+
+            # Branch 3 fit failure -> 409 deploy_refused without mutating idle preset.
+            over_vram = PresetDraft(
+                name="爆显存",
+                idle_minutes=30,
+                machines=[
+                    PresetMachineDraft(
+                        account="a1@example.test",
+                        gpu="L4",
+                        models=["qwen3.8-27b-official-1m"],
+                    )
+                ],
+            )
+            with self.assertRaises(ApiError) as ctx_over:
+                env.deploy.start_deploy(over_vram, source_preset_id=pid_tpl, update_preset=True)
+            self.assertEqual(ctx_over.exception.code, ErrorCode.deploy_refused)
+            self.assertEqual(env.presets.get(pid_tpl).name, "空白参考模板")
+
+            # Branch 3 atomic rollback when JsonStore.update fails on disk: neither preset nor memory mutates.
+            valid_off = PresetDraft(
+                name="官方27B模板",
+                idle_minutes=15,
+                machines=[
+                    PresetMachineDraft(
+                        account="a2@example.test",
+                        gpu="G4",
+                        models=["qwen3.8-27b-official-1m"],
+                    )
+                ],
+            )
+            orig_update = env.store.update
+            records_before = len(env.deploy.list_records())
+
+            def _fail_update(_fn):
+                raise OSError("simulated disk full")
+
+            env.store.update = _fail_update  # type: ignore[method-assign]
+            with self.assertRaises(OSError):
+                env.deploy.start_deploy(valid_off, source_preset_id=pid_tpl, update_preset=True)
+            env.store.update = orig_update  # type: ignore[method-assign]
+            self.assertEqual(env.presets.get(pid_tpl).name, "空白参考模板")
+            self.assertEqual(len(env.deploy.list_records()), records_before)
+
+            # Branch 3 success: single JsonStore.update commits both preset and machine atomically.
+            store_calls = 0
+
+            def _count_update(fn):
+                nonlocal store_calls
+                store_calls += 1
+                return orig_update(fn)
+
+            env.store.update = _count_update  # type: ignore[method-assign]
+            mids_b3, bound_b3 = env.deploy.start_deploy(
+                valid_off, source_preset_id=pid_tpl, update_preset=True
+            )
+            env.store.update = orig_update  # type: ignore[method-assign]
+            self.assertEqual(store_calls, 1)
+            self.assertEqual(bound_b3, pid_tpl)
+            self.assertEqual(env.presets.get(pid_tpl).name, "官方27B模板")
+            self.assertEqual(env.deploy.get_record(mids_b3[0]).preset_id, pid_tpl)
+
+            # Branch 4b (source_preset_id=None, update_preset=True) creates preset + binds machine in 1 store.update.
+            env.deploy.stop_machine(mids_b3[0], async_run=False)
+            store_calls = 0
+            env.store.update = _count_update  # type: ignore[method-assign]
+            mids_b4, bound_b4 = env.deploy.start_deploy(
+                PresetDraft(
+                    name="空白另存预设",
+                    idle_minutes=30,
+                    machines=[
+                        PresetMachineDraft(
+                            account="a2@example.test",
+                            gpu="G4",
+                            models=["qwen3.8-27b-official-1m"],
+                        )
+                    ],
+                ),
+                source_preset_id=None,
+                update_preset=True,
+            )
+            env.store.update = orig_update  # type: ignore[method-assign]
+            self.assertEqual(store_calls, 1)
+            self.assertIsNotNone(bound_b4)
+            assert bound_b4 is not None
+            self.assertEqual(env.presets.get(bound_b4).name, "空白另存预设")
+            self.assertEqual(env.deploy.get_record(mids_b4[0]).preset_id, bound_b4)
+
+            # Missing source_preset_id -> 404 not_found.
+            with self.assertRaises(ApiError) as ctx_404:
+                env.deploy.start_deploy(valid_off, source_preset_id="p-missing", update_preset=False)
+            self.assertEqual(ctx_404.exception.code, ErrorCode.not_found)
+
 
 if __name__ == "__main__":
     unittest.main()

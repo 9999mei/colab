@@ -21,7 +21,7 @@ from agent.protocol import (
     PLAN_FILENAME,
     STATUS_FILENAME,
 )
-from agent.resources import query_nvidia_smi, run_preflight, sample_disk, sample_resources
+from agent.resources import CpuSampler, query_nvidia_smi, run_preflight, sample_disk, sample_resources
 from agent.status import StatusStore
 from agent.watchdog import Watchdog, init_idle_minutes_file, read_idle_minutes, release_loop
 
@@ -364,8 +364,13 @@ def run_agent(
         watchdog = Watchdog(deploy_started_at=deploy_started_at)
         release_started = threading.Event()
         effective_vram_fn = (lambda: (0.0, 0.0)) if plan.is_cpu else vram_fn
+        cpu_sampler = CpuSampler(sleep_fn=sleep_fn)
         sample_res = resources_fn or (
-            lambda: sample_resources(vram_fn=effective_vram_fn, clock_fn=clock_fn)
+            lambda: sample_resources(
+                vram_fn=effective_vram_fn,
+                cpu_sampler=cpu_sampler,
+                clock_fn=clock_fn,
+            )
         )
 
         def _trigger_release(reason: str) -> None:

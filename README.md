@@ -3,8 +3,8 @@
 在本机通过一个网页（`http://127.0.0.1:8766`）管理多个 Google Colab 账号，按预设自动申请 GPU、部署 `models.json` 中的模型、监控整机显存/内存/磁盘与账号余额，并通过一个带 API Key 鉴权的局域网统一网关（`http://<本机局域网IP>:8000`）对外提供模型接口。
 
 ```text
-本机浏览器 ──▶ 管理页 (127.0.0.1:8766) ──▶ 多账号部署/监控 ──(SSH ControlMaster + Unix 套接字转发)──▶ Colab VM (agent + vLLM)
-本机 / 局域网设备 ──(带 API Key)──▶ 统一网关 (0.0.0.0:8000) ──(/v1/* · /image/<名>/* · /video/<名>/*)──▶ 对应模型 Unix 套接字
+本机浏览器 ──▶ 管理页 (127.0.0.1:8766) ──▶ 多账号部署/监控 ──(SSH ControlMaster + Unix 套接字转发)──▶ Colab VM (agent + vLLM / ComfyUI)
+本机 / 局域网设备 ──(带 API Key)──▶ 统一网关 (0.0.0.0:8000) ──(/v1/* · /image/<名>/* & /ws · /video/<名>/*)──▶ 对应模型 Unix 套接字
 ```
 
 ---
@@ -70,7 +70,7 @@ cd ~/桌面/colab
 | 前缀 | 用途 | 说明 |
 |---|---|---|
 | `/v1/*` | LLM（OpenAI & Anthropic 兼容） | `GET /v1/models` 仅列当前可用 LLM；`POST /v1/chat/completions`、`/v1/completions`、`/v1/messages`、`/v1/messages/count_tokens` 按请求体 `model` 字段转发 |
-| `/image/<模型名>/*` | 图像生成（第 2 期接入） | 剥离 `/image/<模型名>` 前缀转发至对应 ComfyUI 实例 |
+| `/image/<模型名>/*` 与 `/image/<模型名>/ws` | 图像生成与 4K 放大（ComfyUI） | 剥离 `/image/<模型名>` 前缀转发 HTTP（`/upload/image`、`/prompt`、`/api/jobs`、`/view` 等）及原始字节 WebSocket 实时进度 |
 | `/video/<模型名>/*` | 视频生成（第 3 期接入） | 剥离 `/video/<模型名>` 前缀转发至对应视频实例 |
 
 常见错误码：`401 invalid_api_key`（鉴权失败）、`404 model_not_found` / `unknown_path`（目录无此模型或未知路径）、`503 not_deployed` / `not_ready`（目录中有该模型但未运行或正在部署中）、`502 upstream_unreachable`（转发上游异常）。
@@ -118,6 +118,46 @@ client = Anthropic(base_url="http://<HOST>:8000", api_key="<KEY>")  # 不带 /v1
 ```
 （注：WebSearch 为 Anthropic 服务端工具，自建 vLLM 后端不支持。）
 
+### 图像生成与 4K 放大调用（`/image/<模型名>/*` 与 `/ws`）
+
+- **仅限带 Key 的 API 客户端**：所有 `/image/<模型名>/*` 与 WebSocket `/image/<模型名>/ws` 请求都必须携带 `Authorization: Bearer <KEY>` 或 `x-api-key: <KEY>`，**不提供**浏览器免鉴权直开原生 ComfyUI 界面的通道。
+- 管理页「网关」区对 `/image` 路由点击「测试一下」时，会经真实网关运行一张零权重 64×48 轻量自测图并自动删除生成的 `consolesmoke_*` 文件（不计入已出图统计）。
+
+**curl（上传参考图 → 提交工作流 → 查状态 → 下载成品 PNG）**
+```bash
+# 1. 上传参考图（多图编辑可重复上传）
+curl -fsS -X POST "http://<HOST>:8000/image/qwen-image-2.1/upload/image" \
+  -H "x-api-key: <KEY>" \
+  -F "image=@ref1.png"
+
+# 2. 提交 ComfyUI API 工作流 JSON（prompt.json 中可串联 Qwen-Image 2.1 2K 与 SeedVR2 4K 放大）
+curl -fsS -X POST "http://<HOST>:8000/image/qwen-image-2.1/prompt" \
+  -H "Authorization: Bearer <KEY>" \
+  -H "Content-Type: application/json" \
+  --data-binary @prompt.json
+
+# 3. 轮询任务状态并下载输出 PNG
+curl -fsS "http://<HOST>:8000/image/qwen-image-2.1/api/jobs/<PROMPT_ID>" \
+  -H "Authorization: Bearer <KEY>"
+
+curl -fsS "http://<HOST>:8000/image/qwen-image-2.1/view?filename=<FILENAME>&type=output" \
+  -H "Authorization: Bearer <KEY>" -o output.png
+```
+
+**Python（WebSocket 实时进度监听，带 API Key）**
+```python
+import asyncio, json, websockets
+
+async def watch(host: str, key: str, client_id: str) -> None:
+    uri = f"ws://{host}:8000/image/qwen-image-2.1/ws?clientId={client_id}"
+    async with websockets.connect(uri, additional_headers={"Authorization": f"Bearer {key}"}) as ws:
+        async for msg in ws:
+            if isinstance(msg, str):
+                print(json.loads(msg).get("type"))
+
+asyncio.run(watch("<HOST>", "<KEY>", "my-client-1"))
+```
+
 ---
 
 ## 5. 模型目录与硬件规格（`models.json`）
@@ -125,11 +165,17 @@ client = Anthropic(base_url="http://<HOST>:8000", api_key="<KEY>")  # 不带 /v1
 `models.json` 是模型、GPU 规格、引擎磁盘开销与单账号并发上限的唯一配置来源。修改后可在管理页点击「重新加载目录」即时生效；若文件存在语法或字段错误，管理器会保留最后一份有效目录并在顶部报错，**正在运行的模型转发不受影响**。
 
 - **单账号并发上限**：`platform.max_machines_per_account = 2`（经真实 T4 并发实测确认同账号可同时申请 2 台）。
-- **内置 LLM 条目**：
+- **内置 LLM 条目（`vllm` 引擎，额外引擎盘 `12 GB`）**：
   - `qwen3.8-27b-uc-1m`（模型名 `qwen3.8-27b`，1M 上下文，约 65 GB 显存 / 31 GB 磁盘）
   - `qwen3.8-27b-uc-512k`（模型名 `qwen3.8-27b-512k`，512K 上下文，约 55 GB 显存 / 31 GB 磁盘）
   - `qwen3.8-27b-official-1m`（模型名 `qwen3.8-27b-official`，官方 FP8，1M 上下文）
-  - `qwen3-8b-fp8`（模型名 `qwen3-8b`，官方 FP8 小模型，约 18 GB 显存 / 10 GB 磁盘，可与 27B 同机部署在 G4 96 GB 上）
+  - `qwen3-8b-fp8`（模型名 `qwen3-8b`，官方 FP8 小模型，约 18 GB 显存 / 10 GB 磁盘，可与 27B 或生图模型同机部署在 G4 96 GB 上）
+- **内置图像条目（`comfyui` 引擎，额外引擎盘 `8 GB`）**：
+  - `qwen-image-2.1-uc`（模型名 `qwen-image-2.1`，`60 GB` 显存 / `66 GB` 模型盘，含引擎共 `74 GB` 磁盘，部署超时 `60` 分钟；支持文生图、多参考图编辑（最多 10 张）、原生 2K 及 SeedVR2 4K 放大；VM 上自动将 14.23 GB 无审查 BF16 GGUF 无损转换为 ComfyUI 原生拆开布局 safetensors 并在就绪前跑 19 节点全链冒烟测试）。
+- **固定共享路径与复用优先边界**：
+  - VM 侧使用固定共享缓存路径：vLLM 权重按 `repo@revision` 存于 `/content/models/vllm/`（如 1M 与 512K 共享同一份 31 GB 权重）；ComfyUI 运行时与权重固定存于 `/content/comfy-runtime/` 与 `/content/models/comfyui/`（已转换并校验通过的 safetensors 会同时跳过源 GGUF 下载与转换）；`./qwen.sh`、vLLM 与 ComfyUI 均优先复用已运行的健康进程，不重复拉起。
+  - **边界说明**：上述复用在**同一台 Colab VM 生命周期内**生效；一旦机器被 `unassign()` 释放后再次申请新 VM，Colab 新机 `/content` 为空盘，仍需重新下载权重与建环境。
+- **ComfyUI 同机混部显存提醒**：ComfyUI 采用动态显存分配（无硬上限开关）。与 vLLM 同机部署在 G4（96 GB）时，管理器强制先启 vLLM 锁定显存份额、再启 ComfyUI；但在高分辨率多图编辑或 4K 放大峰值下 ComfyUI 仍可能出现显存波动或 OOM，追求稳定建议为 `qwen-image-2.1-uc` 分配独立 G4。
 - **GPU 磁盘标定说明**：标注「估」的 GPU 磁盘容量（`disk_estimated: true`）为估算值，待真机实测后逐步回填实测值。
 
 ---

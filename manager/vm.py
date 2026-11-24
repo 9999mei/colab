@@ -20,6 +20,26 @@ from manager.contract import ALLOWED_IDLE_MINUTES
 from manager.ssh_link import MachineSshTarget, SshLink
 
 _SAFE_LOG_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_SMOKE_PREFIX_RE = re.compile(r"^consolesmoke_[0-9a-f]{8,}$")
+
+_REMOTE_CLEANUP_SMOKE_SCRIPT = "\n".join(
+    [
+        "import json, os, sys",
+        "d, prefix = sys.argv[1], sys.argv[2]",
+        "removed = 0",
+        "if os.path.isdir(d):",
+        "    for name in os.listdir(d):",
+        "        if name.startswith(prefix):",
+        "            p = os.path.join(d, name)",
+        "            if os.path.isfile(p):",
+        "                os.unlink(p)",
+        "                removed += 1",
+        "print(json.dumps({'removed': removed}))",
+    ]
+)
+
+comfy_user_dir = protocol.comfy_user_dir
+comfy_output_dir = protocol.comfy_output_dir
 
 _REMOTE_READ_LOG_SCRIPT = "\n".join(
     [
@@ -235,3 +255,26 @@ def write_idle_minutes(ssh: SshLink, target: MachineSshTarget, minutes: int) -> 
         f"mv -f {shlex.quote(tmp)} {shlex.quote(dest)}"
     )
     ssh.run(target, cmd, timeout=15.0)
+
+
+def cleanup_smoke_outputs(
+    ssh: SshLink,
+    target: MachineSshTarget,
+    deployment_id: str,
+    entry_id: str,
+    prefix: str,
+) -> int:
+    """Delete consolesmoke_<hex>* artifacts strictly under isolated ComfyUI output directory."""
+    if not isinstance(prefix, str) or not _SAFE_SMOKE_PREFIX_RE.match(prefix):
+        raise ValueError(f"invalid smoke output prefix: {prefix!r}")
+    out_dir = protocol.comfy_output_dir(deployment_id, entry_id)
+    cmd = (
+        f"python3 -c {shlex.quote(_REMOTE_CLEANUP_SMOKE_SCRIPT)} "
+        f"{shlex.quote(out_dir)} {shlex.quote(prefix)}"
+    )
+    out = ssh.run(target, cmd, timeout=15.0)
+    try:
+        parsed = json.loads(out)
+        return int(parsed["removed"])
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise VmProtocolError(f"malformed cleanup_smoke_outputs response: {exc}") from exc

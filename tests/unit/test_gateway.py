@@ -462,6 +462,182 @@ class TestGateway(unittest.TestCase):
             finally:
                 blocker.close()
 
+    def test_phase2_ws_upgrade_requires_key_forwards_image_and_blocks_v1(self) -> None:
+        import base64
+        import hashlib
+
+        seen_up_heads: list[str] = []
+        server_frame = bytes([0x81, 4]) + b"pong"
+        client_frame = bytes([0x81, 4]) + b"ping"
+        received_frames: list[bytes] = []
+
+        def _read_head(sock: socket.socket) -> tuple[bytes, bytes]:
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            sep = buf.find(b"\r\n\r\n")
+            return (bytes(buf[: sep + 4]), bytes(buf[sep + 4 :])) if sep != -1 else (bytes(buf), b"")
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sock_path = base / "comfy_ws.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(4)
+            srv.settimeout(0.2)
+            stop_up = threading.Event()
+
+            def _serve_up() -> None:
+                while not stop_up.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    try:
+                        head, _ = _read_head(conn)
+                        text = head.decode("iso-8859-1")
+                        seen_up_heads.append(text)
+                        if "BAD_HANDSHAKE" in text:
+                            conn.sendall(b"NOT_HTTP_GARBAGE\r\n\r\n")
+                            continue
+                        key = ""
+                        for ln in text.split("\r\n"):
+                            if ln.lower().startswith("sec-websocket-key:"):
+                                key = ln.split(":", 1)[1].strip()
+                        accept = base64.b64encode(
+                            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                        ).decode()
+                        conn.sendall(
+                            (
+                                "HTTP/1.1 101 Switching Protocols\r\n"
+                                "Upgrade: websocket\r\n"
+                                "Connection: Upgrade\r\n"
+                                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                            ).encode()
+                            + server_frame
+                        )
+                        got = conn.recv(64)
+                        received_frames.append(got)
+                    finally:
+                        conn.close()
+
+            up_t = threading.Thread(target=_serve_up, daemon=True)
+            up_t.start()
+
+            routes_ref = [
+                _snapshot_from_targets(
+                    [
+                        RouteTarget(
+                            ROUTE_PREFIX[ModelKind.image],
+                            "qwen-image-2.1",
+                            ModelKind.image,
+                            "m-img",
+                            "机器 1",
+                            RouteState.available,
+                            sock_path,
+                        ),
+                        RouteTarget(
+                            ROUTE_PREFIX[ModelKind.llm],
+                            "qwen3-8b",
+                            ModelKind.llm,
+                            "m-llm",
+                            "机器 2",
+                            RouteState.available,
+                            sock_path,
+                        ),
+                    ]
+                )
+            ]
+            gw, ks, *_ = self._start_gw(base, routes_ref=routes_ref)
+            try:
+                key = ks.current_key()
+                ws_key = base64.b64encode(b"1234567890abcdef").decode()
+
+                # 1. Missing API key on /image/<name>/ws -> 401 (Decision #1/#12), upstream untouched.
+                cli0 = socket.create_connection(("127.0.0.1", gw.bound_port), timeout=2.0)
+                try:
+                    cli0.sendall(
+                        f"GET /image/qwen-image-2.1/ws?clientId=c0 HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{gw.bound_port}\r\n"
+                        f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode()
+                    )
+                    h0, tr0 = _read_head(cli0)
+                    self.assertIn(b"401", h0)
+                    if b"invalid_api_key" not in tr0:
+                        cli0.recv(4096)
+                finally:
+                    cli0.close()
+                self.assertEqual(seen_up_heads, [])
+
+                # 2. Authorized WS on /image/qwen-image-2.1/ws -> 101 splice + auth stripped.
+                for auth_hdr in (f"Authorization: Bearer {key}", f"x-api-key: {key}"):
+                    cli = socket.create_connection(("127.0.0.1", gw.bound_port), timeout=2.0)
+                    try:
+                        cli.sendall(
+                            f"GET /image/qwen-image-2.1/ws?clientId=c1 HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{gw.bound_port}\r\n"
+                            f"{auth_hdr}\r\n"
+                            f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                            f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode()
+                        )
+                        h1, tr1 = _read_head(cli)
+                        self.assertIn(b"101 Switching Protocols", h1)
+                        got = tr1
+                        while len(got) < len(server_frame):
+                            got += cli.recv(64)
+                        self.assertEqual(got, server_frame)
+                        cli.sendall(client_frame)
+                    finally:
+                        cli.close()
+                self.assertEqual(len(seen_up_heads), 2)
+                for uh in seen_up_heads:
+                    self.assertIn("GET /ws?clientId=c1 HTTP/1.1", uh)
+                    self.assertNotIn(key, uh)
+
+                # 3. Malformed upstream WS response (UpstreamProtocolError) -> 502 upstream_unreachable.
+                cli_bad = socket.create_connection(("127.0.0.1", gw.bound_port), timeout=2.0)
+                try:
+                    cli_bad.sendall(
+                        f"GET /image/qwen-image-2.1/ws?BAD_HANDSHAKE=1 HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{gw.bound_port}\r\n"
+                        f"Authorization: Bearer {key}\r\n"
+                        f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode()
+                    )
+                    hb, _ = _read_head(cli_bad)
+                    self.assertIn(b"502", hb)
+                finally:
+                    cli_bad.close()
+
+                # 4. WS upgrade on /v1/models/<id> must NOT enter WS splice (kind=llm).
+                # Our mock upstream replies with 101 if treated as WS; HTTP proxy strips Upgrade so
+                # /v1 requests never send Upgrade: websocket to upstream!
+                seen_before = len(seen_up_heads)
+                cli_v1 = socket.create_connection(("127.0.0.1", gw.bound_port), timeout=2.0)
+                try:
+                    cli_v1.sendall(
+                        f"GET /v1/models/qwen3-8b HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{gw.bound_port}\r\n"
+                        f"Authorization: Bearer {key}\r\n"
+                        f"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n".encode()
+                    )
+                    _read_head(cli_v1)
+                finally:
+                    cli_v1.close()
+                self.assertGreater(len(seen_up_heads), seen_before)
+                self.assertNotIn("Upgrade: websocket", seen_up_heads[-1])
+            finally:
+                stop_up.set()
+                gw.stop()
+                srv.close()
+                up_t.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

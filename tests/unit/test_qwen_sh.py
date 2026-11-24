@@ -322,6 +322,77 @@ class TestQwenSh(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    def test_decision13_start_reuses_live_manager_without_spawning_python(self) -> None:
+        class _PingHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = _ThreadingServer(("127.0.0.1", 0), _PingHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        fake_mgr = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import time; time.sleep(30)",
+                "-m",
+                "manager",
+            ]
+        )
+        foreign = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                cache_dir = base / "cache" / "colab-manager"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                url = f"http://127.0.0.1:{port}"
+                (cache_dir / "manager.pid").write_text(f"{fake_mgr.pid}\n", encoding="utf-8")
+                (cache_dir / "manager.url").write_text(f"{url}\n", encoding="utf-8")
+
+                spawn_marker = base / "spawned.txt"
+                trap_py = _make_executable(
+                    base / "trap_py.sh",
+                    f"#!/usr/bin/env bash\necho spawned > {str(spawn_marker)!r}\necho 'MUST NOT SPAWN' >&2\nexit 99\n",
+                )
+                env = _base_env(base, {"COLAB_MANAGER_PYTHON": str(trap_py)})
+                res = subprocess.run(
+                    ["bash", str(QWEN_SH)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("复用", res.stdout)
+                self.assertIn(url, res.stdout)
+                self.assertFalse(spawn_marker.exists(), "qwen.sh spawned Python despite healthy live manager!")
+
+                # Foreign PID (no `-m manager` in cmdline) must NOT be reused -> falls back to launch path.
+                (cache_dir / "manager.pid").write_text(f"{foreign.pid}\n", encoding="utf-8")
+                res_foreign = subprocess.run(
+                    ["bash", str(QWEN_SH)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(res_foreign.returncode, 1)
+                self.assertTrue(spawn_marker.exists())
+        finally:
+            for p in (fake_mgr, foreign):
+                p.terminate()
+                p.wait(timeout=5)
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -108,6 +108,37 @@ class TestContractFixtures(unittest.TestCase):
             self.assertEqual(parsed.deployment_id, "dep-check")
             ResourcesView.model_validate(parsed.resources)
 
+    def test_image_test_result_union_and_instance_view_optional_fields(self) -> None:
+        from pydantic import TypeAdapter, ValidationError
+        from manager.contract import ImageTestResult, InstanceView, LlmTestResult, ModelKind, TestResult
+
+        adapter = TypeAdapter(TestResult)
+        llm_res = adapter.validate_python(
+            {"kind": "llm", "reply": "接口正常", "ttft_s": 0.5, "tok_per_s": 40.0}
+        )
+        self.assertIsInstance(llm_res, LlmTestResult)
+        img_res = adapter.validate_python(
+            {"kind": "image", "width": 64, "height": 48, "elapsed_s": 1.25}
+        )
+        self.assertIsInstance(img_res, ImageTestResult)
+        self.assertEqual((img_res.width, img_res.height), (64, 48))
+
+        with self.assertRaises(ValidationError):
+            adapter.validate_python({"kind": "image", "width": 0, "height": 48, "elapsed_s": 1.0})
+
+        inst = InstanceView(
+            entry_id="qwen-image-2.1-uc",
+            name="Qwen Image",
+            kind=ModelKind.image,
+            served_name="qwen-image-2.1",
+            state=InstanceState.ready,
+            compute_backend="cuda",
+            images_done=3,
+        )
+        dumped = inst.model_dump(mode="json")
+        self.assertEqual(dumped["compute_backend"], "cuda")
+        self.assertEqual(dumped["images_done"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

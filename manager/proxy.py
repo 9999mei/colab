@@ -6,6 +6,7 @@ Does NOT embed authentication or routing rules: callers pass `drop_headers` expl
 from __future__ import annotations
 
 import http.client
+import select
 import socket
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -15,6 +16,9 @@ from typing import Any
 
 CHUNK_SIZE = 65536
 DEFAULT_CONNECT_TIMEOUT_S = 10.0
+MAX_WS_HEADER_BYTES = 65536
+WS_SELECT_TIMEOUT_S = 60.0
+WS_NON101_EOF_TIMEOUT_S = 2.0
 
 _RESPONSE_HOP_BY_HOP: frozenset[str] = frozenset(
     {
@@ -32,6 +36,10 @@ _RESPONSE_HOP_BY_HOP: frozenset[str] = frozenset(
 
 class UpstreamUnreachableError(RuntimeError):
     """Raised when connecting to or reading initial headers from the Unix socket fails."""
+
+
+class UpstreamProtocolError(UpstreamUnreachableError):
+    """Raised when upstream returns malformed or oversized HTTP/WebSocket handshake headers."""
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -251,3 +259,192 @@ def forward(
         return status
     finally:
         conn.close()
+
+
+def _parse_ws_response_head(head_bytes: bytes) -> tuple[int, int | None]:
+    """Parse HTTP status code and optional Content-Length from raw HTTP/1.1 header block."""
+    text = head_bytes.decode("iso-8859-1", errors="replace")
+    lines = text.split("\r\n")
+    if not lines or not lines[0].startswith("HTTP/"):
+        raise UpstreamProtocolError(f"malformed upstream status line: {lines[0]!r}")
+    parts = lines[0].split(" ", 2)
+    if len(parts) < 2:
+        raise UpstreamProtocolError(f"malformed upstream status line: {lines[0]!r}")
+    try:
+        status = int(parts[1])
+    except ValueError as exc:
+        raise UpstreamProtocolError(f"invalid upstream status code: {parts[1]!r}") from exc
+
+    content_length: int | None = None
+    for line in lines[1:]:
+        if not line or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        if k.strip().lower() == "content-length":
+            try:
+                content_length = max(0, int(v.strip()))
+            except ValueError:
+                content_length = None
+    return status, content_length
+
+
+def _drain_client_rfile_nonblocking(handler: BaseHTTPRequestHandler, up_sock: socket.socket) -> None:
+    """Drain any bytes already buffered in handler.rfile without blocking on server-first WS."""
+    client_sock = handler.connection
+    client_sock.setblocking(False)
+    try:
+        while True:
+            try:
+                buffered = handler.rfile.read1(CHUNK_SIZE)
+            except BlockingIOError:
+                break
+            if not buffered:
+                # SocketIO returns None when non-blocking has no data; EOF returns b"".
+                break
+            up_sock.sendall(buffered)
+    finally:
+        client_sock.setblocking(True)
+
+
+def forward_websocket(
+    sock_path: Path,
+    req: ProxyRequest,
+    handler: BaseHTTPRequestHandler,
+    *,
+    drop_headers: Iterable[str],
+    connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_S,
+    select_timeout: float = WS_SELECT_TIMEOUT_S,
+) -> int:
+    """Raw-byte bidirectional WebSocket splice over AF_UNIX without frame parsing.
+
+    Caller (gateway.py) is responsible for auth, route-kind checks, and passing WS drop_headers.
+    """
+    drop_lower = frozenset(h.lower() for h in drop_headers)
+    up_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    up_sock.settimeout(connect_timeout)
+    try:
+        try:
+            up_sock.connect(str(sock_path))
+        except OSError as exc:
+            raise UpstreamUnreachableError(f"upstream unreachable ({sock_path}): {exc}") from exc
+
+        # 1. Send raw HTTP/1.1 WebSocket upgrade handshake.
+        header_lines = [f"{req.method} {req.target_path} HTTP/1.1"]
+        has_host = False
+        for key, val in req.headers:
+            low = key.lower()
+            if low in drop_lower:
+                continue
+            if "\r" in key or "\n" in key or "\r" in val or "\n" in val:
+                continue
+            if low == "host":
+                has_host = True
+            header_lines.append(f"{key}: {val}")
+        if not has_host:
+            header_lines.append("Host: localhost")
+        raw_req = ("\r\n".join(header_lines) + "\r\n\r\n").encode("iso-8859-1")
+        try:
+            up_sock.sendall(raw_req)
+        except OSError as exc:
+            raise UpstreamUnreachableError(f"failed sending WS handshake ({sock_path}): {exc}") from exc
+
+        # 2. Read upstream HTTP response headers up to 64 KiB cap.
+        buf = bytearray()
+        sep_idx = -1
+        try:
+            while True:
+                chunk = up_sock.recv(4096)
+                if not chunk:
+                    raise UpstreamProtocolError(
+                        f"upstream closed before completing WS handshake ({sock_path})"
+                    )
+                buf.extend(chunk)
+                sep_idx = buf.find(b"\r\n\r\n")
+                if sep_idx != -1:
+                    if sep_idx + 4 > MAX_WS_HEADER_BYTES:
+                        raise UpstreamProtocolError(
+                            f"upstream WS handshake headers exceeded {MAX_WS_HEADER_BYTES} bytes"
+                        )
+                    break
+                if len(buf) > MAX_WS_HEADER_BYTES:
+                    raise UpstreamProtocolError(
+                        f"upstream WS handshake headers exceeded {MAX_WS_HEADER_BYTES} bytes"
+                    )
+        except UpstreamUnreachableError:
+            raise
+        except OSError as exc:
+            raise UpstreamUnreachableError(f"failed reading WS handshake ({sock_path}): {exc}") from exc
+
+        head_bytes = bytes(buf[: sep_idx + 4])
+        trailing = bytes(buf[sep_idx + 4 :])
+        status, content_length = _parse_ws_response_head(head_bytes)
+
+        # 3. Write upstream response head verbatim; disable HTTP keep-alive reuse on handler.
+        handler.close_connection = True
+        client_sock = handler.connection
+        try:
+            client_sock.sendall(head_bytes)
+        except OSError:
+            return status
+
+        # 4. Non-101 rejection: passthrough body safely without hanging on aiohttp keep-alive.
+        if status != 101:
+            try:
+                if trailing:
+                    client_sock.sendall(trailing)
+                if content_length is not None:
+                    remaining = max(0, content_length - len(trailing))
+                    while remaining > 0:
+                        part = up_sock.recv(min(CHUNK_SIZE, remaining))
+                        if not part:
+                            break
+                        client_sock.sendall(part)
+                        remaining -= len(part)
+                else:
+                    up_sock.settimeout(WS_NON101_EOF_TIMEOUT_S)
+                    while True:
+                        try:
+                            part = up_sock.recv(CHUNK_SIZE)
+                        except TimeoutError:
+                            break
+                        if not part:
+                            break
+                        client_sock.sendall(part)
+            except OSError:
+                pass
+            return status
+
+        # 5. 101 Switching Protocols: drain buffered client bytes non-blocking, flush trailing,
+        #    then splice raw bytes bidirectionally until either peer closes.
+        try:
+            _drain_client_rfile_nonblocking(handler, up_sock)
+            if trailing:
+                client_sock.sendall(trailing)
+            up_sock.settimeout(None)
+            client_sock.settimeout(None)
+
+            sockets = [client_sock, up_sock]
+            while True:
+                readable, _, _ = select.select(sockets, [], [], select_timeout)
+                if not readable:
+                    # Empty select timeout must keep idle WS alive (e.g. long 4K renders).
+                    continue
+                for src_sock in readable:
+                    data = src_sock.recv(CHUNK_SIZE)
+                    if not data:
+                        return 101
+                    dst_sock = up_sock if src_sock is client_sock else client_sock
+                    dst_sock.sendall(data)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return 101
+        finally:
+            for s in (up_sock, client_sock):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+    finally:
+        try:
+            up_sock.close()
+        except OSError:
+            pass

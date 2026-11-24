@@ -699,6 +699,58 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
                 cdp.select_tab("catalog")
                 _capture_shot(cdp, out_dir, "catalog-tab", DESKTOP_WIDTH, records)
 
+            elif name == "image_deploy":
+                steps_txt = cdp.eval_js('document.querySelector(\'[data-slot="steps-list"]\').textContent')
+                for expected in ("安装 ComfyUI", "下载", "转换", "启动", "冒烟测试", "转换中 168/297 张量"):
+                    if expected not in steps_txt:
+                        raise AssertionError(f"[image_deploy] missing ComfyUI step text {expected!r} in {steps_txt!r}")
+
+            elif name == "image_run":
+                ov_txt = cdp.eval_js('document.getElementById("overview").textContent')
+                for expected in ("计算后端 cuda", "已出图 4 张", "计算后端 triton（慢路径）", "已出图 1 张", "未在服务超时自动释放"):
+                    if expected not in ov_txt:
+                        raise AssertionError(f"[image_run] overview missing {expected!r}")
+                non_cuda_warn = cdp.eval_js(
+                    """(() => {
+                      const tags = [...document.querySelectorAll('[data-slot="inst-backend"]')];
+                      return tags.some((t) => !t.hidden && t.textContent.includes("triton（慢路径）") && t.classList.contains("tag-warn"));
+                    })()"""
+                )
+                if not non_cuda_warn:
+                    raise AssertionError("[image_run] non-cuda compute_backend must render with tag-warn")
+
+                cdp.select_tab("gateway")
+                img_test_ready = cdp.eval_js(
+                    """(() => {
+                      const btn = document.querySelector('tr[data-served-name="qwen-image-2.1"] [data-action="test-route"]');
+                      return Boolean(btn) && !btn.hidden && !btn.disabled;
+                    })()"""
+                )
+                if not img_test_ready:
+                    raise AssertionError("[image_run-gateway] available /image route must show enabled 测试 button")
+                gw_txt = cdp.eval_js('document.getElementById("gateway").textContent')
+                if "/image/<模型名>/ws" not in gw_txt:
+                    raise AssertionError("[image_run-gateway] missing API-client-only /image/<模型名>/ws guidance")
+                comfy_links = cdp.eval_js(
+                    """[...document.querySelectorAll('#gateway a[href]')].filter((a) => !a.hidden).map((a) => a.href)"""
+                )
+                if comfy_links:
+                    raise AssertionError(f"[image_run-gateway] Decision #12 forbids browser ComfyUI links: {comfy_links}")
+                _capture_shot(cdp, out_dir, "image_run-gateway", DESKTOP_WIDTH, records)
+
+                cdp.select_tab("catalog")
+                cat_txt = cdp.eval_js('document.getElementById("catalog").textContent')
+                for expected in ("图像 · /image", "Qwen-Image 2.1 无审查完整版", "ComfyUI", "qwen-image-2.1"):
+                    if expected not in cat_txt:
+                        raise AssertionError(f"[image_run-catalog] missing {expected!r}")
+                _capture_shot(cdp, out_dir, "image_run-catalog", DESKTOP_WIDTH, records)
+
+                cdp.navigate_and_wait_ready(f"{base}/?fixture=image_run&mobile=1#tab=overview", MOBILE_WIDTH)
+                mob_shifts = cdp.eval_js(_NAV_SHIFT_CHECK_JS)
+                if mob_shifts:
+                    raise AssertionError(f"[image_run-mobile] mobile nav shifts: {mob_shifts}")
+                _capture_shot(cdp, out_dir, "image_run-mobile", MOBILE_WIDTH, records)
+
             elif name == "ended":
                 # Verify NB-1: ended machine duration stays frozen at (data_at - started_at) even as Date.now() advances across polls.
                 elapsed_before = cdp.eval_js('document.querySelector(\'[data-slot="meta-elapsed"]\').textContent')
@@ -736,7 +788,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
     from manager.catalog import CatalogStore
     from manager.colab_lib import CcuSnapshot, ServerAssignment
     from manager.config import Config
-    from manager.contract import LlmTestResult, LogSource, PresetDraft
+    from manager.contract import ImageTestResult, LlmTestResult, LogSource, PresetDraft
     from manager.deploy import DeployManager
     from manager.gateway import GatewayKeyStore, GatewayServer
     from manager.monitor import Monitor
@@ -789,16 +841,40 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         token="tok",
         url="https://m-s-live-orphan.example.test",
     )
-    server_list = [orphan_assign]
+    image_assign = ServerAssignment(
+        endpoint="m-s-live-image",
+        accelerator="G4",
+        variant="GPU",
+        machine_shape="standard",
+        token="tok",
+        url="https://m-s-live-image.example.test",
+    )
+    ended_assign = ServerAssignment(
+        endpoint="m-s-live-ended",
+        accelerator="G4",
+        variant="GPU",
+        machine_shape="standard",
+        token="tok",
+        url="https://m-s-live-ended.example.test",
+    )
+    email = "a1@example.test"
+    email2 = "a2@example.test"
+    cred1_name = cfg.account_cred_path(email).name
+    cred2_name = cfg.account_cred_path(email2).name
+    server_lists: dict[str, list[ServerAssignment]] = {
+        cred1_name: [orphan_assign],
+        cred2_name: [],
+    }
     unmanaged_fail = [True]
 
-    def fake_unassign(_cred: Path, ep: str) -> None:
+    def fake_unassign(cred: Path, ep: str) -> None:
         if ep == orphan_assign.endpoint and unmanaged_fail[0]:
             raise RuntimeError("google 502 boom")
-        server_list[:] = [a for a in server_list if a.endpoint != ep]
+        lst = server_lists.setdefault(cred.name, [])
+        lst[:] = [a for a in lst if a.endpoint != ep]
 
-    def fake_list(_cred: Path) -> list[ServerAssignment]:
-        return list(server_list)
+    def fake_list(cred: Path) -> list[ServerAssignment]:
+        return list(server_lists.get(cred.name, []))
 
     deploy = DeployManager(
         config=cfg,
@@ -811,6 +887,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         unassign_fn=fake_unassign,
         remove_local_fn=lambda _p, _s: None,
         verify_identity_fn=lambda _s, _n, _m: True,
+        verify_comfyui_identity_fn=lambda _s, _d, _e: True,
         spawn_workers=False,
     )
     key_store = GatewayKeyStore(cfg.gateway_key_path)
@@ -828,7 +905,9 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         accounts=accounts,
         deploy=deploy,
         ssh=ssh,
-        ccu_fn=lambda _c: CcuSnapshot(100.0, 8.71, len(server_list), ("G4", "A100", "L4", "T4"), ("H100",)),
+        ccu_fn=lambda c: CcuSnapshot(
+            100.0, 8.71, len(server_lists.get(c.name, [])), ("G4", "A100", "L4", "T4"), ("H100",)
+        ),
         list_fn=fake_list,
         notify_fn=lambda _t, _b: None,
         async_release=False,
@@ -847,6 +926,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         monitor=monitor,
         lan_ip_fn=lambda: "192.0.2.20",
         test_llm_fn=lambda **_kw: LlmTestResult(reply="接口正常", ttft_s=0.42, tok_per_s=81.0),
+        test_image_fn=lambda **_kw: ImageTestResult(width=64, height=48, elapsed_s=1.25),
         unassign_fn=fake_unassign,
         list_fn=fake_list,
         self_check_fn=lambda: None,
@@ -854,17 +934,18 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         async_stop=False,
     )
 
-    # Seed isolated account (with 1 unmanaged + 1 running managed machine)
-    email = "a1@example.test"
-    cred = cfg.account_cred_path(email)
-    cred.parent.mkdir(parents=True, exist_ok=True)
-    cred.write_text('{"type":"authorized_user"}', encoding="utf-8")
-    store.update(lambda d: d.setdefault("accounts", {}).setdefault(email, {"email": email, "threshold": 10.0, "action": "remind"}))
-    accounts.record_facts(
-        email,
-        ccu=CcuSnapshot(100.0, 8.71, len(server_list), ("G4", "A100", "L4", "T4"), ("H100",)),
-        assignments=list(server_list),
-    )
+    # Seed two isolated accounts: a1 (unmanaged + running LLM) and a2 (running ComfyUI image + not_serving ended)
+    for em in (email, email2):
+        cpath = cfg.account_cred_path(em)
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        cpath.write_text('{"type":"authorized_user"}', encoding="utf-8")
+        store.update(lambda d, e=em: d.setdefault("accounts", {}).setdefault(e, {"email": e, "threshold": 10.0, "action": "remind"}))
+        cur_list = server_lists.get(cpath.name, [])
+        accounts.record_facts(
+            em,
+            ccu=CcuSnapshot(100.0, 8.71, len(cur_list), ("G4", "A100", "L4", "T4"), ("H100",)),
+            assignments=list(cur_list),
+        )
 
     pid = presets.create(
         PresetDraft.model_validate(
@@ -877,10 +958,10 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
     )
     mid = deploy.start_preset(pid)[0]
     rec = deploy.get_record(mid)
-    server_list.append(managed_assign)
+    server_lists[cred1_name].append(managed_assign)
     deploy.apply_allocation_result(
         mid,
-        AllocationResult(ok=True, assignment=managed_assign, assignments_after=tuple(server_list)),
+        AllocationResult(ok=True, assignment=managed_assign, assignments_after=tuple(server_lists[cred1_name])),
     )
     deploy.observe_probe(
         mid,
@@ -918,13 +999,90 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
     )
     deploy.append_log(mid, LogSource.local, "local", "实时接线测试日志行 1")
 
+    # Seed an ended machine with reason="not_serving" via real stop_machine(reason="not_serving").
+    pid_end = presets.create(
+        PresetDraft.model_validate(
+            {
+                "name": "临时超时演示",
+                "idle_minutes": 30,
+                "machines": [{"account": email2, "gpu": "G4", "models": ["qwen3.8-27b-official-1m"]}],
+            }
+        )
+    )
+    mid_end = deploy.start_preset(pid_end)[0]
+    server_lists[cred2_name].append(ended_assign)
+    deploy.apply_allocation_result(
+        mid_end,
+        AllocationResult(ok=True, assignment=ended_assign, assignments_after=tuple(server_lists[cred2_name])),
+    )
+    deploy.stop_machine(mid_end, reason="not_serving", async_run=False)
+    presets.delete(pid_end, is_busy_fn=deploy.has_non_terminal_for_preset)
+
+    # Seed running ComfyUI image machine with non-cuda compute_backend="eager" and images_done=3.
+    pid_img = presets.create(
+        PresetDraft.model_validate(
+            {
+                "name": "生图与 4K 放大",
+                "idle_minutes": 30,
+                "machines": [{"account": email2, "gpu": "G4", "models": ["qwen-image-2.1-uc"]}],
+            }
+        )
+    )
+    mid_img = deploy.start_preset(pid_img)[0]
+    rec_img = deploy.get_record(mid_img)
+    server_lists[cred2_name].append(image_assign)
+    deploy.apply_allocation_result(
+        mid_img,
+        AllocationResult(ok=True, assignment=image_assign, assignments_after=tuple(server_lists[cred2_name])),
+    )
+    deploy.observe_probe(
+        mid_img,
+        VmStatus(
+            deployment_id=rec_img.deployment_id,
+            updated_at=time.time(),
+            phase="ready",
+            steps=(
+                {"key": "install:comfyui", "state": "done", "progress": None},
+                {"key": "download:qwen-image-2.1-uc", "state": "done", "progress": None},
+                {"key": "convert:qwen-image-2.1-uc", "state": "done", "progress": None},
+                {"key": "start:qwen-image-2.1-uc", "state": "done", "progress": None},
+                {"key": "smoke:qwen-image-2.1-uc", "state": "done", "progress": None},
+            ),
+            instances=(
+                {
+                    "entry_id": "qwen-image-2.1-uc",
+                    "port": 8188,
+                    "state": "ready",
+                    "error": None,
+                    "busy": False,
+                    "activity": "生成中 0 | 排队 0 | 已出图 3",
+                    "view": {"compute_backend": "eager", "images_done": 3},
+                },
+            ),
+            resources={
+                "vram_used_gib": 58.6,
+                "vram_total_gib": 96.0,
+                "ram_used_gib": 30.0,
+                "ram_total_gib": 180.0,
+                "disk_used_gib": 64.0,
+                "disk_total_gib": 235.0,
+                "at": time.time(),
+            },
+            idle={"minutes": 30, "idle_seconds": 60.0, "since": time.time() - 60.0, "kind": "serving_idle"},
+            error=None,
+            deterministic=False,
+            release_reason=None,
+            release_error=None,
+        ),
+    )
+
     srv = ManagerServer(app, host="127.0.0.1", port=0)
     srv.start()
     try:
         url = f"http://127.0.0.1:{srv.bound_port}/"
         cdp.navigate_and_wait_ready(url, DESKTOP_WIDTH)
 
-        # 1. Initial hydration on overview + summary strip + no per-machine hourly rate
+        # 1. Initial hydration on overview + summary strip + image compute_backend/images_done/not_serving + no per-machine hourly rate
         health = cdp.eval_js(_DOM_HEALTH_JS)
         _assert_health("live-init", health, cdp.console_errors, cdp.page_errors)
         has_um = cdp.eval_js('!document.getElementById("unmanaged").hidden && document.querySelectorAll(".unmanaged-row").length === 1')
@@ -933,6 +1091,15 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         machine_meta = cdp.eval_js('document.querySelector(".machine-meta").textContent')
         if "/ 小时" in machine_meta or "/ 时" in machine_meta:
             raise AssertionError(f"live-init: per-machine hourly burn rate must not appear: {machine_meta!r}")
+        live_ov_txt = cdp.eval_js('document.getElementById("overview").textContent')
+        for expected in ("计算后端 eager（慢路径）", "已出图 3 张", "未在服务超时自动释放"):
+            if expected not in live_ov_txt:
+                raise AssertionError(f"live-init: overview missing {expected!r}")
+        eager_warn = cdp.eval_js(
+            f'document.querySelector(\'#m-{mid_img} [data-slot="inst-backend"]\').classList.contains("tag-warn")'
+        )
+        if not eager_warn:
+            raise AssertionError("live-init: non-cuda compute_backend must have tag-warn class")
 
         # 2. Tab persistence across URL hash reload + zero shift
         cdp.select_tab("presets")
@@ -944,12 +1111,12 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         cdp.select_tab("overview")
 
         # 3. On-demand log polling when <details> opens (+ single-line log-span check)
-        cdp.eval_js('document.querySelector(\'details[data-slot="log-details"] summary\').click()')
+        cdp.eval_js(f'document.querySelector(\'#m-{mid} details[data-slot="log-details"] summary\').click()')
         cdp.wait_until(
-            'document.querySelector(\'[data-slot="log-pre"]\').textContent.includes("实时接线测试日志行 1")',
+            f'document.querySelector(\'#m-{mid} [data-slot="log-pre"]\').textContent.includes("实时接线测试日志行 1")',
             desc="on-demand machine log line",
         )
-        log_time_display = cdp.eval_js('getComputedStyle(document.querySelector(\'[data-slot="log-time"]\')).display')
+        log_time_display = cdp.eval_js(f'getComputedStyle(document.querySelector(\'#m-{mid} [data-slot="log-time"]\')).display')
         if log_time_display != "inline":
             raise AssertionError(f"log-time span must stay inline (got display={log_time_display!r})")
 
@@ -969,20 +1136,20 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
 
         # 6. Machine idle update on overview
         cdp.eval_js(
-            """(() => {
-              const sel = document.querySelector('[data-action="set-idle"]');
+            f"""(() => {{
+              const sel = document.querySelector('#m-{mid} [data-action="set-idle"]');
               sel.value = "60";
-              sel.dispatchEvent(new Event("change", { bubbles: true }));
-            })()"""
+              sel.dispatchEvent(new Event("change", {{ bubbles: true }}));
+            }})()"""
         )
         cdp.wait_until(
-            '!document.querySelector(\'[data-action="set-idle"]\').disabled && document.querySelector(\'[data-action="set-idle"]\').value === "60"',
+            f'!document.querySelector(\'#m-{mid} [data-action="set-idle"]\').disabled && document.querySelector(\'#m-{mid} [data-action="set-idle"]\').value === "60"',
             desc="machine idle updated and unlocked",
         )
         if app.deploy.get_record(mid).idle_minutes != 60:
             raise AssertionError("backend idle_minutes did not update to 60")
 
-        # 7. Gateway tab: key reveal + 3x toggle zero-shift check + regenerate + LLM route test
+        # 7. Gateway tab: key reveal + 3x toggle zero-shift check + regenerate + LLM & Image route tests
         cdp.select_tab("gateway")
         regen_left_0 = cdp.eval_js('document.querySelector(\'[data-action="regen-gw-key"]\').getBoundingClientRect().left')
         for _ in range(3):
@@ -1007,10 +1174,15 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
             f'(() => {{ const k = document.querySelector(\'[data-slot="gw-key"]\').textContent; return k.startsWith("sk-colab-") && !k.includes("•") && k !== {json.dumps(key_before)}; }})()',
             desc="regenerated gateway key",
         )
-        cdp.eval_js('document.querySelector(\'[data-action="test-route"]\').click()')
+        cdp.eval_js('document.querySelector(\'tr[data-served-name="qwen3-8b"] [data-action="test-route"]\').click()')
         cdp.wait_until(
             '!document.querySelector(\'[data-slot="gw-test-result"]\').hidden && document.querySelector(\'[data-slot="gw-test-result"]\').textContent.includes("接口正常")',
-            desc="gateway route test result",
+            desc="gateway LLM route test result",
+        )
+        cdp.eval_js('document.querySelector(\'tr[data-served-name="qwen-image-2.1"] [data-action="test-route"]\').click()')
+        cdp.wait_until(
+            '!document.querySelector(\'[data-slot="gw-test-result"]\').hidden && document.querySelector(\'[data-slot="gw-test-result"]\').textContent.includes("出图正常 · 64×48 · 1.25 s")',
+            desc="gateway image route test result",
         )
 
         # 8. Presets tab: new preset -> debounced check -> save -> detail selected -> 3x selection zero-shift -> delete
@@ -1053,13 +1225,13 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         cdp.select_tab("accounts")
         cdp.eval_js(
             """(() => {
-              const inp = document.querySelector('[data-slot="threshold-input"]');
+              const inp = document.querySelector('#acct-a1 [data-slot="threshold-input"]');
               inp.value = "150";
               inp.dispatchEvent(new Event("change", { bubbles: true }));
             })()"""
         )
         cdp.wait_until(
-            '!document.querySelector(\'[data-slot="threshold-input"]\').disabled && Number(document.querySelector(\'[data-slot="threshold-input"]\').value) === 150',
+            '!document.querySelector(\'#acct-a1 [data-slot="threshold-input"]\').disabled && Number(document.querySelector(\'#acct-a1 [data-slot="threshold-input"]\').value) === 150',
             desc="threshold updated to 150",
         )
         cdp.select_tab("overview")
@@ -1074,13 +1246,13 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         )
         cdp.eval_js(
             """(() => {
-              const inp = document.querySelector('[data-slot="threshold-input"]');
+              const inp = document.querySelector('#acct-a1 [data-slot="threshold-input"]');
               inp.value = "25";
               inp.dispatchEvent(new Event("change", { bubbles: true }));
             })()"""
         )
         cdp.wait_until(
-            '!document.querySelector(\'[data-slot="threshold-input"]\').disabled && Number(document.querySelector(\'[data-slot="threshold-input"]\').value) === 25',
+            '!document.querySelector(\'#acct-a1 [data-slot="threshold-input"]\').disabled && Number(document.querySelector(\'#acct-a1 [data-slot="threshold-input"]\').value) === 25',
             desc="threshold restored to 25",
         )
         if app.accounts.get_config(email).threshold != 25.0:
@@ -1100,13 +1272,13 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
             "console_errors": len(cdp.console_errors),
             "page_errors": len(cdp.page_errors),
             "checks": [
-                "initial_overview_and_no_machine_rate",
+                "initial_overview_image_metrics_not_serving_and_no_machine_rate",
                 "tab_hash_persistence_on_reload",
                 "on_demand_machine_log",
                 "unmanaged_release_502_inline_error",
                 "unmanaged_release_200_immediate_refresh",
                 "machine_idle_update",
-                "gateway_key_reveal_3x_zero_shift_regen_and_route_test",
+                "gateway_key_reveal_3x_zero_shift_regen_llm_and_image_route_test",
                 "preset_split_editor_check_create_select_zero_shift_delete",
                 "cross_tab_todo_anchor_jump_and_account_threshold",
                 "catalog_reload",

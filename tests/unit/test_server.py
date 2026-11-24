@@ -880,6 +880,87 @@ class TestManagerServer(unittest.TestCase):
             finally:
                 blocker.close()
 
+    def test_phase2_gateway_test_image_dispatch_cleanup_finally_and_nb4_public_imports(self) -> None:
+        from manager.apitest import ApiTestError
+        from manager.contract import (
+            ImageTestResult,
+            InstanceState,
+            MachinePhase,
+            PresetDraft,
+            PresetMachineDraft,
+        )
+        from manager.gateway import ThreadingHTTPServer
+        from manager.oauth import fetch_user_email
+
+        self.assertTrue(callable(fetch_user_email))
+        self.assertTrue(issubclass(ThreadingHTTPServer, http.server.HTTPServer))
+
+        cleanup_calls: list[tuple[str, str, str]] = []
+        fail_mode = [False]
+
+        def _fake_test_image(**kwargs: Any) -> ImageTestResult:
+            self.assertEqual(kwargs["served_name"], "qwen-image-2.1")
+            self.assertTrue(str(kwargs["prefix"]).startswith("consolesmoke_"))
+            if fail_mode[0]:
+                raise ApiTestError("simulated comfy failure")
+            return ImageTestResult(kind="image", width=64, height=48, elapsed_s=0.42)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            app = _build_app(base, gateway_port=0)[0]
+            app._test_image_fn = _fake_test_image
+            app.deploy.cleanup_smoke_outputs = (
+                lambda mid, sn, pref: cleanup_calls.append((mid, sn, pref))
+            )
+            email = "a1@example.test"
+            _seed_account(app, email, balance=80.0)
+            pid = app.presets.create(
+                PresetDraft(
+                    name="生图",
+                    idle_minutes=30,
+                    machines=[
+                        PresetMachineDraft(account=email, gpu="G4", models=["qwen-image-2.1-uc"])
+                    ],
+                )
+            )
+            mid = app.deploy.start_preset(pid)[0]
+            with app.deploy._lock:
+                rec = app.deploy._machines[mid]
+                rec.phase = MachinePhase.running
+                rec.instances[0].state = InstanceState.ready
+                rec.instances[0].forward_ready = True
+                rec.instances[0].sock_path = str(base / "img.sock")
+                app.deploy._persist_locked()
+                app.deploy._republish_routes()
+
+            srv = ManagerServer(app, host="127.0.0.1", port=0)
+            srv.start()
+            try:
+                p = srv.bound_port
+                # 1. Happy path -> 200 ImageTestResult + cleanup called.
+                st1, b1 = self._req(
+                    p, "POST", "/api/gateway/test", body={"served_name": "qwen-image-2.1"}
+                )
+                self.assertEqual(st1, 200, b1)
+                self.assertEqual(
+                    json.loads(b1),
+                    {"kind": "image", "width": 64, "height": 48, "elapsed_s": 0.42},
+                )
+                self.assertEqual(len(cleanup_calls), 1)
+                self.assertEqual(cleanup_calls[0][:2], (mid, "qwen-image-2.1"))
+                self.assertTrue(cleanup_calls[0][2].startswith("consolesmoke_"))
+
+                # 2. Failure path -> 502 upstream + cleanup STILL called in finally!
+                fail_mode[0] = True
+                st2, b2 = self._req(
+                    p, "POST", "/api/gateway/test", body={"served_name": "qwen-image-2.1"}
+                )
+                self.assertEqual(st2, 502)
+                self.assertEqual(json.loads(b2)["error"]["code"], "upstream")
+                self.assertEqual(len(cleanup_calls), 2)
+            finally:
+                srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

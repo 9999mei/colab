@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, IO
 
-from agent.engines import Engine, get_engine
+from agent.engines import DeterministicFailure, Engine, get_engine
 from agent.plan import InstancePlan, MachinePlan, PlanError, load_plan
 from agent.protocol import (
     AGENT_DIR,
@@ -85,7 +85,11 @@ def _set_instance(doc: dict[str, Any], entry_id: str, **fields: Any) -> None:
             return
 
 
-def _build_initial_steps(plan: MachinePlan, engine_factory: Callable[[str], Engine]) -> list[dict[str, Any]]:
+def _build_initial_steps(
+    plan: MachinePlan,
+    engine_factory: Callable[[str], Engine],
+    engines: dict[str, Engine] | None = None,
+) -> list[dict[str, Any]]:
     by_engine: dict[str, list[InstancePlan]] = {}
     engine_order: list[str] = []
     for inst in plan.instances:
@@ -95,7 +99,8 @@ def _build_initial_steps(plan: MachinePlan, engine_factory: Callable[[str], Engi
         by_engine[inst.engine].append(inst)
     steps: list[dict[str, Any]] = []
     for eng_name in engine_order:
-        steps.extend(engine_factory(eng_name).steps(by_engine[eng_name]))
+        eng = engines[eng_name] if (engines is not None and eng_name in engines) else engine_factory(eng_name)
+        steps.extend(eng.steps(by_engine[eng_name]))
     return steps
 
 
@@ -106,29 +111,45 @@ def deploy_instances(
     status: StatusStore,
     deploy_started_at: float | None = None,
     engine_factory: Callable[[str], Engine] = get_engine,
+    engines: dict[str, Engine] | None = None,
     run_fn: Callable[..., None] | None = None,
     popen_fn: Callable[..., Any] = subprocess.Popen,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.time,
     log_fn: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
-    """Install engines once, download weights, then start instances sequentially waiting for health."""
+    """Install engines once, download/convert weights, then start & smoke instances sequentially."""
     started_at = clock_fn() if deploy_started_at is None else float(deploy_started_at)
     deadline = started_at + plan.deploy_deadline_s
     log_path = agent_dir / AGENT_LOG_FILENAME
     exec_run = run_fn or (lambda cmd, env_extra=None: _default_run(cmd, env_extra=env_extra, log_path=log_path))
 
-    engines: dict[str, Engine] = {}
+    eng_map: dict[str, Engine] = {} if engines is None else engines
+    by_engine: dict[str, list[InstancePlan]] = {}
+    engine_order: list[str] = []
     for inst in plan.instances:
-        if inst.engine not in engines:
-            engines[inst.engine] = engine_factory(inst.engine)
+        if inst.engine not in eng_map:
+            eng_map[inst.engine] = engine_factory(inst.engine)
+        if inst.engine not in by_engine:
+            by_engine[inst.engine] = []
+            engine_order.append(inst.engine)
+        by_engine[inst.engine].append(inst)
 
-    # 1. Install each unique engine once.
-    for eng_name, eng in engines.items():
+    step_keys = {s["key"] for s in status.snapshot()["steps"]}
+
+    def _progress_cb(step_key: str) -> Callable[[str | None], None]:
+        def _cb(text: str | None) -> None:
+            status.update(lambda st, k=step_key, t=text: _set_step(st, k, "current", progress=t))
+
+        return _cb
+
+    # 1. Install each unique engine once (Decision #13 reuse handled inside engine).
+    for eng_name in engine_order:
+        eng = eng_map[eng_name]
         step_key = f"install:{eng_name}"
         status.update(lambda st, k=step_key: _set_step(st, k, "current"))
         try:
-            eng.install(exec_run, log_fn)
+            eng.install_for(by_engine[eng_name], exec_run, log_fn, _progress_cb(step_key))
         except Exception:
             status.update(lambda st, k=step_key: _set_step(st, k, "failed"))
             raise
@@ -137,7 +158,7 @@ def deploy_instances(
     # 2. Download each instance sequentially.
     model_dirs: dict[str, Path] = {}
     for inst in plan.instances:
-        eng = engines[inst.engine]
+        eng = eng_map[inst.engine]
         step_key = f"download:{inst.entry_id}"
         status.update(
             lambda st, k=step_key, eid=inst.entry_id: (
@@ -146,7 +167,9 @@ def deploy_instances(
             )
         )
         try:
-            model_dirs[inst.entry_id] = eng.download(inst, exec_run, log_fn)
+            model_dirs[inst.entry_id] = eng.download_for(
+                inst, exec_run, log_fn, _progress_cb(step_key)
+            )
         except Exception as exc:
             status.update(
                 lambda st, k=step_key, eid=inst.entry_id, err=str(exc): (
@@ -157,22 +180,46 @@ def deploy_instances(
             raise
         status.update(lambda st, k=step_key: _set_step(st, k, "done"))
 
-    # 3. Start each instance sequentially, waiting for /health 200 before launching the next.
+    # 3. Optional weight conversion step (only for instances declaring convert:<entry_id>).
+    for inst in plan.instances:
+        convert_key = f"convert:{inst.entry_id}"
+        if convert_key not in step_keys:
+            continue
+        eng = eng_map[inst.engine]
+        status.update(lambda st, k=convert_key: _set_step(st, k, "current"))
+        try:
+            eng.convert(
+                inst, model_dirs[inst.entry_id], exec_run, log_fn, _progress_cb(convert_key)
+            )
+        except Exception as exc:
+            status.update(
+                lambda st, k=convert_key, eid=inst.entry_id, err=str(exc): (
+                    _set_step(st, k, "failed"),
+                    _set_instance(st, eid, state="failed", error=err),
+                )
+            )
+            raise
+        status.update(lambda st, k=convert_key: _set_step(st, k, "done"))
+
+    # 4. Start (or reuse healthy) each instance sequentially, then run optional smoke BEFORE ready.
     procs: dict[str, Any] = {}
     for inst in plan.instances:
-        eng = engines[inst.engine]
-        step_key = f"start:{inst.entry_id}"
+        eng = eng_map[inst.engine]
+        start_key = f"start:{inst.entry_id}"
+        smoke_key = f"smoke:{inst.entry_id}"
+        eng_log = agent_dir / f"{inst.entry_id}.log"
+        reused = False
         status.update(
-            lambda st, k=step_key, eid=inst.entry_id: (
+            lambda st, k=start_key, eid=inst.entry_id: (
                 _set_step(st, k, "current"),
                 _set_instance(st, eid, state="starting"),
             )
         )
         try:
-            if not eng.is_healthy(inst):
+            reused = eng.can_reuse(inst, log_fn)
+            if not reused:
                 if clock_fn() > deadline:
                     raise TimeoutError(f"实例 {inst.entry_id} 在部署截止时间内未就绪")
-                eng_log = agent_dir / f"{inst.entry_id}.log"
                 proc = eng.start(inst, model_dirs[inst.entry_id], eng_log, popen_fn)
                 procs[inst.entry_id] = proc
                 while not eng.is_healthy(inst):
@@ -184,19 +231,50 @@ def deploy_instances(
                         raise TimeoutError(f"实例 {inst.entry_id} 在部署截止时间内未就绪")
                     sleep_fn(5.0)
         except Exception as exc:
+            eng.stop(inst, procs.pop(inst.entry_id, None), log_fn)
             status.update(
-                lambda st, k=step_key, eid=inst.entry_id, err=str(exc): (
+                lambda st, k=start_key, eid=inst.entry_id, err=str(exc): (
                     _set_step(st, k, "failed"),
                     _set_instance(st, eid, state="failed", error=err),
                 )
             )
             raise
-        status.update(
-            lambda st, k=step_key, eid=inst.entry_id: (
-                _set_step(st, k, "done"),
-                _set_instance(st, eid, state="ready"),
+        status.update(lambda st, k=start_key: _set_step(st, k, "done"))
+
+        if smoke_key in step_keys:
+            status.update(lambda st, k=smoke_key: _set_step(st, k, "current"))
+            remaining = max(1.0, deadline - clock_fn())
+            cfg_timeout = (
+                inst.entry.get("engine_args", {}).get("smoke", {}).get("timeout_s")
             )
-        )
+            eff_timeout = (
+                min(float(cfg_timeout), remaining)
+                if isinstance(cfg_timeout, (int, float)) and not isinstance(cfg_timeout, bool)
+                else remaining
+            )
+            try:
+                eng.smoke(
+                    inst,
+                    model_dirs[inst.entry_id],
+                    log_fn,
+                    _progress_cb(smoke_key),
+                    timeout_s=eff_timeout,
+                    log_path=eng_log,
+                    reused=reused,
+                )
+            except Exception as exc:
+                # N2: release broken process immediately so it does not hold GPU VRAM during grace.
+                eng.stop(inst, procs.pop(inst.entry_id, None), log_fn)
+                status.update(
+                    lambda st, k=smoke_key, eid=inst.entry_id, err=str(exc): (
+                        _set_step(st, k, "failed"),
+                        _set_instance(st, eid, state="failed", error=err),
+                    )
+                )
+                raise
+            status.update(lambda st, k=smoke_key: _set_step(st, k, "done"))
+
+        status.update(lambda st, eid=inst.entry_id: _set_instance(st, eid, state="ready"))
 
     status.update(lambda st: st.__setitem__("phase", "ready"))
     log_fn("READY")
@@ -232,6 +310,9 @@ def run_agent(
     log = lambda msg: _append_log(log_path, msg, clock_fn)
     hb_thread: threading.Thread | None = None
     unassign_thread: threading.Thread | None = None
+    engines: dict[str, Engine] = {}
+    procs: dict[str, Any] = {}
+    plan: MachinePlan | None = None
     try:
         try:
             plan = load_plan(plan_p)
@@ -252,9 +333,13 @@ def run_agent(
             )
             return 1
 
+        for inst in plan.instances:
+            if inst.engine not in engines:
+                engines[inst.engine] = engine_factory(inst.engine)
+
         idle_file = base_dir / IDLE_MINUTES_FILENAME
         init_idle_minutes_file(idle_file, plan.idle_minutes)
-        steps = _build_initial_steps(plan, engine_factory)
+        steps = _build_initial_steps(plan, engine_factory, engines=engines)
         init_instances = [
             {
                 "entry_id": inst.entry_id,
@@ -354,18 +439,29 @@ def run_agent(
             return 1
 
         try:
-            deploy_instances(
+            procs = deploy_instances(
                 plan,
                 agent_dir=base_dir,
                 status=status,
                 deploy_started_at=deploy_started_at,
                 engine_factory=engine_factory,
+                engines=engines,
                 run_fn=run_fn,
                 popen_fn=popen_fn,
                 sleep_fn=sleep_fn,
                 clock_fn=clock_fn,
                 log_fn=log,
             )
+        except DeterministicFailure as exc:
+            log(f"确定性失败：{exc}")
+            status.update(
+                lambda st: st.update(
+                    {"phase": "failed", "error": str(exc), "deterministic": True}
+                )
+            )
+            while not stop.is_set():
+                sleep_fn(heartbeat_interval_s)
+            return 1
         except Exception as exc:  # noqa: BLE001
             log(f"部署失败：{exc}")
             status.update(
@@ -377,13 +473,15 @@ def run_agent(
                 sleep_fn(heartbeat_interval_s)
             return 1
 
-        engines = {inst.engine: engine_factory(inst.engine) for inst in plan.instances}
+        failed_logged: set[str] = set()
         while not stop.is_set():
             for inst in plan.instances:
                 eng = engines[inst.engine]
                 if not eng.is_healthy(inst):
                     err = f"实例 {inst.entry_id} 健康检查失败"
-                    log(err)
+                    if inst.entry_id not in failed_logged:
+                        log(err)
+                        failed_logged.add(inst.entry_id)
                     status.update(
                         lambda st, eid=inst.entry_id, e=err: (
                             _set_instance(st, eid, state="failed", error=e, busy=False),
@@ -393,15 +491,36 @@ def run_agent(
                 else:
                     try:
                         m = eng.measure(inst)
-                        status.update(
-                            lambda st, eid=inst.entry_id, m=m: _set_instance(
-                                st,
-                                eid,
-                                busy=bool(m.get("busy", False)),
-                                activity=m.get("activity"),
-                                view=m.get("view"),
+                        if m.get("failed"):
+                            err = str(m.get("error") or f"实例 {inst.entry_id} 运行异常")
+                            if inst.entry_id not in failed_logged:
+                                log(err)
+                                failed_logged.add(inst.entry_id)
+                            status.update(
+                                lambda st, eid=inst.entry_id, m=m, e=err: (
+                                    _set_instance(
+                                        st,
+                                        eid,
+                                        state="failed",
+                                        error=e,
+                                        busy=False,
+                                        activity=m.get("activity"),
+                                        view=m.get("view"),
+                                    ),
+                                    st.update({"phase": "failed", "error": e}),
+                                )
                             )
-                        )
+                        else:
+                            failed_logged.discard(inst.entry_id)
+                            status.update(
+                                lambda st, eid=inst.entry_id, m=m: _set_instance(
+                                    st,
+                                    eid,
+                                    busy=bool(m.get("busy", False)),
+                                    activity=m.get("activity"),
+                                    view=m.get("view"),
+                                )
+                            )
                     except Exception as exc:  # noqa: BLE001
                         log(f"采集 {inst.entry_id} 指标失败：{exc}")
             sleep_fn(heartbeat_interval_s)
@@ -412,6 +531,11 @@ def run_agent(
             hb_thread.join(timeout=2.0)
         if unassign_thread is not None:
             unassign_thread.join(timeout=2.0)
+        if plan is not None:
+            for inst in plan.instances:
+                proc = procs.pop(inst.entry_id, None)
+                if proc is not None and inst.engine in engines:
+                    engines[inst.engine].stop(inst, proc, log)
         lock_fp.close()
 
 

@@ -303,8 +303,14 @@ class LlmTestResult(ContractModel):
     tok_per_s: float
 
 
-# Phase 2/3 will extend this discriminated union with image/video test results.
-TestResult = Annotated[LlmTestResult, Field(discriminator="kind")]
+class ImageTestResult(ContractModel):
+    kind: Literal["image"] = "image"
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+    elapsed_s: float = Field(ge=0.0)
+
+
+TestResult = Annotated[LlmTestResult | ImageTestResult, Field(discriminator="kind")]
 
 
 class FitReason(ContractModel):
@@ -447,6 +453,8 @@ class InstanceView(ContractModel):
     state: InstanceState
     progress: str | None = None
     error: str | None = None
+    compute_backend: str | None = None
+    images_done: int | None = None
 
 
 class ResourcesView(ContractModel):

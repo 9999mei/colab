@@ -1,0 +1,323 @@
+{
+  "catalog": {
+    "path": "models.json",
+    "error": null,
+    "gpus": [
+      {
+        "id": "G4",
+        "vram_gib": 96.0,
+        "disk_gib": 235.0,
+        "disk_estimated": true
+      },
+      {
+        "id": "A100",
+        "vram_gib": 40.0,
+        "disk_gib": 166.0,
+        "disk_estimated": true
+      },
+      {
+        "id": "L4",
+        "vram_gib": 24.0,
+        "disk_gib": 166.0,
+        "disk_estimated": true
+      },
+      {
+        "id": "T4",
+        "vram_gib": 15.0,
+        "disk_gib": 78.0,
+        "disk_estimated": true
+      },
+      {
+        "id": "H100",
+        "vram_gib": 80.0,
+        "disk_gib": 166.0,
+        "disk_estimated": true
+      }
+    ],
+    "models": [
+      {
+        "id": "qwen3.8-27b-uc-1m",
+        "name": "Qwen3.8-27B 无审查版",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3.8-27b",
+        "route_prefix": "/v1",
+        "vram_gib": 65.0,
+        "disk_gib": 31.0,
+        "note": "1M 上下文"
+      },
+      {
+        "id": "qwen3.8-27b-official-1m",
+        "name": "Qwen3.8-27B 官方版",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3.8-27b-official",
+        "route_prefix": "/v1",
+        "vram_gib": 65.0,
+        "disk_gib": 31.0,
+        "note": "1M 上下文"
+      },
+      {
+        "id": "qwen3-8b-fp8",
+        "name": "Qwen3-8B FP8",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3-8b",
+        "route_prefix": "/v1",
+        "vram_gib": 18.0,
+        "disk_gib": 10.0,
+        "note": "官方 FP8 小模型"
+      },
+      {
+        "id": "qwen-image-2.1-uc",
+        "name": "Qwen-Image 2.1 无审查完整版",
+        "kind": "image",
+        "engine": "comfyui",
+        "served_name": "qwen-image-2.1",
+        "route_prefix": "/image",
+        "vram_gib": 60.0,
+        "disk_gib": 66.0,
+        "note": "多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大"
+      }
+    ],
+    "max_machines_per_account": 2
+  },
+  "accounts": [
+    {
+      "email_masked": "a1***@example.test",
+      "email": "acct1@example.test",
+      "auth": "ok",
+      "balance": 167.46,
+      "rate_hourly": 8.71,
+      "hours_left": 19.2,
+      "threshold": 20.0,
+      "action": "remind",
+      "below_threshold": false,
+      "gpus": [
+        {
+          "id": "G4",
+          "eligible": true,
+          "vram_gib": 96.0
+        },
+        {
+          "id": "A100",
+          "eligible": true,
+          "vram_gib": 40.0
+        },
+        {
+          "id": "L4",
+          "eligible": true,
+          "vram_gib": 24.0
+        },
+        {
+          "id": "T4",
+          "eligible": true,
+          "vram_gib": 15.0
+        },
+        {
+          "id": "H100",
+          "eligible": false,
+          "vram_gib": 80.0
+        }
+      ],
+      "machines_count": 1,
+      "deletable": false,
+      "delete_reason": "有运行中的机器，先释放"
+    },
+    {
+      "email_masked": "a2***@example.test",
+      "email": "acct2@example.test",
+      "auth": "ok",
+      "balance": 52.1,
+      "rate_hourly": 8.71,
+      "hours_left": 6.0,
+      "threshold": 10.0,
+      "action": "release",
+      "below_threshold": false,
+      "gpus": [
+        {
+          "id": "G4",
+          "eligible": true,
+          "vram_gib": 96.0
+        },
+        {
+          "id": "L4",
+          "eligible": true,
+          "vram_gib": 24.0
+        },
+        {
+          "id": "T4",
+          "eligible": true,
+          "vram_gib": 15.0
+        },
+        {
+          "id": "A100",
+          "eligible": false,
+          "vram_gib": 40.0
+        },
+        {
+          "id": "H100",
+          "eligible": false,
+          "vram_gib": 80.0
+        }
+      ],
+      "machines_count": 0,
+      "deletable": true,
+      "delete_reason": null
+    }
+  ],
+  "presets": [
+    {
+      "id": "p-img",
+      "name": "生图与 4K 放大",
+      "idle_minutes": 30,
+      "status": "deploying",
+      "machines": [
+        {
+          "index": 0,
+          "account": "acct1@example.test",
+          "gpu": "G4",
+          "models": [
+            "qwen-image-2.1-uc"
+          ],
+          "machine_id": "p-img-m1"
+        }
+      ],
+      "fit": {
+        "ok": true,
+        "reasons": [],
+        "machines": [
+          {
+            "ok": true,
+            "vram": {
+              "need": 60.0,
+              "have": 96.0
+            },
+            "disk": {
+              "need": 74.0,
+              "have": 235.0,
+              "estimated": true
+            },
+            "reasons": []
+          }
+        ]
+      },
+      "deploy": {
+        "allowed": false,
+        "reason": "所有机器都在运行中",
+        "starts": []
+      },
+      "edit": {
+        "allowed": false,
+        "reason": "有未结束的机器，先停止"
+      }
+    }
+  ],
+  "machines": [
+    {
+      "id": "p-img-m1",
+      "preset_id": "p-img",
+      "preset_name": "生图与 4K 放大",
+      "index": 0,
+      "account": "acct1@example.test",
+      "gpu": "G4",
+      "session_name": "cm-p-img-m1-img001",
+      "phase": "deploying",
+      "alert": null,
+      "allocating": null,
+      "steps": [
+        {
+          "key": "install:comfyui",
+          "label": "安装 ComfyUI",
+          "state": "done",
+          "progress": null
+        },
+        {
+          "key": "download:qwen-image-2.1-uc",
+          "label": "下载 Qwen-Image 2.1 无审查完整版",
+          "state": "done",
+          "progress": "已完成 7/7 份 · 51.5/51.5 GiB"
+        },
+        {
+          "key": "convert:qwen-image-2.1-uc",
+          "label": "转换 Qwen-Image 2.1 无审查完整版",
+          "state": "current",
+          "progress": "转换中 168/297 张量 · 57%"
+        },
+        {
+          "key": "start:qwen-image-2.1-uc",
+          "label": "启动 Qwen-Image 2.1 无审查完整版",
+          "state": "pending",
+          "progress": null
+        },
+        {
+          "key": "smoke:qwen-image-2.1-uc",
+          "label": "冒烟测试 Qwen-Image 2.1 无审查完整版",
+          "state": "pending",
+          "progress": null
+        }
+      ],
+      "instances": [
+        {
+          "entry_id": "qwen-image-2.1-uc",
+          "name": "Qwen-Image 2.1 无审查完整版",
+          "kind": "image",
+          "served_name": "qwen-image-2.1",
+          "state": "downloading",
+          "progress": "转换中 168/297 张量 · 57%",
+          "error": null,
+          "compute_backend": null,
+          "images_done": null
+        }
+      ],
+      "resources": {
+        "vram_used_gib": 0.0,
+        "vram_total_gib": 96.0,
+        "ram_used_gib": 18.4,
+        "ram_total_gib": 180.0,
+        "disk_used_gib": 68.2,
+        "disk_total_gib": 235.0,
+        "at": 1795420796.0
+      },
+      "idle": {
+        "minutes": 30,
+        "idle_seconds": null,
+        "release_at": null,
+        "busy": false
+      },
+      "started_at": 1795420260.0,
+      "data_at": 1795420796.0,
+      "spend": {
+        "value": 1.31,
+        "includes_others": false,
+        "final": false
+      },
+      "failure": null,
+      "release_error": null,
+      "ended": null
+    }
+  ],
+  "gateway": {
+    "lan_url": "http://192.0.2.20:8000",
+    "local_url": "http://127.0.0.1:8000",
+    "key_masked": "sk-colab-••••••••••••••••3f9a",
+    "base_urls": {
+      "llm": "http://192.0.2.20:8000/v1",
+      "image": "http://192.0.2.20:8000/image",
+      "video": "http://192.0.2.20:8000/video"
+    },
+    "routes": [
+      {
+        "prefix": "/image",
+        "served_name": "qwen-image-2.1",
+        "kind": "image",
+        "machine_id": "p-img-m1",
+        "machine_label": "机器 1 · G4 · a1***",
+        "state": "deploying",
+        "detail": null
+      }
+    ]
+  },
+  "unmanaged": [],
+  "todo": []
+}

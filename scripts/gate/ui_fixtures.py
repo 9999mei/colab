@@ -112,8 +112,19 @@ def _sample_catalog(error: CatalogErrorView | None = None) -> CatalogView:
                 disk_gib=10,
                 note="官方 FP8 小模型",
             ),
+            CatalogModelView(
+                id="qwen-image-2.1-uc",
+                name="Qwen-Image 2.1 无审查完整版",
+                kind=ModelKind.image,
+                engine=EngineName.comfyui,
+                served_name="qwen-image-2.1",
+                route_prefix=ROUTE_PREFIX[ModelKind.image],
+                vram_gib=60,
+                disk_gib=66,
+                note="多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大",
+            ),
         ],
-        max_machines_per_account=1,
+        max_machines_per_account=2,
     )
 
 
@@ -297,11 +308,13 @@ def _route(
     machine_id: str | None = "p1-m1",
     machine_label: str | None = "机器 1 · G4 · a1***",
     detail: str | None = None,
+    *,
+    kind: ModelKind = ModelKind.llm,
 ) -> RouteView:
     return RouteView(
-        prefix=ROUTE_PREFIX[ModelKind.llm],
+        prefix=ROUTE_PREFIX[kind],
         served_name=served_name,
-        kind=ModelKind.llm,
+        kind=kind,
         machine_id=machine_id,
         machine_label=machine_label,
         state=state,
@@ -785,6 +798,219 @@ def build_all_fixtures() -> dict[str, StateView]:
                 anchor="#m-p2-m1",
             )
         ],
+    )
+
+    # 14. image_deploy: ComfyUI 5-stage deployment (install/download/convert/start/smoke)
+    img_preset_deploy = PresetView(
+        id="p-img",
+        name="生图与 4K 放大",
+        idle_minutes=30,
+        status=PresetStatus.deploying,
+        machines=[
+            PresetMachineView(
+                index=0,
+                account="acct1@example.test",
+                gpu="G4",
+                models=["qwen-image-2.1-uc"],
+                machine_id="p-img-m1",
+            )
+        ],
+        fit=FitView(
+            ok=True,
+            reasons=[],
+            machines=[
+                MachineFitView(
+                    ok=True,
+                    vram=VramFitView(need=60, have=96),
+                    disk=DiskFitView(need=74, have=235, estimated=True),
+                    reasons=[],
+                )
+            ],
+        ),
+        deploy=PresetDeployActionView(allowed=False, reason="所有机器都在运行中", starts=[]),
+        edit=PresetEditActionView(allowed=False, reason="有未结束的机器，先停止"),
+    )
+    fixtures["image_deploy"] = StateView(
+        catalog=cat,
+        accounts=_sample_accounts(a1_machines=1, a2_machines=0),
+        presets=[img_preset_deploy],
+        machines=[
+            MachineView(
+                id="p-img-m1",
+                preset_id="p-img",
+                preset_name="生图与 4K 放大",
+                index=0,
+                account="acct1@example.test",
+                gpu="G4",
+                session_name="cm-p-img-m1-img001",
+                phase=MachinePhase.deploying,
+                steps=[
+                    StepView(key="install:comfyui", label="安装 ComfyUI", state=StepState.done),
+                    StepView(
+                        key="download:qwen-image-2.1-uc",
+                        label="下载 Qwen-Image 2.1 无审查完整版",
+                        state=StepState.done,
+                        progress="已完成 7/7 份 · 51.5/51.5 GiB",
+                    ),
+                    StepView(
+                        key="convert:qwen-image-2.1-uc",
+                        label="转换 Qwen-Image 2.1 无审查完整版",
+                        state=StepState.current,
+                        progress="转换中 168/297 张量 · 57%",
+                    ),
+                    StepView(
+                        key="start:qwen-image-2.1-uc",
+                        label="启动 Qwen-Image 2.1 无审查完整版",
+                        state=StepState.pending,
+                    ),
+                    StepView(
+                        key="smoke:qwen-image-2.1-uc",
+                        label="冒烟测试 Qwen-Image 2.1 无审查完整版",
+                        state=StepState.pending,
+                    ),
+                ],
+                instances=[
+                    InstanceView(
+                        entry_id="qwen-image-2.1-uc",
+                        name="Qwen-Image 2.1 无审查完整版",
+                        kind=ModelKind.image,
+                        served_name="qwen-image-2.1",
+                        state=InstanceState.downloading,
+                        progress="转换中 168/297 张量 · 57%",
+                    )
+                ],
+                resources=ResourcesView(
+                    vram_used_gib=0.0,
+                    vram_total_gib=96.0,
+                    ram_used_gib=18.4,
+                    ram_total_gib=180.0,
+                    disk_used_gib=68.2,
+                    disk_total_gib=235.0,
+                    at=_T0 - 4.0,
+                ),
+                idle=IdleView(minutes=30, idle_seconds=None, release_at=None, busy=False),
+                started_at=_T0 - 540.0,
+                data_at=_T0 - 4.0,
+                spend=SpendView(value=1.31, includes_others=False, final=False),
+            )
+        ],
+        gateway=_gateway(
+            [
+                _route(
+                    "qwen-image-2.1",
+                    RouteState.deploying,
+                    "p-img-m1",
+                    "机器 1 · G4 · a1***",
+                    kind=ModelKind.image,
+                )
+            ]
+        ),
+        todo=[],
+    )
+
+    # 15. image_run: running ComfyUI (cuda + images_done) + fallback backend badge + not_serving ended
+    img_preset_run = img_preset_deploy.model_copy(update={"status": PresetStatus.running})
+    fixtures["image_run"] = StateView(
+        catalog=cat,
+        accounts=_sample_accounts(a1_machines=2, a2_machines=0),
+        presets=[img_preset_run],
+        machines=[
+            MachineView(
+                id="p-img-m1",
+                preset_id="p-img",
+                preset_name="生图与 4K 放大",
+                index=0,
+                account="acct1@example.test",
+                gpu="G4",
+                session_name="cm-p-img-m1-img001",
+                phase=MachinePhase.running,
+                steps=[
+                    StepView(key="install:comfyui", label="安装 ComfyUI", state=StepState.done),
+                    StepView(
+                        key="download:qwen-image-2.1-uc",
+                        label="下载 Qwen-Image 2.1 无审查完整版",
+                        state=StepState.done,
+                    ),
+                    StepView(
+                        key="convert:qwen-image-2.1-uc",
+                        label="转换 Qwen-Image 2.1 无审查完整版",
+                        state=StepState.done,
+                    ),
+                    StepView(
+                        key="start:qwen-image-2.1-uc",
+                        label="启动 Qwen-Image 2.1 无审查完整版",
+                        state=StepState.done,
+                    ),
+                    StepView(
+                        key="smoke:qwen-image-2.1-uc",
+                        label="冒烟测试 Qwen-Image 2.1 无审查完整版",
+                        state=StepState.done,
+                    ),
+                ],
+                instances=[
+                    InstanceView(
+                        entry_id="qwen-image-2.1-uc",
+                        name="Qwen-Image 2.1 无审查完整版",
+                        kind=ModelKind.image,
+                        served_name="qwen-image-2.1",
+                        state=InstanceState.ready,
+                        compute_backend="cuda",
+                        images_done=4,
+                    )
+                ],
+                resources=ResourcesView(
+                    vram_used_gib=58.6,
+                    vram_total_gib=96.0,
+                    ram_used_gib=32.0,
+                    ram_total_gib=180.0,
+                    disk_used_gib=63.4,
+                    disk_total_gib=235.0,
+                    at=_T0 - 3.0,
+                ),
+                idle=IdleView(minutes=30, idle_seconds=180.0, release_at=_T0 + 1620.0, busy=False),
+                started_at=_T0 - 2400.0,
+                data_at=_T0 - 3.0,
+                spend=SpendView(value=5.82, includes_others=False, final=False),
+            ),
+            MachineView(
+                id="p-img-m2",
+                preset_id="p-img",
+                preset_name="生图与 4K 放大",
+                index=1,
+                account="acct1@example.test",
+                gpu="G4",
+                session_name="cm-p-img-m2-img002",
+                phase=MachinePhase.ended,
+                instances=[
+                    InstanceView(
+                        entry_id="qwen-image-2.1-uc",
+                        name="Qwen-Image 2.1 无审查完整版",
+                        kind=ModelKind.image,
+                        served_name="qwen-image-2.1",
+                        state=InstanceState.stopped,
+                        compute_backend="triton",
+                        images_done=1,
+                    )
+                ],
+                started_at=_T0 - 7200.0,
+                data_at=_T0 - 3600.0,
+                spend=SpendView(value=8.71, includes_others=True, final=True),
+                ended=EndedView(reason="not_serving"),
+            ),
+        ],
+        gateway=_gateway(
+            [
+                _route(
+                    "qwen-image-2.1",
+                    RouteState.available,
+                    "p-img-m1",
+                    "机器 1 · G4 · a1***",
+                    kind=ModelKind.image,
+                ),
+                _route("qwen3.8-27b", RouteState.not_running, None, None, kind=ModelKind.llm),
+            ]
+        ),
+        todo=[],
     )
 
     return fixtures

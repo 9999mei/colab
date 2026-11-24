@@ -67,9 +67,9 @@ class ModelEntry:
     route_prefix: str
     vram_gib: float
     disk_gib: float
-    repo: str
-    revision: str
     engine_args: dict[str, Any]
+    repo: str | None = None
+    revision: str | None = None
     deploy_deadline_minutes: float | None = None
     note: str | None = None
 
@@ -151,6 +151,12 @@ def _validate_vllm_entry(raw: dict[str, Any], entry_id: str, line: int | None) -
             line=line,
             entry=entry_id,
         )
+    repo = raw.get("repo")
+    revision = raw.get("revision")
+    if not isinstance(repo, str) or not repo.strip():
+        raise CatalogLoadError(f"条目 {entry_id} 缺少 repo", line=line, entry=entry_id)
+    if not isinstance(revision, str) or not revision.strip():
+        raise CatalogLoadError(f"条目 {entry_id} 缺少 revision", line=line, entry=entry_id)
     args = raw.get("engine_args")
     if not isinstance(args, dict):
         raise CatalogLoadError(
@@ -361,11 +367,11 @@ def parse_catalog_text(raw_text: str) -> Catalog:
 
         repo = item.get("repo")
         revision = item.get("revision")
-        if not isinstance(repo, str) or not repo.strip():
-            raise CatalogLoadError(f"条目 {entry_id} 缺少 repo", line=line, entry=entry_id)
-        if not isinstance(revision, str) or not revision.strip():
+        if repo is not None and (not isinstance(repo, str) or not repo.strip()):
+            raise CatalogLoadError(f"条目 {entry_id} 的 repo 必须为非空字符串", line=line, entry=entry_id)
+        if revision is not None and (not isinstance(revision, str) or not revision.strip()):
             raise CatalogLoadError(
-                f"条目 {entry_id} 缺少 revision", line=line, entry=entry_id
+                f"条目 {entry_id} 的 revision 必须为非空字符串", line=line, entry=entry_id
             )
 
         deadline_min = item.get("deploy_deadline_minutes")
@@ -462,3 +468,7 @@ class CatalogStore:
             models=[],
             max_machines_per_account=1,
         )
+
+
+# Auto-register built-in Phase 2 engine validator on catalog module load.
+from manager import catalog_comfy as _catalog_comfy  # noqa: E402, F401

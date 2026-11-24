@@ -33,7 +33,7 @@ GATEWAY_ERROR_STATUS: dict[str, int] = {
     "not_ready": 503,
 }
 
-# Authoritative drop-headers list defined here and passed to proxy.forward (N2).
+# Authoritative drop-headers lists defined here and passed to proxy (N2).
 DROP_HEADERS: frozenset[str] = frozenset(
     {
         "connection",
@@ -46,6 +46,18 @@ DROP_HEADERS: frozenset[str] = frozenset(
         "upgrade",
         "authorization",
         "x-api-key",
+    }
+)
+
+WS_DROP_HEADERS: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "x-api-key",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "keep-alive",
+        "te",
+        "trailers",
     }
 )
 
@@ -62,7 +74,7 @@ class PortInUseError(RuntimeError):
         self.port = port
 
 
-class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 64
@@ -75,10 +87,10 @@ def bind_tcp_server(
     *,
     ss_bin: Path,
     port_holder_fn: Callable[..., procs.PortHolder | None] = procs.port_holder,
-) -> _ThreadingHTTPServer:
+) -> ThreadingHTTPServer:
     """Bind a ThreadingHTTPServer; on EADDRINUSE raise PortInUseError naming the holder."""
     try:
-        return _ThreadingHTTPServer((host, port), handler_cls)
+        return ThreadingHTTPServer((host, port), handler_cls)
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
             holder = port_holder_fn(port, ss_bin=ss_bin)
@@ -280,6 +292,12 @@ def build_gateway_handler(
             target = snapshot.lookup(kind, served_name)
             if target is not None:
                 if target.forwardable and target.sock_path is not None:
+                    is_ws = (
+                        kind in (ModelKind.image, ModelKind.video)
+                        and method == "GET"
+                        and (self.headers.get("Upgrade") or "").strip().lower() == "websocket"
+                        and "upgrade" in (self.headers.get("Connection") or "").lower()
+                    )
                     req = ProxyRequest(
                         method=method,
                         target_path=target_path,
@@ -290,9 +308,14 @@ def build_gateway_handler(
                         chunked_request=chunked_req,
                     )
                     try:
-                        status = proxy.forward(
-                            target.sock_path, req, self, drop_headers=DROP_HEADERS
-                        )
+                        if is_ws:
+                            status = proxy.forward_websocket(
+                                target.sock_path, req, self, drop_headers=WS_DROP_HEADERS
+                            )
+                        else:
+                            status = proxy.forward(
+                                target.sock_path, req, self, drop_headers=DROP_HEADERS
+                            )
                     except UpstreamUnreachableError as exc:
                         _write_error(self, "upstream_unreachable", str(exc))
                         status = 502
@@ -374,7 +397,7 @@ class GatewayServer:
         )
         self._ss_bin = ss_bin
         self._port_holder_fn = port_holder_fn
-        self._httpd: _ThreadingHTTPServer | None = None
+        self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     @property

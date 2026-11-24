@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -31,6 +32,7 @@ from manager.contract import (
     GatewayTestRequest,
     GatewayView,
     IdleUpdateRequest,
+    ImageTestResult,
     LlmTestResult,
     LogSource,
     LogView,
@@ -51,6 +53,7 @@ from manager.contract import (
     ROUTE_PREFIX,
     StateView,
     TERMINAL_PHASES,
+    TestResult,
     ThresholdAction,
     TodoKind,
     TodoView,
@@ -112,6 +115,7 @@ class ManagerApp:
         monitor: Monitor,
         lan_ip_fn: Callable[[], str | None] = netinfo.detect_lan_ip,
         test_llm_fn: Callable[..., LlmTestResult] = apitest.test_llm_via_gateway,
+        test_image_fn: Callable[..., ImageTestResult] = apitest.test_image_via_gateway,
         unassign_fn: Callable[[Path, str], None] = colab_lib.unassign,
         list_fn: Callable[[Path], list[ServerAssignment]] = colab_lib.list_assignments,
         self_check_fn: Callable[[], None] = colab_lib.self_check,
@@ -132,6 +136,7 @@ class ManagerApp:
         self.monitor = monitor
         self._lan_ip_fn = lan_ip_fn
         self._test_llm_fn = test_llm_fn
+        self._test_image_fn = test_image_fn
         self._unassign_fn = unassign_fn
         self._list_fn = list_fn
         self._self_check_fn = self_check_fn
@@ -566,20 +571,46 @@ class ManagerApp:
     def regenerate_gateway_key(self) -> GatewayKeyView:
         return GatewayKeyView(key=self.key_store.regenerate_key())
 
-    def test_gateway(self, req: GatewayTestRequest) -> LlmTestResult:
-        target = self.deploy.routes().lookup(ModelKind.llm, req.served_name)
+    def test_gateway(self, req: GatewayTestRequest) -> TestResult:
+        snapshot = self.deploy.routes()
+        target = None
+        for kind in (ModelKind.llm, ModelKind.image):
+            cand = snapshot.lookup(kind, req.served_name)
+            if cand is not None and cand.forwardable:
+                target = cand
+                break
         if target is None or not target.forwardable:
             raise ApiError(
                 ErrorCode.not_running, f"模型 {req.served_name} 当前未就绪，无法发起测试"
             )
-        try:
-            return self._test_llm_fn(
-                gateway_port=self._effective_gateway_port(),
-                api_key=self.key_store.current_key(),
-                served_name=req.served_name,
-            )
-        except ApiTestError as exc:
-            raise ApiError(ErrorCode.upstream, str(exc)) from exc
+        port = self._effective_gateway_port()
+        key = self.key_store.current_key()
+        if target.kind == ModelKind.llm:
+            try:
+                return self._test_llm_fn(
+                    gateway_port=port,
+                    api_key=key,
+                    served_name=req.served_name,
+                )
+            except ApiTestError as exc:
+                raise ApiError(ErrorCode.upstream, str(exc)) from exc
+        if target.kind == ModelKind.image:
+            prefix = f"consolesmoke_{secrets.token_hex(4)}"
+            try:
+                return self._test_image_fn(
+                    gateway_port=port,
+                    api_key=key,
+                    served_name=req.served_name,
+                    prefix=prefix,
+                )
+            except ApiTestError as exc:
+                raise ApiError(ErrorCode.upstream, str(exc)) from exc
+            finally:
+                if target.machine_id:
+                    self.deploy.cleanup_smoke_outputs(target.machine_id, req.served_name, prefix)
+        raise ApiError(
+            ErrorCode.invalid_request, f"暂不支持对类型 {target.kind.value} 发起自测"
+        )
 
     def reload_catalog(self) -> CatalogView:
         self.catalog_store.reload()

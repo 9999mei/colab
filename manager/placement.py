@@ -90,6 +90,11 @@ def vram_shares(entries: Sequence[ModelEntry], gpu_vram_gib: float) -> dict[str,
     return shares
 
 
+def order_entries(entries: Sequence[ModelEntry]) -> list[ModelEntry]:
+    """Stable-order machine entries so vLLM starts before non-vLLM engines (e.g. ComfyUI)."""
+    return sorted(entries, key=lambda e: 0 if e.engine == EngineName.vllm else 1)
+
+
 def instance_plan(
     *,
     machine_id: str,
@@ -101,20 +106,21 @@ def instance_plan(
     default_deadline_s: int = DEFAULT_DEPLOY_DEADLINE_S,
 ) -> dict[str, Any]:
     """Build the `/content/colab-agent/plan.json` payload for one machine."""
-    shares = vram_shares(entries, gpu.vram_gib)
+    ordered = order_entries(entries)
+    shares = vram_shares(ordered, gpu.vram_gib)
     unique_engines: list[EngineName] = []
-    for e in entries:
+    for e in ordered:
         if e.engine not in unique_engines:
             unique_engines.append(e.engine)
     engines_disk_gib = {eng.value: engines[eng].disk_gib for eng in unique_engines}
     disk_need_gib = round(
         sum(engines[eng].disk_gib for eng in unique_engines)
-        + sum(e.disk_gib for e in entries),
+        + sum(e.disk_gib for e in ordered),
         2,
     )
     deadline_candidates = [default_deadline_s] + [
         int(round(e.deploy_deadline_minutes * 60))
-        for e in entries
+        for e in ordered
         if e.deploy_deadline_minutes is not None
     ]
     return {
@@ -134,7 +140,7 @@ def instance_plan(
                 "vram_share": shares[e.id],
                 "entry": e.to_plan_entry(),
             }
-            for e in entries
+            for e in ordered
         ],
     }
 
@@ -274,6 +280,16 @@ def fit(
                             message=f"{label} 显存需要 {vram_need:g} GB，{gpu_spec.id} 只有 {gpu_spec.vram_gib:g} GB",
                         )
                     )
+                elif known_entries:
+                    try:
+                        vram_shares(known_entries, gpu_spec.vram_gib)
+                    except ValueError as exc:
+                        m_reasons.append(
+                            FitReason(
+                                code=FitReasonCode.vram_over,
+                                message=f"{label} 显存分配超限（{exc}）",
+                            )
+                        )
                 if disk_need > gpu_spec.disk_gib:
                     m_reasons.append(
                         FitReason(

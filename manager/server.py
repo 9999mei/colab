@@ -29,7 +29,7 @@ from manager.contract import (
     PresetDraft,
     UnmanagedReleaseRequest,
 )
-from manager.gateway import _ThreadingHTTPServer, bind_tcp_server
+from manager.gateway import ThreadingHTTPServer, bind_tcp_server
 
 _MAX_MGMT_BODY = 1024 * 1024
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -393,7 +393,7 @@ class ManagerServer:
         self.port = app.config.manager_port if port is None else port
         self._handler_cls = build_manager_handler(app, web_dir=web_dir)
         self._port_holder_fn = port_holder_fn
-        self._httpd: _ThreadingHTTPServer | None = None
+        self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     @property

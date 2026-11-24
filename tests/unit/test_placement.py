@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from manager.catalog import CatalogLoadError, ModelEntry, load_catalog
+from manager.catalog import CatalogLoadError, EngineSpec, ModelEntry, load_catalog
 from manager.contract import (
     AuthStatus,
     EngineName,
@@ -480,6 +480,84 @@ class TestPlacement(unittest.TestCase):
         self.assertEqual(len(plan["instances"]), 2)
         total_share = sum(i["vram_share"] for i in plan["instances"])
         self.assertAlmostEqual(total_share, GPU_UTIL_CEILING, places=3)
+
+    def test_order_entries_and_instance_plan_places_vllm_before_comfyui(self) -> None:
+        from manager.placement import order_entries
+
+        vllm_a = self.catalog.models["qwen3.8-27b-uc-1m"]
+        vllm_b = self.catalog.models["qwen3-8b-fp8"]
+        comfy_e = ModelEntry(
+            id="qwen-image-2.1-uc",
+            name="Qwen Image",
+            kind=ModelKind.image,
+            engine=EngineName.comfyui,
+            served_name="qwen-image-2.1",
+            route_prefix="/image",
+            vram_gib=60.0,
+            disk_gib=66.0,
+            engine_args={},
+            deploy_deadline_minutes=60.0,
+        )
+        # Input puts ComfyUI first; order_entries must place vLLM first while preserving relative order.
+        ordered = order_entries([comfy_e, vllm_b, vllm_a])
+        self.assertEqual([e.id for e in ordered], [vllm_b.id, vllm_a.id, comfy_e.id])
+
+        engines = dict(self.catalog.engines)
+        engines[EngineName.comfyui] = EngineSpec(name=EngineName.comfyui, disk_gib=8.0)
+        plan = instance_plan(
+            machine_id="p1-m1",
+            deployment_id="dep-mix-1",
+            gpu=self.catalog.gpus["G4"],
+            entries=[comfy_e, vllm_b],
+            engines=engines,
+            idle_minutes=30,
+        )
+        self.assertEqual([i["entry_id"] for i in plan["instances"]], [vllm_b.id, comfy_e.id])
+        self.assertEqual(plan["deploy_deadline_s"], 3600)
+        self.assertAlmostEqual(plan["instances"][0]["vram_share"], 0.295, places=4)
+        self.assertAlmostEqual(plan["instances"][1]["vram_share"], 0.625, places=4)
+
+    def test_fit_rejects_mixed_vllm_when_non_vllm_exhausts_ceiling_with_vram_over(self) -> None:
+        from manager.catalog import Catalog
+
+        huge_comfy = ModelEntry(
+            id="img-huge",
+            name="Img Huge",
+            kind=ModelKind.image,
+            engine=EngineName.comfyui,
+            served_name="img-huge",
+            route_prefix="/image",
+            vram_gib=90.0,
+            disk_gib=50.0,
+            engine_args={},
+        )
+        tiny_vllm = ModelEntry(
+            **{**self.catalog.models["qwen3-8b-fp8"].__dict__, "id": "tiny-vllm", "served_name": "tiny-vllm", "vram_gib": 4.0}
+        )
+        # Total VRAM 90 + 4 = 94 <= 96 GiB, yet non_vllm_ratio = 90/96 = 0.9375 >= 0.92!
+        models = {**self.catalog.models, huge_comfy.id: huge_comfy, tiny_vllm.id: tiny_vllm}
+        by_served = {**self.catalog.models_by_served, huge_comfy.served_name: huge_comfy, tiny_vllm.served_name: tiny_vllm}
+        engines = {**self.catalog.engines, EngineName.comfyui: EngineSpec(name=EngineName.comfyui, disk_gib=8.0)}
+        cat = Catalog(
+            platform=self.catalog.platform,
+            gpus=self.catalog.gpus,
+            engines=engines,
+            models=models,
+            models_by_served=by_served,
+            model_order=self.catalog.model_order + (huge_comfy.id, tiny_vllm.id),
+        )
+        draft = _draft(
+            [PresetMachineDraft(account="acct1@example.test", gpu="G4", models=[huge_comfy.id, tiny_vllm.id])]
+        )
+        res = fit(
+            draft,
+            catalog=cat,
+            catalog_error=None,
+            accounts={"acct1@example.test": _ok_account("acct1@example.test")},
+            active_machines=[],
+        )
+        self.assertFalse(res.ok)
+        self.assertIn(FitReasonCode.vram_over, [r.code for r in res.reasons])
 
 
 if __name__ == "__main__":

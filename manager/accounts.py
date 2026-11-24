@@ -57,10 +57,10 @@ class AccountRuntimeFacts:
 
 
 def _default_fetch_email_from_token(token_dict: dict[str, Any]) -> str:
-    from manager.oauth import _default_fetch_email
+    from manager.oauth import fetch_user_email
 
     creds = Credentials.from_authorized_user_info(token_dict, colab_lib.oauth_scopes())
-    return _default_fetch_email(creds)
+    return fetch_user_email(creds)
 
 
 class AccountManager:

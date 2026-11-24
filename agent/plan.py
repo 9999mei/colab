@@ -30,6 +30,7 @@ class InstancePlan:
     engine: str
     vram_share: float
     entry: dict[str, Any]
+    deployment_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -125,6 +126,7 @@ def parse_plan(data: Any) -> MachinePlan:
                 engine=_require_str(item, "engine", ctx),
                 vram_share=share,
                 entry=dict(entry),
+                deployment_id=deployment_id,
             )
         )
 

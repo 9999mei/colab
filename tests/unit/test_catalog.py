@@ -6,7 +6,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from manager.catalog import CatalogLoadError, CatalogStore, load_catalog, parse_catalog_text
+from manager.catalog import (
+    CatalogLoadError,
+    CatalogStore,
+    ENGINE_VALIDATORS,
+    load_catalog,
+    parse_catalog_text,
+)
 from manager.contract import EngineName, ModelKind, ROUTE_PREFIX
 from tests.fixtures.catalog import REAL_CATALOG_PATH, load_real_catalog_dict, write_catalog_copy
 
@@ -18,16 +24,35 @@ class TestCatalog(unittest.TestCase):
         self.assertTrue(cat.gpus["G4"].disk_estimated)
         self.assertEqual(cat.gpus["G4"].vram_gib, 96.0)
         self.assertEqual(cat.engines[EngineName.vllm].disk_gib, 12.0)
+        self.assertEqual(cat.engines[EngineName.comfyui].disk_gib, 8.0)
         expected_ids = {
             "qwen3.8-27b-uc-1m",
             "qwen3.8-27b-uc-512k",
             "qwen3.8-27b-official-1m",
             "qwen3-8b-fp8",
+            "qwen-image-2.1-uc",
         }
         self.assertEqual(set(cat.models), expected_ids)
         for entry in cat.models.values():
             self.assertEqual(entry.route_prefix, ROUTE_PREFIX[entry.kind])
-            self.assertEqual(len(entry.revision), 40)
+            if entry.engine == EngineName.vllm:
+                assert entry.revision is not None
+                self.assertEqual(len(entry.revision), 40)
+            else:
+                self.assertIsNone(entry.revision)
+                self.assertEqual(entry.engine, EngineName.comfyui)
+                self.assertEqual(entry.kind, ModelKind.image)
+                self.assertEqual(entry.disk_gib, 66.0)
+                self.assertEqual(entry.vram_gib, 60.0)
+                self.assertEqual(entry.deploy_deadline_minutes, 60.0)
+                self.assertEqual(len(entry.engine_args["files"]), 7)
+                self.assertEqual(len(entry.engine_args["smoke"]["graph"]), 19)
+                conv = entry.engine_args["convert"][0]
+                self.assertEqual(conv["bytes"], 14230284584)
+                self.assertEqual(
+                    conv["sha256"],
+                    "faa442cc1a1724dd1972aadbdad782e998053e97948f9dde4a4fc341bcb6b21f",
+                )
 
     def test_json_syntax_error_reports_line(self) -> None:
         bad = '{\n  "platform": {\n    "max_machines_per_account": 1\n  },\n  broken\n}'
@@ -60,16 +85,21 @@ class TestCatalog(unittest.TestCase):
         self.assertIn("served_name", ctx.exception.message)
 
     def test_unregistered_engine_rejected(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            def use_comfy(d: dict) -> None:
-                d["engines"]["comfyui"] = {"disk_gib": 10}
-                d["models"][0]["engine"] = "comfyui"
+        saved = ENGINE_VALIDATORS.pop(EngineName.comfyui, None)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                def use_comfy(d: dict) -> None:
+                    d["engines"]["comfyui"] = {"disk_gib": 8}
+                    d["models"][0]["engine"] = "comfyui"
 
-            p = write_catalog_copy(Path(td) / "models.json", use_comfy)
-            with self.assertRaises(CatalogLoadError) as ctx:
-                load_catalog(p)
-        self.assertEqual(ctx.exception.entry, "qwen3.8-27b-uc-1m")
-        self.assertIn("校验器", ctx.exception.message)
+                p = write_catalog_copy(Path(td) / "models.json", use_comfy)
+                with self.assertRaises(CatalogLoadError) as ctx:
+                    load_catalog(p)
+            self.assertEqual(ctx.exception.entry, "qwen3.8-27b-uc-1m")
+            self.assertIn("校验器", ctx.exception.message)
+        finally:
+            if saved is not None:
+                ENGINE_VALIDATORS[EngineName.comfyui] = saved
 
     def test_vllm_kind_prefix_and_reserved_flags_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:

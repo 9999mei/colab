@@ -979,6 +979,176 @@ class TestDeploy(unittest.TestCase):
             assert mv4.failure is not None
             self.assertIsNone(mv4.failure.auto_release_at)
 
+    def test_phase2_comfyui_identity_view_persistence_and_step_labels(self) -> None:
+        import http.server
+        from manager.deploy_models import (
+            MachineInstanceRecord,
+            format_step_label,
+            verify_comfyui_identity,
+        )
+        from tests.fixtures.fakes import start_unix_http_server
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sock = base / "comfy.sock"
+            dep_id = "dep-img-77"
+            entry_id = "qwen-image-2.1-uc"
+            expected_user_dir = f"/content/comfy-io/{dep_id}/{entry_id}/user"
+            served_argv = [
+                [
+                    "/content/comfy-runtime/venv/bin/python",
+                    "/content/comfy-runtime/ComfyUI/main.py",
+                    "--user-directory",
+                    expected_user_dir,
+                ]
+            ]
+
+            class _StatsHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *_a):
+                    return
+
+                def do_GET(self) -> None:
+                    body = json.dumps({"system": {"argv": served_argv[0]}}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv = start_unix_http_server(sock, _StatsHandler)
+            try:
+                self.assertTrue(verify_comfyui_identity(sock, dep_id, entry_id))
+                self.assertFalse(verify_comfyui_identity(sock, "dep-other", entry_id))
+                served_argv[0] = ["python", "main.py"]
+                self.assertFalse(verify_comfyui_identity(sock, dep_id, entry_id))
+            finally:
+                srv.close()
+
+            # Backward-compatible load of old Phase 1 MachineInstanceRecord lacking "view".
+            legacy = MachineInstanceRecord.from_dict(
+                {
+                    "index": 0,
+                    "entry_id": "qwen3-8b-fp8",
+                    "name": "Qwen3-8B",
+                    "kind": "llm",
+                    "served_name": "qwen3-8b",
+                    "port": 8001,
+                }
+            )
+            self.assertIsNone(legacy.view)
+
+            # observe_probe persists raw["view"] and build_machine_views projects compute_backend & images_done.
+            verified_comfy: list[tuple[str, str]] = []
+            env = _Env(base)
+            env.deploy._verify_comfyui_identity = (
+                lambda _s, d, e: (verified_comfy.append((d, e)), True)[1]
+            )
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(
+                    name="生图",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=[entry_id])],
+                )
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            rec = env.deploy.get_record(mid)
+            env.deploy.apply_allocation_result(
+                mid,
+                allocation.AllocationResult(
+                    ok=True, assignment=ServerAssignment("m-s-img", "G4", "GPU", "STANDARD", "t", "u")
+                ),
+            )
+            env.deploy.observe_probe(
+                mid,
+                VmStatus(
+                    deployment_id=rec.deployment_id,
+                    updated_at=env.clock.now(),
+                    phase="ready",
+                    steps=(
+                        {"key": "install:comfyui", "state": "done", "progress": None},
+                        {"key": f"convert:{entry_id}", "state": "done", "progress": None},
+                        {"key": f"smoke:{entry_id}", "state": "done", "progress": None},
+                    ),
+                    instances=(
+                        {
+                            "entry_id": entry_id,
+                            "port": 8001,
+                            "state": "ready",
+                            "error": None,
+                            "busy": False,
+                            "activity": "空闲",
+                            "view": {"compute_backend": "cuda", "images_done": 5, "stuck": False},
+                        },
+                    ),
+                    resources=None,
+                    idle=None,
+                    error=None,
+                    deterministic=False,
+                    release_reason=None,
+                    release_error=None,
+                ),
+            )
+            self.assertEqual(verified_comfy, [(rec.deployment_id, entry_id)])
+            # Reload from persisted JSON store to verify view survived persistence.
+            env2 = _Env(base)
+            mv = env2.deploy.build_machine_views()[0]
+            self.assertEqual(mv.instances[0].compute_backend, "cuda")
+            self.assertEqual(mv.instances[0].images_done, 5)
+            labels = {s.key: s.label for s in mv.steps}
+            self.assertEqual(labels["install:comfyui"], "安装 ComfyUI")
+            self.assertIn("转换", labels[f"convert:{entry_id}"])
+            self.assertIn("冒烟测试", labels[f"smoke:{entry_id}"])
+            self.assertEqual(format_step_label("install:comfyui", {}), "安装 ComfyUI")
+
+    def test_phase2_mixed_preset_orders_vllm_before_comfyui_and_cleanup_handles_ssh_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            calls: list[str] = []
+            runner = FakeRunner(
+                handler=lambda call: (calls.append(call.argv[-1]), CommandResult(stdout='{"removed": 1}'))[1]
+            )
+            env = _Env(base, ssh_runner=runner)
+            env.add_ready_account("a1@example.test")
+            # Draft intentionally puts ComfyUI FIRST and vLLM SECOND.
+            pid = env.presets.create(
+                PresetDraft(
+                    name="混部",
+                    idle_minutes=30,
+                    machines=[
+                        PresetMachineDraft(
+                            account="a1@example.test",
+                            gpu="G4",
+                            models=["qwen-image-2.1-uc", "qwen3-8b-fp8"],
+                        )
+                    ],
+                )
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            rec = env.deploy.get_record(mid)
+            assert rec.plan is not None
+            # Both rec.instances and plan["instances"] must place vLLM (8001) before ComfyUI (8002).
+            self.assertEqual([i.entry_id for i in rec.instances], ["qwen3-8b-fp8", "qwen-image-2.1-uc"])
+            self.assertEqual([i.port for i in rec.instances], [8001, 8002])
+            self.assertEqual(
+                [i["entry_id"] for i in rec.plan["instances"]],
+                ["qwen3-8b-fp8", "qwen-image-2.1-uc"],
+            )
+
+            env.deploy.apply_allocation_result(
+                mid,
+                allocation.AllocationResult(
+                    ok=True, assignment=ServerAssignment("m-s-mix", "G4", "GPU", "STANDARD", "t", "u")
+                ),
+            )
+            env.deploy.cleanup_smoke_outputs(mid, "qwen-image-2.1", "consolesmoke_abcd1234")
+            self.assertTrue(any("consolesmoke_abcd1234" in c and rec.deployment_id in c for c in calls))
+
+            # SSH failure during cleanup must be logged and swallowed (never raises).
+            runner._handler = lambda _c: CommandResult(returncode=255, stderr="master down")
+            env.deploy.cleanup_smoke_outputs(mid, "qwen-image-2.1", "consolesmoke_abcd1234")
+            log_view = env.deploy.logbook(mid).read(after=0)
+            self.assertTrue(any("清理冒烟产物失败" in l.text for l in log_view.lines))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,7 +63,7 @@ def _default_flow_factory() -> Any:
     return flow
 
 
-def _default_fetch_email(creds: Any) -> str:
+def fetch_user_email(creds: Any) -> str:
     session = AuthorizedSession(creds)
     resp = session.get(USERINFO_URL, timeout=15)
     if not resp.ok:
@@ -82,7 +82,7 @@ class OAuthManager:
         self,
         *,
         flow_factory: Callable[[], Any] = _default_flow_factory,
-        fetch_email: Callable[[Any], str] = _default_fetch_email,
+        fetch_email: Callable[[Any], str] = fetch_user_email,
         clock_fn: Callable[[], float] = time.monotonic,
         ttl_s: float = FLOW_TTL_S,
     ) -> None:

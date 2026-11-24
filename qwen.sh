@@ -9,6 +9,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}"
 MGR_CACHE="$CACHE_BASE/colab-manager"
 PID_FILE="$MGR_CACHE/manager.pid"
+URL_FILE="$MGR_CACHE/manager.url"
 
 usage() {
   sed -n '2,5p' "$0" | sed 's/^# //' >&2
@@ -49,8 +50,38 @@ _cleanup_start_files() {
   if [[ -n "$_START_ERR_FILE" ]]; then rm -f "${_START_ERR_FILE:?}"; fi
 }
 
+_is_live_manager_pid() {
+  local pid="$1"
+  [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 0 )) || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  [[ -r "/proc/$pid/cmdline" ]] || return 1
+  local prev="" tok=""
+  while IFS= read -r -d '' tok || [[ -n "$tok" ]]; do
+    if [[ "$prev" == "-m" && "$tok" == "manager" ]]; then
+      return 0
+    fi
+    prev="$tok"
+  done < "/proc/$pid/cmdline"
+  return 1
+}
+
 cmd_start() {
-  local py bg_pid url rc i ping_ok
+  local py bg_pid url rc i ping_ok existing_pid saved_url
+
+  # Decision #13: reuse already-running healthy manager without forking a new Python process.
+  if [[ -f "$PID_FILE" && -f "$URL_FILE" ]]; then
+    existing_pid=$(head -n 1 "$PID_FILE" 2>/dev/null | tr -d '[:space:]')
+    saved_url=$(head -n 1 "$URL_FILE" 2>/dev/null | tr -d '\r\n')
+    if [[ -n "$saved_url" ]] && _is_live_manager_pid "$existing_pid" \
+      && curl -fsS --noproxy '*' --max-time 2 "${saved_url}/api/ping" >/dev/null 2>&1; then
+      echo "管理页已就绪（复用运行中实例）：${saved_url}"
+      if [[ -z "${COLAB_MANAGER_NO_OPEN:-}" ]] && command -v xdg-open >/dev/null 2>&1; then
+        xdg-open "$saved_url" >/dev/null 2>&1 &
+      fi
+      return 0
+    fi
+  fi
+
   py=$(resolve_python)
   mkdir -p "$MGR_CACHE"
   _START_URL_FILE="$MGR_CACHE/.start-url.$$"
@@ -113,6 +144,7 @@ cmd_start() {
     exit 1
   fi
 
+  printf '%s\n' "$url" > "${URL_FILE}.tmp" && mv -f "${URL_FILE}.tmp" "$URL_FILE"
   echo "管理页已就绪：${url}"
   if [[ -z "${COLAB_MANAGER_NO_OPEN:-}" ]] && command -v xdg-open >/dev/null 2>&1; then
     xdg-open "$url" >/dev/null 2>&1 &
@@ -263,11 +295,11 @@ PY
 
   case "$rc" in
     0)
-      rm -f "${PID_FILE:?}"
+      rm -f "${PID_FILE:?}" "${URL_FILE:?}"
       echo "管理器已退出"
       ;;
     2)
-      rm -f "${PID_FILE:?}"
+      rm -f "${PID_FILE:?}" "${URL_FILE:?}"
       echo "管理器未在运行（已清理过期 PID 文件）"
       ;;
     3)

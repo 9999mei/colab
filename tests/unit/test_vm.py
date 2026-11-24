@@ -184,6 +184,49 @@ class TestVm(unittest.TestCase):
             with self.assertRaises(ValueError):
                 vm.write_idle_minutes(ssh, target, 25)
 
+    def test_cleanup_smoke_outputs_deletes_only_matching_prefix_and_rejects_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            target = _target(base)
+            out_dir = base / "output"
+            out_dir.mkdir()
+            (out_dir / "consolesmoke_abcd1234_00001_.png").write_bytes(b"smoke1")
+            (out_dir / "consolesmoke_abcd1234_00002_.png").write_bytes(b"smoke2")
+            (out_dir / "user_render_00001_.png").write_bytes(b"keep")
+
+            def _exec_cleanup(call):
+                tokens = shlex.split(call.argv[-1])
+                self.assertEqual(tokens[:2], ["python3", "-c"])
+                self.assertEqual(tokens[3], "/content/comfy-io/dep-1/qwen-image-2.1-uc/output")
+                compiled = compile(tokens[2], "<vm_cleanup>", "exec")
+                buf = io.StringIO()
+                with (
+                    patch.object(sys, "argv", ["<vm_cleanup>", str(out_dir), tokens[4]]),
+                    contextlib.redirect_stdout(buf),
+                ):
+                    exec(compiled, {})  # noqa: S102
+                return CommandResult(stdout=buf.getvalue())
+
+            runner = FakeRunner(handler=_exec_cleanup)
+            ssh = SshLink(runner)
+
+            removed = vm.cleanup_smoke_outputs(
+                ssh, target, "dep-1", "qwen-image-2.1-uc", "consolesmoke_abcd1234"
+            )
+            self.assertEqual(removed, 2)
+            self.assertEqual([p.name for p in out_dir.iterdir()], ["user_render_00001_.png"])
+
+            calls_before = len(runner.calls)
+            for bad_args in (
+                ("../escape", "qwen-image-2.1-uc", "consolesmoke_abcd1234"),
+                ("dep-1", "../escape", "consolesmoke_abcd1234"),
+                ("dep-1", "qwen-image-2.1-uc", "user_render"),
+                ("dep-1", "qwen-image-2.1-uc", "consolesmoke_abcd1234;rm -rf /"),
+            ):
+                with self.assertRaises(ValueError):
+                    vm.cleanup_smoke_outputs(ssh, target, *bad_args)
+            self.assertEqual(len(runner.calls), calls_before)
+
 
 if __name__ == "__main__":
     unittest.main()

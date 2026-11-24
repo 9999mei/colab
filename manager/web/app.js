@@ -9,6 +9,7 @@
   const KIND_ORDER = ["llm", "image", "video"];
   const TABS = ["overview", "presets", "accounts", "gateway", "catalog"];
   const TERMINAL_PHASES = new Set(["alloc_failed", "ended"]);
+  const TESTABLE_ROUTE_KINDS = new Set(["llm", "image"]);
 
   /* ---------- Authoritative UI label maps (unknown keys pass through verbatim) ---------- */
 
@@ -22,6 +23,7 @@
     cancelled: "已取消申请",
     low_balance: "余额低于阈值自动释放",
     deterministic_failure: "确定性失败自动释放",
+    not_serving: "未在服务超时自动释放",
   };
 
   const AUTH_META = {
@@ -804,7 +806,8 @@
     const activeBody = m.phase !== "allocating" && m.phase !== "alloc_failed" && m.phase !== "ended";
 
     const instList = slot(node, "instances-list");
-    const showInst = activeBody && Boolean(m.instances && m.instances.length > 0);
+    const showInst =
+      m.phase !== "allocating" && m.phase !== "alloc_failed" && Boolean(m.instances && m.instances.length > 0);
     setVis(instList, showInst);
     if (showInst) {
       instList.className = stale ? "mlist stale" : "mlist";
@@ -814,9 +817,27 @@
         slot(li, "inst-name").textContent = inst.name;
         slot(li, "inst-kind").textContent = `· ${enumLabel(MODEL_KIND_LABELS, inst.kind)}`;
         slot(li, "inst-served").textContent = inst.served_name;
+
+        const hasBackend = typeof inst.compute_backend === "string" && inst.compute_backend.length > 0;
+        const hasImagesDone = inst.images_done !== null && inst.images_done !== undefined;
+        const backendEl = slot(li, "inst-backend");
+        if (hasBackend) {
+          if (inst.compute_backend === "cuda") {
+            setTag(backendEl, "计算后端 cuda", "tag-muted");
+          } else {
+            setTag(backendEl, `计算后端 ${inst.compute_backend}（慢路径）`, "tag-warn");
+          }
+        }
+        setVis(backendEl, hasBackend);
+        const doneEl = slot(li, "inst-images-done");
+        if (hasImagesDone) doneEl.textContent = `已出图 ${inst.images_done} 张`;
+        setVis(doneEl, hasImagesDone);
+        setVis(slot(li, "inst-meta"), hasBackend || hasImagesDone);
+
         const iMeta = enumMeta(INSTANCE_STATE_META, inst.state);
         const stTag = slot(li, "inst-state");
         setTag(stTag, inst.progress ? `${iMeta.text} ${inst.progress}` : iMeta.text, iMeta.cls);
+        stTag.classList.add("inst-state");
         stTag.title = inst.error || "";
         instList.appendChild(li);
       }
@@ -1263,8 +1284,9 @@
       stTag.title = r.detail || "";
 
       const testBtn = qs(tr, '[data-action="test-route"]');
-      setVis(testBtn, r.kind === "llm" && isRouteAvailable(r));
-      testBtn.disabled = ui.gateway.testingModel === r.served_name;
+      const canTest = TESTABLE_ROUTE_KINDS.has(r.kind) && isRouteAvailable(r);
+      setVis(testBtn, canTest);
+      testBtn.disabled = !canTest || Boolean(ui.gateway.testingModel);
       rtBody.appendChild(tr);
     }
   }
@@ -1920,9 +1942,17 @@
     if (ui.state) renderGateway(ui.state.gateway);
     try {
       const res = await apiFetch("POST", "/api/gateway/test", { served_name: servedName });
-      resEl.textContent =
-        `测试 ${servedName}：${res.reply} · 首字 ${Number(res.ttft_s).toFixed(2)} s · 速度 ${Math.round(Number(res.tok_per_s))} tok/s`;
-      setVis(resEl, true);
+      if (res && res.kind === "llm") {
+        resEl.textContent =
+          `测试 ${servedName}：${res.reply} · 首字 ${Number(res.ttft_s).toFixed(2)} s · 速度 ${Math.round(Number(res.tok_per_s))} tok/s`;
+        setVis(resEl, true);
+      } else if (res && res.kind === "image") {
+        resEl.textContent =
+          `测试 ${servedName}：出图正常 · ${res.width}×${res.height} · ${Number(res.elapsed_s).toFixed(2)} s`;
+        setVis(resEl, true);
+      } else {
+        showError(errEl, `测试 ${servedName} 返回未知结果类型：${res ? String(res.kind) : "空响应"}（期望 llm 或 image）`);
+      }
     } catch (err) {
       showError(errEl, `测试 ${servedName} 失败：${err.message}`);
     } finally {

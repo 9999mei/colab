@@ -362,13 +362,18 @@
   .mlist { margin: var(--sp-2) 0; padding: 0; list-style: none; font-size: var(--fs-sm); }
   .mlist li {
     display: flex;
-    gap: var(--sp-2);
+    gap: var(--sp-1) var(--sp-2);
     align-items: baseline;
+    flex-wrap: wrap;
     padding: var(--sp-1) 0;
     border-bottom: 1px solid var(--c-border);
   }
-  .mlist li > span:first-child { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+  .mlist li > span:first-child { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
   .mlist li > .tag, .mlist li > .num { flex-shrink: 0; }
+  .inst-main { display: flex; flex-direction: column; gap: var(--sp-1); }
+  .inst-meta { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; font-size: var(--fs-xs); }
+  .inst-meta .tag { margin-left: 0; }
+  .inst-state { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 
   .substeps { margin: var(--sp-1) 0 var(--sp-2); padding-left: var(--sp-5); font-size: var(--fs-sm); }
   .substeps .done { color: var(--c-ok); }
@@ -832,6 +837,7 @@
               <tbody data-slot="gw-base-urls"></tbody>
             </table>
           </div>
+          <p class="note">生图接口 <code>/image/&lt;模型名&gt;/*</code> 与 WebSocket <code>/image/&lt;模型名&gt;/ws</code> 仅面向带 API Key 的客户端（请求头带 <code>Authorization: Bearer &lt;Key&gt;</code> 或 <code>x-api-key: &lt;Key&gt;</code>），不提供浏览器直开页面。</p>
         </div>
       </div>
 
@@ -1130,9 +1136,15 @@
 </template>
 
 <template id="tpl-machine-instance">
-  <li>
-    <span><span data-slot="inst-name"></span> <span class="muted" data-slot="inst-kind"></span> <code data-slot="inst-served"></code></span>
-    <span class="tag" data-slot="inst-state"></span>
+  <li class="inst-item">
+    <span class="inst-main">
+      <span><span data-slot="inst-name"></span> <span class="muted" data-slot="inst-kind"></span> <code data-slot="inst-served"></code></span>
+      <span class="inst-meta" data-slot="inst-meta" hidden>
+        <span class="tag" data-slot="inst-backend" hidden></span>
+        <span class="muted num" data-slot="inst-images-done" hidden></span>
+      </span>
+    </span>
+    <span class="tag inst-state" data-slot="inst-state"></span>
   </li>
 </template>
 

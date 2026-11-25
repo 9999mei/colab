@@ -21,6 +21,8 @@ Colab's session list.
 from __future__ import annotations
 
 import copy
+import dataclasses
+import hashlib
 import http.server
 import io
 import json
@@ -28,6 +30,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -38,10 +41,13 @@ from typing import Any
 from unittest import mock
 
 from manager.colab_lib import CcuSnapshot
+from agent.plan import parse_plan
+from agent.resources import VRAM_REPORT_TOLERANCE, check_preflight
+from manager import placement
 from manager.contract import MachinePhase, PresetDraft, PresetMachineDraft
 from manager.gateway import ThreadingHTTPServer
-from tests.real import paid, safe_account_label
-from tests.real.paid import MAX_FAILED_READS, PaidSession, RunStopped, Timing, approved_ceiling, deploy_and_wait
+from tests.real import PROJECT_ROOT, build_real_app, paid, safe_account_label
+from tests.real.paid import MAX_FAILED_READS, PaidSession, RunStopped, Timing, approved_ceiling, choose_gpu, deploy_and_wait
 
 FAST = Timing(check_s=0.02, read_timeout_s=0.2, release_allowance_s=0.0, settle_s=0.6, quiet_settle_s=0.05,
               list_interval_s=0.02, children_wait_s=3.0, stale_tolerance_s=60.0)
@@ -185,6 +191,20 @@ class TestPaidSession(unittest.TestCase):
                 raise AssertionError("the deployment failed: allocation timed out")
         self.assertEqual(colab.unassigned, ["m-s-orphan"])
         self.assertLess(out.getvalue().index("unassigned m-s-orphan"), out.getvalue().index("PROOF"))
+
+    def test_a_stop_during_the_wait_between_allocation_attempts_ends_in_the_proof(self) -> None:
+        """No `colab new` runs while the manager waits to retry; its stop cancels the wait, and the long
+        window and the proof follow."""
+        colab = self._patched(_Colab([100.0], assigned=False))
+        app = _App([SimpleNamespace(id="m1", phase=MachinePhase.allocating, session_name=f"cm-paid-{os.getpid()}-waiting")])
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(KeyboardInterrupt):
+            with self._session(timing=Timing(**{**FAST.__dict__, "check_s": 60.0})) as session:
+                session.attach(app)
+                raise KeyboardInterrupt  # Ctrl-C while the manager waits 180 s before its next attempt
+        self.assertEqual([m for m, _ in app.stopped], ["m1"])
+        self.assertIn(f"for {FAST.settle_s:g} s", out.getvalue())
+        self.assertEqual(colab.unassigned, [])
 
     # ------------------------------------------------------------------ finding 2: stale balance, slow read
 
@@ -376,15 +396,23 @@ class _Manager:
     """The manager's page API as deploy_and_wait uses it: its state shows the preset refused for unfetched
     account facts until `facts_after_s` after start, and a deploy request before that is refused (409)."""
 
-    def __init__(self, facts_after_s: float, refuse_with: list[dict[str, str]] | None = None) -> None:
+    def __init__(self, facts_after_s: float, refuse_with: list[dict[str, str]] | None = None,
+                 allocation: list[tuple[float, int, bool]] | None = None, deploying_s: float = 0.0,
+                 alloc_failure: str | None = None) -> None:
         self.base = json.loads((STATES / "unmanaged.json").read_text(encoding="utf-8"))
         self.running = json.loads((STATES / "run.json").read_text(encoding="utf-8"))["machines"][0]
         self.started = time.monotonic()
         self.facts_after_s = facts_after_s
         self.refuse_with = refuse_with
+        # The manager's allocation after the deploy request: (seconds, attempt, out of stock) in order;
+        # an attempt in flight shows no retry time, an out-of-stock one shows when the manager retries.
+        self.allocation = allocation or []
+        self.deploying_s = deploying_s  # after the allocation: deploying this long, then running
+        self.alloc_failure = alloc_failure  # after the allocation: alloc_failed with this message instead
         self.deployed = False
         self.refusals = 0
         self.deploy_at: float | None = None
+        self.stops: list[float] = []
 
     def facts_in(self) -> bool:
         return time.monotonic() - self.started >= self.facts_after_s
@@ -402,8 +430,31 @@ class _Manager:
             preset["fit"]["ok"], preset["fit"]["reasons"] = False, self.unfetched()
             preset["deploy"] = {"allowed": False, "reason": self.unfetched()[0]["message"], "starts": []}
         if self.deployed:
-            state["machines"] = [self.running]
+            state["machines"] = [self.machine()]
         return state
+
+    def machine(self) -> dict[str, Any]:
+        machine = copy.deepcopy(self.running)
+        if self.stops:
+            machine["phase"] = "ended"
+            return machine
+        elapsed = time.monotonic() - (self.deploy_at or 0.0)
+        for seconds, attempt, out_of_stock in self.allocation:
+            if elapsed < seconds:
+                machine["phase"] = "allocating"
+                machine["allocating"] = {"attempt": attempt, "next_retry_at": time.time() + 180 if out_of_stock else None,
+                                         "deadline_at": time.time() + 7200}
+                return machine
+            elapsed -= seconds
+        if self.alloc_failure is not None:
+            machine["phase"], machine["failure"] = "alloc_failed", {"message": self.alloc_failure}
+        elif elapsed < self.deploying_s:
+            machine["phase"] = "deploying"
+        return machine
+
+    def stop(self) -> tuple[int, dict[str, Any]]:
+        self.stops.append(time.monotonic())
+        return 202, {}
 
     def deploy(self) -> tuple[int, dict[str, Any]]:
         reasons = self.refuse_with if self.refuse_with is not None else (None if self.facts_in() else self.unfetched())
@@ -437,7 +488,7 @@ class TestDeployAndWait(unittest.TestCase):
 
             def do_POST(self) -> None:
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                self._send(*manager.deploy())
+                self._send(*(manager.stop() if self.path.endswith("/stop") else manager.deploy()))
 
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
@@ -446,11 +497,17 @@ class TestDeployAndWait(unittest.TestCase):
         return int(httpd.server_address[1])
 
     def _deploy(self, manager: _Manager, **kw: Any) -> str:
+        return self._deploy_logged(manager, **kw)[0]
+
+    def _deploy_logged(self, manager: _Manager, plan_deadline_s: float = 30.0, **kw: Any) -> tuple[str, str]:
         session = PaidSession("T", Path("cred"), 7.0, account=EMAIL)
-        app = SimpleNamespace(presets=SimpleNamespace(create=lambda _draft: "p1"))
+        app = SimpleNamespace(presets=SimpleNamespace(create=lambda _draft: "p1"),
+                              deploy=SimpleNamespace(get_record=lambda _mid: SimpleNamespace(plan={"deploy_deadline_s": plan_deadline_s})))
         draft = PresetDraft(name="facts", idle_minutes=15, machines=[PresetMachineDraft(account=EMAIL, gpu="G4", models=["qwen-image-2.1-uc"])])
-        with redirect_stdout(io.StringIO()):
-            return deploy_and_wait(session, app, self._serve(manager), draft, deadline_s=30, **kw)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            mid = deploy_and_wait(session, app, self._serve(manager), draft, **kw)
+        return mid, out.getvalue()
 
     def test_the_deploy_waits_for_the_account_facts_the_check_needs(self) -> None:
         manager = _Manager(facts_after_s=1.5)  # the monitor's first fetches land 1.5 s after start
@@ -466,6 +523,55 @@ class TestDeployAndWait(unittest.TestCase):
         self.assertIn(safe_account_label(EMAIL), text)
         self.assertNotIn(EMAIL, text)
 
+    def test_out_of_stock_twice_then_assigned_waits_through_the_managers_retries(self) -> None:
+        manager = _Manager(facts_after_s=0.0, allocation=[(0.3, 1, False), (0.4, 1, True), (0.3, 2, False), (0.4, 2, True), (0.3, 3, False)])
+        mid, log = self._deploy_logged(manager, poll_s=0.05)
+        self.assertEqual((mid, manager.stops), ("p1-m1", []))
+        for line in ("allocation attempt 1: started", "allocation attempt 1: out of stock", "the manager tries again in",
+                     "allocation attempt 2: out of stock", "allocation attempt 3: started", "allocation attempt 3: assigned"):
+            self.assertIn(line, log)
+
+    def test_out_of_stock_on_every_allowed_attempt_stops_the_run(self) -> None:
+        script = [step for n in range(1, paid.MAX_ALLOC_ATTEMPTS + 1) for step in ((0.2, n, False), (0.3 if n < paid.MAX_ALLOC_ATTEMPTS else 30.0, n, True))]
+        manager = _Manager(facts_after_s=0.0, allocation=script)
+        with redirect_stdout(io.StringIO()), self.assertRaises(RunStopped) as stop:
+            self._deploy(manager, poll_s=0.05)
+        self.assertEqual(stop.exception.code, 3)
+        self.assertIn(f"out of stock on {paid.MAX_ALLOC_ATTEMPTS} of the manager's attempts", stop.exception.reason)
+        self.assertEqual(len(manager.stops), 1)
+        last_wait_began = manager.deploy_at + sum(seconds for seconds, _n, _oos in script[:-1])
+        self.assertGreaterEqual(manager.stops[0], last_wait_began)  # only once the last allowed attempt failed
+
+    def test_the_deadline_counts_from_assignment_with_the_plans_own_deadline(self) -> None:
+        # 1.2 s of allocation, 0.3 s of deploying: within the plan's 0.2 s + 0.3 s from assignment, though
+        # not from the deploy request
+        manager = _Manager(facts_after_s=0.0, allocation=[(0.4, 1, False), (0.4, 1, True), (0.4, 2, False)], deploying_s=0.3)
+        mid, log = self._deploy_logged(manager, plan_deadline_s=0.2, boot_allowance_s=0.3, poll_s=0.05)
+        self.assertEqual(mid, "p1-m1")
+        self.assertIn("the plan allows 0s", log)
+
+    def test_deploying_past_the_plans_deadline_fails(self) -> None:
+        manager = _Manager(facts_after_s=0.0, allocation=[(0.2, 1, False)], deploying_s=30.0)
+        with self.assertRaises(AssertionError) as failed:
+            self._deploy(manager, plan_deadline_s=0.2, boot_allowance_s=0.3, poll_s=0.05)
+        self.assertIn("not running by the plan's deadline", str(failed.exception))
+
+    def test_the_managers_whole_window_ending_is_out_of_stock(self) -> None:
+        window_end = "2 小时内未申请到 G4（累计 3 次 503）"
+        manager = _Manager(facts_after_s=0.0, allocation=[(0.3, 1, False), (0.4, 1, True), (0.3, 2, False), (0.4, 2, True), (0.3, 3, False)],
+                           alloc_failure=window_end)
+        with redirect_stdout(io.StringIO()), self.assertRaises(RunStopped) as stop:  # a 181 s window ends after 1 s
+            self._deploy(manager, max_alloc_attempts=None, alloc_window_s=paid.RETRY_INTERVAL_S + 1.0, poll_s=0.05)
+        self.assertEqual(stop.exception.code, 3)
+        self.assertIn("through the manager's whole allocation window", stop.exception.reason)
+        self.assertEqual(manager.stops, [])  # nothing to stop: the manager ended the allocation itself
+
+    def test_an_allocation_that_fails_before_the_window_ends_is_a_failure(self) -> None:
+        manager = _Manager(facts_after_s=0.0, allocation=[(0.2, 1, False)], alloc_failure="412 会话数达上限或临时限流")
+        with self.assertRaises(AssertionError) as failed:
+            self._deploy(manager, max_alloc_attempts=None, poll_s=0.05)
+        self.assertIn("412", str(failed.exception))
+
     def test_a_refusal_is_reported_in_full_readably_and_without_the_address(self) -> None:
         reasons = [
             {"code": "balance_low", "message": f"机器 1 账号 {EMAIL} 余额 9.5 不高于阈值 10，部署后可能很快被自动释放，请先充值或调低阈值"},
@@ -478,6 +584,96 @@ class TestDeployAndWait(unittest.TestCase):
             self.assertIn(reason["message"].replace(EMAIL, safe_account_label(EMAIL)), text)
         self.assertNotIn(EMAIL, text)
         self.assertNotIn("\\x", text)
+
+
+
+class TestGpuChoice(unittest.TestCase):
+    MODEL = "qwen-image-2.1-uc"  # catalog VRAM 60 GB; the A100 has 40
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.run_dir = Path(self._td.name) / "run"
+        self.run_dir.mkdir()
+        self.repo_digest = hashlib.sha256((PROJECT_ROOT / "models.json").read_bytes()).hexdigest()
+        self.addCleanup(lambda: self.assertEqual(hashlib.sha256((PROJECT_ROOT / "models.json").read_bytes()).hexdigest(), self.repo_digest))
+
+    def _choose(self, gpu: str | None) -> Any:
+        with mock.patch.dict(os.environ, {} if gpu is None else {"PAID_TEST_GPU": gpu}):
+            if gpu is None:
+                os.environ.pop("PAID_TEST_GPU", None)
+            return choose_gpu("PAID_TEST_GPU", [self.MODEL], self.run_dir)
+
+    def test_the_default_g4_uses_the_repository_catalog(self) -> None:
+        choice = self._choose(None)
+        self.assertEqual((choice.gpu, choice.run_vram_gib, choice.catalog_path), ("G4", None, PROJECT_ROOT / "models.json"))
+        self.assertEqual(choice.catalog_vram_gib, {self.MODEL: 60.0})
+        self.assertEqual(list(self.run_dir.iterdir()), [])
+
+    def test_an_unknown_gpu_is_refused_before_anything_is_written(self) -> None:
+        with self.assertRaises(ValueError) as refused:
+            self._choose("X100")
+        self.assertIn("A100", str(refused.exception))
+        self.assertEqual(list(self.run_dir.iterdir()), [])
+
+    def test_on_a_smaller_gpu_the_manager_the_plan_and_the_agent_all_see_the_run_only_figure(self) -> None:
+        choice = self._choose("A100")
+        fit = 40 * VRAM_REPORT_TOLERANCE  # 36.8: the least VRAM the agent's own preflight accepts for an A100
+        self.assertAlmostEqual(choice.run_vram_gib[self.MODEL], fit)
+        self.assertEqual(choice.catalog_path.parent, self.run_dir)
+        self.assertIn("RUN-ONLY VRAM FIGURES", choice.notice())
+        self.assertIn("possible and valid outcome", choice.notice())
+
+        app, _srv = build_real_app(paid.run_config(self.run_dir, choice), offline=True)  # as the paid tests build it
+        catalog = app.catalog_store.last_good
+        self.assertAlmostEqual(catalog.models[self.MODEL].vram_gib, fit)  # what the manager loads
+        plan = placement.instance_plan(machine_id="m", deployment_id="d", gpu=catalog.gpus["A100"],
+                                       entries=[catalog.models[self.MODEL]], engines=catalog.engines, idle_minutes=15)
+        self.assertAlmostEqual(plan["instances"][0]["entry"]["vram_gib"], fit)  # what the plan sends
+        self.assertIsNone(check_preflight(parse_plan(plan), disk_free_gib=1000.0, vram_total_gib=fit))  # the agent
+
+        with self.assertRaises(ValueError):  # the repository figure is refused by the same placement, as before
+            placement.vram_shares([dataclasses.replace(catalog.models[self.MODEL], vram_gib=60.0)], 40.0)
+
+    def test_both_models_on_one_g4_get_run_only_figures_the_manager_the_plan_and_the_agent_accept(self) -> None:
+        pair = ["qwen-image-2.1-uc", "minimax-h3"]  # 60 + 80 GB in the catalog; the G4 has 96
+        with mock.patch.dict(os.environ, {"PAID_TEST_GPU": "G4"}):
+            choice = choose_gpu("PAID_TEST_GPU", pair, self.run_dir)
+        budget = 96 * VRAM_REPORT_TOLERANCE  # 88.32: the least VRAM the agent's preflight accepts for a G4
+        self.assertEqual(choice.run_vram_gib, {"qwen-image-2.1-uc": 37.8, "minimax-h3": 50.4})  # in proportion
+        self.assertLessEqual(sum(choice.run_vram_gib.values()), budget)
+        app, _srv = build_real_app(paid.run_config(self.run_dir, choice), offline=True)
+        catalog = app.catalog_store.last_good
+        entries = placement.order_entries([catalog.models[m] for m in pair])
+        plan = placement.instance_plan(machine_id="m", deployment_id="d", gpu=catalog.gpus["G4"], entries=entries,
+                                       engines=catalog.engines, idle_minutes=15)
+        self.assertEqual([i["entry"]["vram_gib"] for i in plan["instances"]], [37.8, 50.4])
+        self.assertIsNone(check_preflight(parse_plan(plan), disk_free_gib=1000.0, vram_total_gib=budget))
+        self.assertEqual(plan["deploy_deadline_s"], 90 * 60)  # the larger of the two models' deploy deadlines
+        self.assertTrue(catalog.gpus["G4"].high_mem)  # the manager asks for the high-memory shape
+
+    def test_the_combined_runs_catalog_carries_its_deadline_and_launch_argument_into_the_plan(self) -> None:
+        from tests.real import test_real_combined_gpu as combined
+
+        with mock.patch.dict(os.environ, {"PAID_TEST_GPU": "G4"}):
+            choice = choose_gpu("PAID_TEST_GPU", combined.MODELS, self.run_dir, combined.RUN_ONLY)
+        for said in ("RUN-ONLY VRAM FIGURES", "RUN-ONLY DEPLOY DEADLINE: 150 min", "RUN-ONLY LAUNCH ARGUMENT --disable-smart-memory"):
+            self.assertIn(said, choice.notice())
+        app, _srv = build_real_app(paid.run_config(self.run_dir, choice), offline=True)  # as the combined run builds it
+        self.assertFalse(app.catalog_store.has_error)  # the validator accepts the run-only catalog
+        catalog = app.catalog_store.last_good
+        entries = placement.order_entries([catalog.models[m] for m in combined.MODELS])
+        plan = placement.instance_plan(machine_id="m", deployment_id="d", gpu=catalog.gpus["G4"], entries=entries,
+                                       engines=catalog.engines, idle_minutes=15)
+        self.assertEqual(plan["deploy_deadline_s"], 150 * 60)  # what deploy_and_wait and the agent go by
+        for inst in parse_plan(plan).instances:  # what the agent appends to ComfyUI's command
+            self.assertIn("--disable-smart-memory", inst.entry["engine_args"]["comfyui"]["extra_args"])
+
+    def test_running_out_of_gpu_memory_is_named_with_the_instance_text(self) -> None:
+        choice = self._choose("A100")
+        text = "node 21 (KSampler) failed: CUDA out of memory. Tried to allocate 2.00 GiB"
+        self.assertEqual(choice.failure(RuntimeError(text)), f"OUT OF GPU MEMORY on the A100: {text}")
+        self.assertEqual(choice.failure(RuntimeError("a check failed")), "a check failed")
 
 
 if __name__ == "__main__":

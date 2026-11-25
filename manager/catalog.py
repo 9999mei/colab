@@ -64,6 +64,7 @@ class GpuSpec:
     vram_gib: float
     disk_gib: float
     disk_estimated: bool
+    high_mem: bool = False  # requested in its high-memory shape (`colab new --high-mem`)
 
 
 @dataclass(frozen=True)
@@ -176,7 +177,7 @@ class Catalog:
             fingerprint=fingerprint,
             error=error.to_view() if error else None,
             gpus=[
-                GpuView(id=g.id, vram_gib=g.vram_gib, disk_gib=g.disk_gib, disk_estimated=g.disk_estimated)
+                GpuView(id=g.id, vram_gib=g.vram_gib, disk_gib=g.disk_gib, disk_estimated=g.disk_estimated, high_mem=g.high_mem)
                 for g in self.gpus.values()
             ],
             models=models,
@@ -233,6 +234,7 @@ def _build_catalog(doc: dict[str, Any]) -> Catalog:
                 vram_gib=float(spec["vram_gib"]),
                 disk_gib=float(spec["disk_gib"]),
                 disk_estimated=spec.get("disk_estimated", False),
+                high_mem=spec.get("high_mem", False),
             )
             for gpu_id, spec in doc["gpus"].items()
         },

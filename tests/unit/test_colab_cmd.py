@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from manager.colab_cmd import (
@@ -25,14 +26,20 @@ class TestColabCmd(unittest.TestCase):
             sessions = base / "acct.sessions.json"
             colab_bin = base / "fake-colab"
             argv, env = build_new_cmd(
-                colab_bin, cred, sessions, session_name="cm-p1-m1-abcd1234", gpu="G4"
+                colab_bin, cred, sessions, session_name="cm-p1-m1-abcd1234", gpu="G4", high_mem=True
             )
             self.assertTrue(os.path.isabs(argv[0]))
             self.assertEqual(argv[1:4], ["--auth", "adc", "--config"])
             self.assertEqual(argv[4], str(sessions.resolve()))
-            self.assertEqual(argv[5:], ["new", "-s", "cm-p1-m1-abcd1234", "--gpu", "G4"])
+            self.assertEqual(argv[5:], ["new", "-s", "cm-p1-m1-abcd1234", "--gpu", "G4", "--high-mem"])
             self.assertEqual(env["GOOGLE_APPLICATION_CREDENTIALS"], str(cred.resolve()))
-            self.assertEqual(env["COLAB_CLI_ASSIGN_RETRIES"], "0")
+            # The CLI's own retry runs (re-posting under one notebook ID); nothing switches it off.
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("COLAB_CLI_ASSIGN_RETRIES", None)
+                _argv, env = build_new_cmd(colab_bin, cred, sessions, session_name="s", gpu="G4", high_mem=True)
+            self.assertNotIn("COLAB_CLI_ASSIGN_RETRIES", env)
+            argv, _env = build_new_cmd(colab_bin, cred, sessions, session_name="s2", gpu="L4", high_mem=False)
+            self.assertEqual(argv[5:], ["new", "-s", "s2", "--gpu", "L4"])
 
     def test_build_cmd_rejects_missing_credentials(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -40,7 +47,7 @@ class TestColabCmd(unittest.TestCase):
             missing = base / "does-not-exist.json"
             with self.assertRaises(FileNotFoundError):
                 build_new_cmd(
-                    base / "fake-colab", missing, base / "s.json", session_name="s1", gpu="G4"
+                    base / "fake-colab", missing, base / "s.json", session_name="s1", gpu="G4", high_mem=True
                 )
             with self.assertRaises(FileNotFoundError):
                 build_exec_cmd(
@@ -83,6 +90,18 @@ class TestColabCmd(unittest.TestCase):
             NewErrorKind.unavailable_503,
         )
         self.assertEqual(classify_new_error(0, "ok"), NewErrorKind.ok)
+
+    def test_classify_the_clis_last_503_after_its_own_retries(self) -> None:
+        """colab CLI 0.8.0 re-raises its last POST error once its own retries are spent (client.py:285-305);
+        `colab new` exits with the traceback, whose last line is the CLI's own message (client.py:238-239)."""
+        output = (
+            "[colab] Creating session 'cm-p1-m1-abcd1234'...\n"
+            "Assignment request failed; retrying in 10s\nAssignment request failed; retrying in 20s\n"
+            "Assignment request failed; retrying in 40s\nTraceback (most recent call last):\n  ...\n"
+            "colab_cli.client.ColabRequestError: Failed to issue request POST https://colab.research.google.com"
+            "/tun/m/assign?authuser=0&nbh=AbC&variant=GPU&accelerator=G4&shape=hm: Service Unavailable\n"
+        )
+        self.assertEqual(classify_new_error(1, output), NewErrorKind.unavailable_503)
 
     def test_classify_412_too_many_assignments(self) -> None:
         self.assertEqual(

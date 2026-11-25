@@ -125,6 +125,8 @@ def _check_gpus(raw: Any, reasons: _Reasons) -> None:
             reasons.add(f"GPU {gpu_id} 缺少正数 disk_gib", line=line, entry=gpu_id)
         if not isinstance(spec.get("disk_estimated", False), bool):
             reasons.add(f"GPU {gpu_id} 的 disk_estimated 必须为布尔值", line=line, entry=gpu_id)
+        if not isinstance(spec.get("high_mem", False), bool):
+            reasons.add(f"GPU {gpu_id} 的 high_mem 必须为布尔值", line=line, entry=gpu_id)
 
 
 def _check_engines(raw: Any, reasons: _Reasons) -> tuple[set[EngineName], Mapping[str, Any]]:

@@ -51,13 +51,19 @@ def build_new_cmd(
     sessions_path: Path,
     *,
     session_name: str,
-    gpu: str | None = None,
+    gpu: str | None,
+    high_mem: bool,
 ) -> tuple[list[str], dict[str, str]]:
-    """Build `colab --auth adc --config <sessions> new -s <name> [--gpu <gpu>]`."""
-    env = _base_env(cred_path, {"COLAB_CLI_ASSIGN_RETRIES": "0"})
+    """Build `colab --auth adc --config <sessions> new -s <name> [--gpu <gpu>] [--high-mem]`.
+
+    The CLI's own assignment retry is left on: within one invocation it re-posts the same request after a
+    503 or a timed-out POST, reconciling under the same notebook ID first, which a fresh invocation cannot."""
+    env = _base_env(cred_path)
     argv = [*_base_argv(colab_bin, sessions_path), "new", "-s", session_name]
     if gpu:
         argv.extend(["--gpu", gpu])
+    if high_mem:
+        argv.append("--high-mem")
     return argv, env
 
 

@@ -27,6 +27,7 @@ from tests.real import (
     build_real_app,
     cleanup_all_assignments,
     format_ccu,
+    run_only_catalog,
     safe_account_label,
     seed_keyring_account,
 )
@@ -72,11 +73,7 @@ def _make_r3_config(sub: Path, *, gpu: str) -> Config:
     base = Config.from_env(project_root=PROJECT_ROOT)
     cat_path = PROJECT_ROOT / "models.json"
     if gpu == "T4":
-        sub.mkdir(parents=True, exist_ok=True)
-        cat_path = sub / "models.t4-test.json"
-        doc = copy.deepcopy(json.loads((PROJECT_ROOT / "models.json").read_text(encoding="utf-8")))
-        doc["models"].append(copy.deepcopy(_T4_EPHEMERAL_MODEL))
-        cat_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        cat_path = run_only_catalog(sub, lambda doc: doc["models"].append(copy.deepcopy(_T4_EPHEMERAL_MODEL)), name="models.t4-test.json")
     return Config(
         project_root=PROJECT_ROOT,
         catalog_path=cat_path,

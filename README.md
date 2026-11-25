@@ -268,6 +268,7 @@ print(res["files"], res["route"])
   - VM 侧使用固定共享缓存路径：vLLM 权重按 `repo@revision` 存于 `/content/models/vllm/`（如 1M 与 512K 共享同一份 31 GB 权重）；ComfyUI 运行时与权重固定存于 `/content/comfy-runtime/` 与 `/content/models/comfyui/`（已转换并校验通过的 safetensors 会同时跳过源 GGUF 下载与转换）；`./qwen.sh`、vLLM 与 ComfyUI 均优先复用已运行的健康进程，不重复拉起。
   - **边界说明**：上述复用在**同一台 Colab VM 生命周期内**生效；一旦机器被 `unassign()` 释放后再次申请新 VM，Colab 新机 `/content` 为空盘，仍需重新下载权重与建环境。
 - **ComfyUI 同机混部显存提醒**：ComfyUI 采用动态显存分配（无硬上限开关）。与 vLLM 同机部署在 G4（96 GB）时，管理器强制先启 vLLM 锁定显存份额、再启 ComfyUI；但在高分辨率多图编辑或 4K 放大峰值下 ComfyUI 仍可能出现显存波动或 OOM，追求稳定建议为 `qwen-image-2.1-uc` 分配独立 G4。
+- **高内存规格**：`models.json` 中 GPU 定义带 `"high_mem": true`（当前为 G4）时，管理器申请该 GPU 时请求高内存规格（`colab new --high-mem`）；其余 GPU 按标准规格申请。
 - **GPU 磁盘标定说明**：标注「估」的 GPU 磁盘容量（`disk_estimated: true`）为估算值，待真机实测后逐步回填实测值。
 
 ---
@@ -302,6 +303,6 @@ print(res["files"], res["route"])
 
 ## 8. 注意事项与合规提示
 
-- **计费与配额**：申请到 GPU 即开始按 Colab 计费规则消耗计算单元；G4 没货（HTTP 503）时管理器每 3 分钟自动重试，最多 2 小时，可随时在管理页取消。
+- **计费与配额**：申请到 GPU 即开始按 Colab 计费规则消耗计算单元；每次申请由 colab CLI 在同一请求下自己重试数次（间隔约 10、20、40 秒，重发前先按同一 notebook ID 核对是否已分配，一次申请可持续数分钟）；仍没货（HTTP 503）时管理器每 3 分钟再申请一次，最多 2 小时，可随时在管理页取消。
 - **单 SSH 连接限制**：Colab 每台机器仅允许 1 条 SSH 连接，管理器通过单条 ControlMaster 复用全部操作；请勿同时另行运行 `colab ssh` 连接同一台托管机器（会触发 HTTP 429）。
 - **服务条款**：请遵守 Google Colab 服务条款与计算单元使用规范，勿滥用免费/付费配额。

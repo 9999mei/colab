@@ -108,6 +108,7 @@ def run_allocation(
     sessions_path: Path,
     session_name: str,
     gpu: str | None,
+    high_mem: bool,
     cancel_event: threading.Event,
     list_fn: Callable[[Path], list[ServerAssignment]] = colab_lib.list_assignments,
     adopt_fn: Callable[[Path, str, ServerAssignment], None] = colab_lib.adopt_session,
@@ -119,7 +120,11 @@ def run_allocation(
     on_pid: Callable[[int, set[str]], None] | None = None,
     on_log: Callable[[str], None] | None = None,
 ) -> AllocationResult:
-    """Snapshot list_assignments -> colab new (503 retry <=2h) -> snapshot diff -> adopt_session."""
+    """Snapshot list_assignments -> colab new (503 retry <=2h) -> snapshot diff -> adopt_session.
+
+    One attempt is one `colab new`, whose own retry re-posts the same request under one notebook ID
+    (reconciling an uncertain POST first) until it is assigned or its retries run out; after an attempt
+    that ends out of stock the manager waits `retry_interval_s` and starts the next one."""
     log = on_log or (lambda _m: None)
     try:
         before = list_fn(cred_path)
@@ -138,7 +143,7 @@ def run_allocation(
             on_attempt(attempt, None, deadline)
         try:
             argv, env = build_new_cmd(
-                colab_bin, cred_path, sessions_path, session_name=session_name, gpu=gpu
+                colab_bin, cred_path, sessions_path, session_name=session_name, gpu=gpu, high_mem=high_mem
             )
         except Exception as exc:  # noqa: BLE001
             return AllocationResult(ok=False, error=f"构造 colab new 命令失败：{exc}")

@@ -21,8 +21,10 @@ session list. Killed after the agent runs, the VM releases itself 15 minutes aft
 
 from __future__ import annotations
 
+import dataclasses
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -30,20 +32,24 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
 
-from manager import colab_lib, procs
+from agent.resources import VRAM_REPORT_TOLERANCE
+from manager import colab_lib, placement, procs
+from manager.allocation import MAX_ALLOC_WINDOW_S, RETRY_INTERVAL_S
+from manager.catalog import load_catalog
 from manager.colab_lib import CcuSnapshot
 from manager.config import Config
 from manager.contract import TERMINAL_PHASES, FitReasonCode, MachinePhase, PresetDraft, StateView
 from manager.server import ManagerServer
-from tests.real import PROJECT_ROOT, build_real_app, format_ccu, safe_account_label, say
+from tests.real import PROJECT_ROOT, build_real_app, format_ccu, make_isolated_config, run_only_catalog, safe_account_label, say
 
 IDLE_MINUTES = 15  # the presets' idle release (applies once a deployment has ended; see the docstring)
 MAX_FAILED_READS = 10  # balance reads in a row that fail or are slower than read_timeout_s
+MAX_ALLOC_ATTEMPTS = 12  # the manager's allocation attempts that may all come back out of stock (see Timing)
 MAX_LIST_FAILURES = 6  # the account cannot be listed this many times in a row at the end: give up, say so
 MAX_UNASSIGN_ATTEMPTS = 5  # one assignment is still listed after this many unassigns: give up, say so
 T = TypeVar("T")
@@ -52,6 +58,10 @@ T = TypeVar("T")
 # in, the page shows the preset as not deployable for these reasons and a deploy request is refused.
 UNFETCHED_FACTS = {FitReasonCode.balance_unknown.value: "the balance", FitReasonCode.account_facts_unknown.value: "the session list"}
 FACTS_WAIT_S = 150.0  # the first tick plus one retry of the slower (60 s) fetch, and the reads themselves
+# From assignment to the agent's own deadline clock: SSH master, bundle upload, agent start. The deployment
+# itself is bounded by the machine's plan (deploy_deadline_s: the largest of its models' deploy deadlines,
+# manager/placement.py), which the VM agent enforces on the whole sequential deployment.
+BOOT_ALLOWANCE_S = 15 * 60
 _ADDRESS = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
@@ -96,6 +106,20 @@ class Timing:
     230 s margin still covers decision to release). Colab may post the balance in coarse steps; this is
     tolerated for stale_tolerance_s (900 s) from the first check that saw it, then the run stops saying
     the balance is not updating. Every budget line shows when the balance last moved.
+
+    Allocation (deploy_and_wait): an out-of-stock answer on the first assignment POSTs is often transient,
+    so the run lets the manager's own retry run as a user's deployment would: after each out-of-stock
+    attempt it waits RETRY_INTERVAL_S (180 s) and tries again. The run stops as out of stock once
+    MAX_ALLOC_ATTEMPTS (12) attempts all came back out of stock. One attempt is one `colab new` with the
+    CLI's own retry: up to four POSTs under one notebook ID, each held by the server about 30 s before a
+    503, with the CLI's 10, 20 and 40 s pauses between them = about 3.2 minutes. So 11 waits x 180 s =
+    33 minutes plus twelve attempts x about 3.2 minutes = about 72 minutes, at no cost (nothing is
+    assigned while out of stock); a deploy_and_wait call with max_alloc_attempts=None waits instead for
+    the manager's own two-hour allocation window (manager.allocation.MAX_ALLOC_WINDOW_S). Twelve, because
+    capacity was measured to flicker: single POSTs for one L4, seconds apart, came back assigned twice and
+    out of stock four times, and four of the manager's attempts in a row had all missed. A stop in that
+    time goes through the same exit path: during a wait the manager's stop cancels it; during an attempt
+    it ends `colab new`; either way the settle window and the proof follow.
     """
 
     check_s: float = 30.0
@@ -131,6 +155,116 @@ def approved_ceiling(env_var: str, approved: float) -> float:
     if not 0 < value <= approved:
         raise ValueError(f"{env_var}={raw} must be above 0 and at most the approved {approved:g} units")
     return value
+
+
+@dataclass(frozen=True)
+class RunOnlyChange:
+    """One change a run makes to its own copy of the catalog, and how its notice states it."""
+
+    notice: str
+    apply: Callable[[dict[str, Any]], None]
+
+
+def _entries(doc: dict[str, Any], model_ids: Sequence[str]) -> list[dict[str, Any]]:
+    return [entry for entry in doc["models"] if entry["id"] in model_ids]
+
+
+def summed_deploy_deadline(model_ids: Sequence[str]) -> RunOnlyChange:
+    """Each model's deploy deadline set to the sum of theirs: the plan takes the largest of its models'
+    deadlines (manager/placement.py) and the VM agent applies it to the whole sequential deployment."""
+    catalog = load_catalog(PROJECT_ROOT / "models.json", PROJECT_ROOT)
+    each = {m: catalog.models[m].deploy_deadline_minutes or placement.DEFAULT_DEPLOY_DEADLINE_S / 60 for m in model_ids}
+    total = sum(each.values())
+
+    def apply(doc: dict[str, Any]) -> None:
+        for entry in _entries(doc, model_ids):
+            entry["deploy_deadline_minutes"] = total
+
+    given = ", ".join(f"{m} {v:g} min" for m, v in each.items())
+    return RunOnlyChange(f"DEPLOY DEADLINE: {total:g} min for the deployment of both (the catalog gives {given}; "
+                         f"the plan would take the largest, {max(each.values()):g} min, for the whole deployment)", apply)
+
+
+def launch_argument(model_ids: Sequence[str], flag: str, why: str) -> RunOnlyChange:
+    """A ComfyUI launch argument added to these models' extra_args (passed through the plan to the agent)."""
+
+    def apply(doc: dict[str, Any]) -> None:
+        for entry in _entries(doc, model_ids):
+            entry["engine_args"].setdefault("extra_args", []).append(flag)
+
+    return RunOnlyChange(f"LAUNCH ARGUMENT {flag} for {', '.join(model_ids)}: {why}", apply)
+
+
+@dataclass(frozen=True)
+class GpuChoice:
+    """The GPU a paid run deploys on, and the catalog it uses. When the models' catalog VRAM figures add up to
+    more than the GPU's, or the run makes other run-only changes, the run uses a run-only catalog (inside its
+    own directory). Its VRAM figures are lowered in proportion so that together they come to the GPU's VRAM x
+    VRAM_REPORT_TOLERANCE: the manager's placement and the plan it sends read that catalog, and the VM agent's
+    preflight requires the measured VRAM to be at least the GPU's figure x that same tolerance before
+    comparing it with the plan's total model figure, so all three accept it."""
+
+    gpu: str
+    gpu_vram_gib: float
+    catalog_vram_gib: dict[str, float]  # each model's figure in the repository catalog
+    run_vram_gib: dict[str, float] | None  # the run-only figures, or None when the catalog's figures fit
+    catalog_path: Path
+    changes: tuple[str, ...] = ()  # the notices of the run's other run-only changes
+
+    def notice(self) -> str:
+        catalog = ", ".join(f"{m} {v:g} GB" for m, v in self.catalog_vram_gib.items())
+        if self.run_vram_gib is None and not self.changes:
+            return f"GPU {self.gpu}; the catalog's VRAM figures ({catalog}) fit its {self.gpu_vram_gib:g} GB"
+        parts = []
+        if self.run_vram_gib is not None:
+            run = ", ".join(f"{m} {v:g} GB" for m, v in self.run_vram_gib.items())
+            parts.append(f"RUN-ONLY VRAM FIGURES: the catalog says {catalog}, the {self.gpu} has {self.gpu_vram_gib:g} GB; this run uses {run}")
+        parts += [f"RUN-ONLY {change}" for change in self.changes]
+        return (
+            "; ".join(parts) + f" (all from {self.catalog_path.name}; the repository's models.json is unchanged). "
+            "Running out of GPU memory is a possible and valid outcome."
+        )
+
+    def failure(self, exc: BaseException) -> str:
+        """What failed first; a generation that ran out of GPU memory is named as such, with the instance's text."""
+        text = str(exc)
+        if any(mark in text.lower() for mark in OUT_OF_MEMORY_MARKS):
+            return f"OUT OF GPU MEMORY on the {self.gpu}: {text}"
+        return text
+
+
+OUT_OF_MEMORY_MARKS = ("out of memory", "outofmemoryerror", "allocation on device")
+
+
+def choose_gpu(env_var: str, model_ids: Sequence[str], run_dir: Path, changes: Sequence[RunOnlyChange] = ()) -> GpuChoice:
+    """The GPU named by `env_var` (default G4) for these models, refused before anything starts unless the
+    catalog has it; `changes` are further run-only changes, stated in the notice."""
+    gpu = os.environ.get(env_var, "G4")
+    catalog = load_catalog(PROJECT_ROOT / "models.json", PROJECT_ROOT)
+    if gpu not in catalog.gpus:
+        raise ValueError(f"{env_var}={gpu!r} is not a GPU of the catalog: {', '.join(sorted(catalog.gpus))}")
+    need = {m: catalog.models[m].vram_gib for m in model_ids}
+    have = catalog.gpus[gpu].vram_gib
+    fit = None
+    if sum(need.values()) > have:
+        budget = have * VRAM_REPORT_TOLERANCE
+        fit = {m: math.floor(budget * v / sum(need.values()) * 10) / 10 for m, v in need.items()}
+    if fit is None and not changes:
+        return GpuChoice(gpu, have, need, None, PROJECT_ROOT / "models.json")
+
+    def edit(doc: dict[str, Any]) -> None:
+        for entry in _entries(doc, list(fit or {})):
+            entry["vram_gib"] = fit[entry["id"]]
+        for change in changes:
+            change.apply(doc)
+
+    path = run_only_catalog(run_dir, edit, name=f"models.{gpu.lower()}-run-only.json")
+    return GpuChoice(gpu, have, need, fit, path, tuple(change.notice for change in changes))
+
+
+def run_config(run_dir: Path, gpu: GpuChoice) -> Config:
+    """The run's isolated manager configuration, reading the catalog the GPU choice settled on."""
+    return dataclasses.replace(make_isolated_config(run_dir), catalog_path=gpu.catalog_path)
 
 
 def fresh_run_dir(name: str) -> Path:
@@ -266,6 +400,13 @@ class PaidSession:
         with self._lock:
             by_time = self._rate * (now - self._assigned_at) / 3600 if self._assigned_at is not None else 0.0
             return max(self._balance_spent, by_time), self._rate
+
+    def rate_now(self) -> float | None:
+        """The account's hourly rate as Colab reports it now (None when it cannot be read)."""
+        try:
+            return _bounded(self.timing.read_timeout_s, colab_lib.ccu_info, self.cred).rate_hourly
+        except Exception:  # noqa: BLE001 - informational
+            return None
 
     def require_room(self, minutes: float, what: str) -> None:
         """Stop before a step whose expected length at the current rate would pass the ceiling."""
@@ -482,8 +623,13 @@ def http_req(
         conn.close()
 
 
+def report_machine(session: PaidSession, app: Any, mid: str) -> None:
+    """The machine's own figures when it appears: hourly rate, VRAM, RAM, disk."""
+    session.log(f"machine: rate {session.rate_now()} units/h; {json.dumps(probe_vm_hardware(app, mid), ensure_ascii=False)}")
+
+
 def probe_vm_hardware(app: Any, mid: str) -> dict[str, str]:
-    """GPU, driver, memory, and /content disk of the machine (printed for the record)."""
+    """GPU (name, driver, VRAM), RAM, and /content disk of the machine (printed for the record)."""
     rec = app.deploy.get_record(mid)
     if not rec.endpoint:
         return {}
@@ -492,8 +638,10 @@ def probe_vm_hardware(app: Any, mid: str) -> dict[str, str]:
         return {}
     gpu = "nvidia-smi --query-gpu=name,driver_version,memory.total,memory.used --format=csv,noheader"
     disk = 'python3 -c \'import shutil; u=shutil.disk_usage("/content"); print(f"free={u.free/1024**3:.1f}GiB of {u.total/1024**3:.1f}GiB")\''
+    ram = "awk '/MemTotal/ {printf \"%.1fGiB\", $2/1024/1024}' /proc/meminfo"
     try:
-        return {"gpu": app.ssh.run(target, gpu, timeout=15.0).strip(), "disk": app.ssh.run(target, disk, timeout=15.0).strip()}
+        return {"gpu": app.ssh.run(target, gpu, timeout=15.0).strip(), "ram": app.ssh.run(target, ram, timeout=15.0).strip(),
+                "disk": app.ssh.run(target, disk, timeout=15.0).strip()}
     except Exception as exc:  # noqa: BLE001 - informational only
         return {"probe_error": str(exc)}
 
@@ -529,10 +677,17 @@ def wait_for_account_facts(session: PaidSession, mport: int, preset_id: str, *, 
         time.sleep(1.0)  # polling the page's state until the monitor's first fetches are in
 
 
-def deploy_and_wait(session: PaidSession, app: Any, mport: int, draft: PresetDraft, *, deadline_s: float, facts_wait_s: float = FACTS_WAIT_S) -> str:
-    """One deployment through the page's API once the account's facts are in, followed until running. No
-    retry: out of stock on the first attempt stops the run (RunStopped, code 3); a refused, failed, or
-    ended deployment raises with what failed first."""
+def deploy_and_wait(
+    session: PaidSession, app: Any, mport: int, draft: PresetDraft, *, max_alloc_attempts: int | None = MAX_ALLOC_ATTEMPTS,
+    boot_allowance_s: float = BOOT_ALLOWANCE_S, alloc_window_s: float = MAX_ALLOC_WINDOW_S,
+    facts_wait_s: float = FACTS_WAIT_S, poll_s: float = 5.0,
+) -> str:
+    """One deployment through the page's API once the account's facts are in, followed until running. The
+    test never redeploys; the manager's own allocation retry runs, each attempt logged with its outcome and
+    time. It stops as out of stock (RunStopped, code 3) after `max_alloc_attempts` attempts all out of stock,
+    or, with None, when the manager's own allocation window (`alloc_window_s`, the manager's two hours)
+    ends with no assignment. Once assigned, the machine must be running within its plan's deploy deadline
+    plus `boot_allowance_s`. A refused, failed, or ended deployment raises with what failed first."""
     pid = app.presets.create(draft)
     wait_for_account_facts(session, mport, pid, wait_s=facts_wait_s)
     st, raw = http_req("127.0.0.1", mport, "POST", f"/api/presets/{pid}/deploy", headers=page_headers(mport), body={})
@@ -542,6 +697,8 @@ def deploy_and_wait(session: PaidSession, app: Any, mport: int, draft: PresetDra
     session.log(f"deploying machine {mid} ({draft.machines[0].gpu}: {', '.join(draft.machines[0].models)})")
     t0 = time.monotonic()
     log_after, log_tail, last = 0, [], ""
+    attempts: dict[int, str] = {}  # the manager's allocation attempts seen so far: number -> outcome
+    deadline_at: float | None = None  # set when the machine is assigned
     while True:
         st_l, raw_l = http_req("127.0.0.1", mport, "GET", f"/api/machines/{mid}/log?after={log_after}", headers=page_headers(mport))
         if st_l == 200:
@@ -557,14 +714,42 @@ def deploy_and_wait(session: PaidSession, app: Any, mport: int, draft: PresetDra
         if summary != last:
             session.log(f"+{time.monotonic() - t0:4.0f}s {summary}")
             last = summary
-        if m.phase == MachinePhase.allocating and m.allocating is not None and m.allocating.next_retry_at is not None:
-            http_req("127.0.0.1", mport, "POST", f"/api/machines/{mid}/stop", headers=page_headers(mport), body={})
-            raise RunStopped(f"{draft.machines[0].gpu} out of stock on attempt {m.allocating.attempt}; not retried", 3)
+        elapsed = time.monotonic() - t0
+        if m.phase == MachinePhase.allocating and m.allocating is not None:
+            n = m.allocating.attempt
+            if m.allocating.next_retry_at is None and n not in attempts:
+                attempts[n] = "in flight"
+                session.log(f"allocation attempt {n}: started at +{elapsed:.0f}s")
+            elif m.allocating.next_retry_at is not None and attempts.get(n) != "out of stock":
+                attempts[n] = "out of stock"
+                if max_alloc_attempts is not None and n >= max_alloc_attempts:
+                    session.log(f"allocation attempt {n}: out of stock at +{elapsed:.0f}s; stopping")
+                    http_req("127.0.0.1", mport, "POST", f"/api/machines/{mid}/stop", headers=page_headers(mport), body={})
+                    raise RunStopped(
+                        f"{draft.machines[0].gpu} out of stock on {n} of the manager's attempts over {elapsed:.0f}s "
+                        f"(it retries every {RETRY_INTERVAL_S:.0f}s); the run stopped there", 3,
+                    )
+                wait = max(0.0, m.allocating.next_retry_at - time.time())
+                session.log(f"allocation attempt {n}: out of stock at +{elapsed:.0f}s; the manager tries again in {wait:.0f}s")
+        elif m.phase not in (MachinePhase.allocating, MachinePhase.alloc_failed) and deadline_at is None:
+            if attempts:
+                attempts[max(attempts)] = "assigned"
+                session.log(f"allocation attempt {max(attempts)}: assigned (machine {m.phase.value}) at +{elapsed:.0f}s")
+            plan_deadline = float(app.deploy.get_record(mid).plan["deploy_deadline_s"])
+            deadline_at = time.monotonic() + plan_deadline + boot_allowance_s
+            session.log(f"deadline: the plan allows {plan_deadline:.0f}s (its models' largest deploy deadline), "
+                        f"waiting up to {plan_deadline + boot_allowance_s:.0f}s from assignment")
         if m.phase == MachinePhase.running:
             session.log(f"running after {time.monotonic() - t0:.0f}s")
             return mid
+        if m.phase == MachinePhase.alloc_failed and "assigned" not in attempts.values() and elapsed >= alloc_window_s - RETRY_INTERVAL_S:
+            # The manager ends its window only when its next retry would pass it (manager/allocation.py).
+            raise RunStopped(
+                f"{draft.machines[0].gpu} out of stock through the manager's whole allocation window ({len(attempts)} attempts "
+                f"over {elapsed:.0f}s): {m.failure.message if m.failure else 'no assignment'}", 3,
+            )
         if m.phase in (MachinePhase.failed, MachinePhase.alloc_failed, MachinePhase.ended):
             raise AssertionError(session.mask(_first_failure(m, log_tail)))
-        if time.monotonic() - t0 > deadline_s:
-            raise AssertionError(session.mask(f"not running after {deadline_s:.0f}s; last: {summary}\n" + "\n".join(log_tail[-20:])))
-        time.sleep(5.0)  # polling the manager until the deployment moves
+        if deadline_at is not None and time.monotonic() > deadline_at:
+            raise AssertionError(session.mask(f"not running by the plan's deadline plus {boot_allowance_s:.0f}s; last: {summary}\n" + "\n".join(log_tail[-20:])))
+        time.sleep(poll_s)  # polling the manager until the deployment moves

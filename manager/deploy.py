@@ -632,12 +632,20 @@ class DeployManager:
                     m.alloc_before_endpoints = sorted(before_eps)
                     self._persist_locked()
 
+        catalog = self._catalog_store.last_good
+        gpu_spec = catalog.gpus.get(rec.gpu) if catalog is not None else None
+        if gpu_spec is None:
+            self._complete_allocation_and_bootstrap(
+                machine_id, allocation.AllocationResult(ok=False, error=f"模型目录中已没有 GPU {rec.gpu}，未申请")
+            )
+            return
         res = allocation.run_allocation(
             colab_bin=self._config.colab_bin,
             cred_path=cred_path,
             sessions_path=sessions_path,
             session_name=rec.session_name,
             gpu=rec.gpu,
+            high_mem=gpu_spec.high_mem,
             cancel_event=cancel_ev,
             list_fn=self._list_fn,
             adopt_fn=self._adopt_fn,

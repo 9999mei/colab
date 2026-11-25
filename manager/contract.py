@@ -423,6 +423,7 @@ class GpuView(ContractModel):
     vram_gib: float
     disk_gib: float
     disk_estimated: bool = False
+    high_mem: bool = False  # the manager requests this GPU in its high-memory shape
 
 
 class CatalogModelView(ContractModel):

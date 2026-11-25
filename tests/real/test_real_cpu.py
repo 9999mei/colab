@@ -93,6 +93,7 @@ def run_r1() -> int:
                 sessions_path=sessions_path,
                 session_name=sess1,
                 gpu=None,  # CPU runtime
+                high_mem=False,
                 cancel_event=threading.Event(),
                 retry_interval_s=5.0,
                 max_window_s=120.0,
@@ -247,6 +248,7 @@ def run_r1() -> int:
                 sessions_path=legacy_sessions,
                 session_name=sess_unmanaged,
                 gpu=None,
+                high_mem=False,
                 cancel_event=threading.Event(),
                 retry_interval_s=5.0,
                 max_window_s=120.0,
@@ -351,6 +353,7 @@ def run_r1() -> int:
                     sessions_path=legacy_sessions,
                     session_name="r1-legacy-seq",
                     gpu=None,
+                    high_mem=False,
                     cancel_event=threading.Event(),
                     retry_interval_s=5.0,
                     max_window_s=120.0,

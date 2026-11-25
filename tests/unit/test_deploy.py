@@ -407,6 +407,7 @@ class TestDeploy(unittest.TestCase):
                 sessions_path=base / "s.json",
                 session_name="cm-p1-m1-12345678",
                 gpu="G4",
+                high_mem=True,
                 cancel_event=cancel,
                 list_fn=lambda _p: [],
                 adopt_fn=lambda _p, _n, _a: None,
@@ -418,6 +419,20 @@ class TestDeploy(unittest.TestCase):
             self.assertFalse(res.ok)
             self.assertTrue(res.cancelled)
             self.assertGreaterEqual(len([a for a in attempts if a[1] is not None]), 2)
+
+    def test_allocation_asks_for_the_high_memory_shape_the_catalog_marks(self) -> None:
+        for gpu, high_mem in (("G4", True), ("L4", False)):
+            with self.subTest(gpu=gpu), tempfile.TemporaryDirectory() as td:
+                env = _Env(Path(td))
+                env.add_ready_account("a1@example.test")
+                pid = env.presets.create(
+                    PresetDraft(name="形状", idle_minutes=30, machines=[PresetMachineDraft(account="a1@example.test", gpu=gpu, models=["qwen3-8b-fp8"])])
+                )
+                mid = env.deploy.start_preset(pid)[0]
+                env.deploy.run_machine_worker(mid)
+                new_calls = [argv for argv in env.popen_calls if "new" in argv]
+                self.assertEqual(len(new_calls), 1, env.popen_calls)
+                self.assertEqual(new_calls[0][new_calls[0].index("--gpu"):], ["--gpu", gpu, *(["--high-mem"] if high_mem else [])])
 
     def test_allocation_412_and_400_mark_alloc_failed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -434,6 +449,7 @@ class TestDeploy(unittest.TestCase):
                     sessions_path=base / "s.json",
                     session_name="cm-p1-m1-deadbeef",
                     gpu="H100",
+                    high_mem=False,
                     cancel_event=threading.Event(),
                     list_fn=lambda _p: [],
                     adopt_fn=lambda _p, _n, _a: None,

@@ -1,4 +1,4 @@
-"""RT-c: MiniMax H3 on a real G4 with the real weights, through the gateway (paid; acceptance A9; NOT run
+"""RT-c: MiniMax H3 on a real GPU (G4 by default) with the real weights, through the gateway (paid; acceptance A9; NOT run
 by the gate).
 
 Before a paid run, the zero-unit tests for the same paths must pass, and a Colab account must be logged
@@ -14,10 +14,15 @@ Run (spends compute units; hard ceiling 20, the approved budget):
 
     ALLOW_REAL_VIDEO_GPU=1  required: without it the run refuses (exit 2) and touches nothing
     VIDEO_MAX_UNITS=<n>     optional: a lower ceiling (above 0, at most 20)
+    VIDEO_GPU=<id>          optional: the GPU (default G4; one of the catalog's GPUs). When it has less VRAM
+                            than the model's catalog figure, the run uses a run-only catalog with that one figure
+                            lowered to fit, and says so at its start and in its final line (paid.GpuChoice)
 
 What it does, in order (the manager started as production starts it, its gateway on the LAN address):
-  1. Refuses unless the account has no assignment; one G4 deployment of minimax-h3 through the page's
-     API, followed until running; out of stock on the first attempt stops (no retry).
+  1. Refuses unless the account has no assignment; one deployment on the chosen GPU of minimax-h3 through the page's
+     API, followed until running; the manager's own allocation retry runs (every 180 s), and out of stock on
+     paid.MAX_ALLOC_ATTEMPTS of its attempts (at no cost; the arithmetic is in paid.Timing) stops the run;
+     the test never redeploys.
   2. The gateway answers 401 without a key on the LAN address.
   3. One generation through clients/h3_client.py (gateway, built-in h3_auto_api.json) at the smallest
      settings that still run every real-weight stage: text-to-video, 5 s (124 frames, the model's
@@ -36,8 +41,8 @@ allocating or being uploaded to, before its agent runs. That VM has no idle rele
 until Colab reclaims it: run ./qwen.sh and release it under 账号 -> 未受管理机器, or end it in Colab's
 session list. If the run ends saying "A VM MAY STILL BE ASSIGNED", do the same.
 
-Exit codes: 0 passed; 1 a check failed (what failed first is printed); 2 refused; 3 G4 out of stock
-(not retried); 4 stopped at the budget ceiling; 5 the account already had an assignment;
+Exit codes: 0 passed; 1 a check failed (what failed first is printed); 2 refused; 3 the GPU out of stock
+(on every one of the manager's attempts the run allows, paid.MAX_ALLOC_ATTEMPTS); 4 stopped at the budget ceiling; 5 the account already had an assignment;
 130 / 143 / 129 interrupted (Ctrl-C, SIGTERM, SIGHUP).
 """
 
@@ -56,25 +61,26 @@ from clients.h3_client import H3Client
 from manager import colab_lib, netinfo
 from manager.apitest import _iter_mp4_boxes, _parse_mp4_dimensions
 from manager.contract import MachinePhase, PresetDraft, PresetMachineDraft, StateView
-from tests.real import make_isolated_config, say, seed_keyring_account
+from tests.real import say, seed_keyring_account
 from tests.real.paid import (
     IDLE_MINUTES,
     PaidSession,
     RunStopped,
     approved_ceiling,
+    choose_gpu,
     deploy_and_wait,
     fresh_run_dir,
     http_req,
     mask_account,
     page_headers,
-    probe_vm_hardware,
+    report_machine,
+    run_config,
     start_manager,
     stop_manager,
 )
 
 APPROVED_UNITS = 20.0
 MODEL, SERVED = "minimax-h3", "minimax-h3"
-DEPLOY_DEADLINE_S = 105 * 60  # the catalog's 90-minute deploy deadline plus allocation and start
 STEPS_MINUTES = 20  # what steps 2-4 should take (first generation loads every weight); checked first
 JOB_TIMEOUT_S = 30 * 60
 SMALLEST = {"mode": "t2v", "seconds": 5.0, "megapixels": 0.25, "upscale": 1.0, "aspect_ratio": "16:9", "seed": 42}
@@ -152,15 +158,15 @@ def _stop_through_manager(session: PaidSession, mport: int, mid: str) -> None:
         time.sleep(5.0)  # polling the manager until the release completes
 
 
-def _run(session: PaidSession, cfg: Any, email: str, run_dir: Path) -> None:
+def _run(session: PaidSession, cfg: Any, email: str, run_dir: Path, gpu: str) -> None:
     app, srv = start_manager(cfg)
     session.attach(app)  # on any exit its machines are stopped through the manager's own stop path
     try:
         mport, gport, key = srv.bound_port, app.gateway.bound_port, app.key_store.current_key()
         lan_ip = netinfo.detect_lan_ip() or "127.0.0.1"
-        draft = PresetDraft(name="RT-c 视频", idle_minutes=IDLE_MINUTES, machines=[PresetMachineDraft(account=email, gpu="G4", models=[MODEL])])
-        mid = deploy_and_wait(session, app, mport, draft, deadline_s=DEPLOY_DEADLINE_S)
-        session.log(f"hardware: {json.dumps(probe_vm_hardware(app, mid), ensure_ascii=False)}")
+        draft = PresetDraft(name="RT-c 视频", idle_minutes=IDLE_MINUTES, machines=[PresetMachineDraft(account=email, gpu=gpu, models=[MODEL])])
+        mid = deploy_and_wait(session, app, mport, draft)
+        report_machine(session, app, mid)
         _gateway_refuses_without_key(session, lan_ip, gport)
         session.require_room(STEPS_MINUTES, "the generation and stop steps")
         _generate_smallest(session, lan_ip, gport, key, run_dir / "client")
@@ -173,24 +179,30 @@ def main() -> int:
     if os.environ.get("ALLOW_REAL_VIDEO_GPU") != "1":
         print("Refusing to spend compute units: set ALLOW_REAL_VIDEO_GPU=1 (see the module docstring).", file=sys.stderr)
         return 2
-    ceiling = approved_ceiling("VIDEO_MAX_UNITS", APPROVED_UNITS)
-    run_dir = fresh_run_dir("real-video-gpu")
-    cfg = make_isolated_config(run_dir)
+    try:  # an unknown GPU or a ceiling above the approved one is refused here, before anything starts
+        ceiling = approved_ceiling("VIDEO_MAX_UNITS", APPROVED_UNITS)
+        run_dir = fresh_run_dir("real-video-gpu")
+        gpu = choose_gpu("VIDEO_GPU", [MODEL], run_dir)
+    except ValueError as exc:
+        print(f"Refusing: {exc}", file=sys.stderr)
+        return 2
+    cfg = run_config(run_dir, gpu)
+    say(f"[RT-c] {gpu.notice()}")
     email, cred_path = seed_keyring_account(cfg)
     try:
         with PaidSession("RT-c", cred_path, ceiling, account=email) as session:
-            _run(session, cfg, email, run_dir)
+            _run(session, cfg, email, run_dir, gpu.gpu)
     except RunStopped as stop:
-        say(mask_account(f"[RT-c] STOPPED: {stop.reason}", email))
+        say(mask_account(f"[RT-c] STOPPED: {stop.reason} || {gpu.notice()}", email))
         return stop.code
     except KeyboardInterrupt:
-        print("[RT-c] STOPPED: interrupted (Ctrl-C)", flush=True)
+        say(f"[RT-c] STOPPED: interrupted (Ctrl-C) || {gpu.notice()}")
         return 130
     except Exception as exc:  # noqa: BLE001 - reported as the first failure, after the release above
         say(mask_account("".join(traceback.format_exception(exc)), email))
-        say(mask_account(f"[RT-c] FAILED FIRST: {exc}", email))
+        say(mask_account(f"[RT-c] FAILED FIRST: {gpu.failure(exc)} || {gpu.notice()}", email))
         return 1
-    print(f"[RT-c] PASSED; outputs in {run_dir}", flush=True)
+    say(f"[RT-c] PASSED; outputs in {run_dir} || {gpu.notice()}")
     return 0
 
 

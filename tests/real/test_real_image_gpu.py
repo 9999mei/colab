@@ -1,4 +1,4 @@
-"""RT-b: Qwen-Image 2.1 on a real G4 with the real weights (paid; acceptance A6, A8; NOT run by the gate).
+"""RT-b: Qwen-Image 2.1 on a real GPU (G4 by default) with the real weights (paid; acceptance A6, A8; NOT run by the gate).
 
 Before a paid run, the zero-unit tests for the same paths must pass, and a Colab account must be logged
 in with the colab CLI (the run takes the account from the CLI's keyring, `seed_keyring_account`):
@@ -13,10 +13,15 @@ Run (spends compute units; hard ceiling 13, the approved budget):
 
     ALLOW_REAL_P2_GPU=1  required: without it the run refuses (exit 2) and touches nothing
     P2_MAX_UNITS=<n>     optional: a lower ceiling (above 0, at most 13)
+    P2_GPU=<id>          optional: the GPU (default G4; one of the catalog's GPUs). When it has less VRAM
+                         than the model's catalog figure, the run uses a run-only catalog with that one figure
+                         lowered to fit, and says so at its start and in its final line (paid.GpuChoice)
 
 What it does, in order (the manager started as production starts it, its gateway on the LAN address):
-  1. Refuses unless the account has no assignment; one G4 deployment of qwen-image-2.1-uc through the
-     page's API, followed until running; out of stock on the first attempt stops (no retry).
+  1. Refuses unless the account has no assignment; one deployment on the chosen GPU of qwen-image-2.1-uc through the
+     page's API, followed until running; the manager's own allocation retry runs (every 180 s), and out of stock on
+     paid.MAX_ALLOC_ATTEMPTS of its attempts (at no cost; the arithmetic is in paid.Timing) stops the run;
+     the test never redeploys.
   2. The gateway answers 401 without a key on the LAN address.
   3. Through clients/qwen_image_client.py (gateway, built-in qwen_image_auto_api.json): text-to-image
      16:9 with the prompt enhancer (planned 2720x1536), reference edit with three uploaded images
@@ -38,8 +43,8 @@ allocating or being uploaded to, before its agent runs. That VM has no idle rele
 until Colab reclaims it: run ./qwen.sh and release it under 账号 -> 未受管理机器, or end it in Colab's
 session list. If the run ends saying "A VM MAY STILL BE ASSIGNED", do the same.
 
-Exit codes: 0 passed; 1 a check failed (what failed first is printed); 2 refused; 3 G4 out of stock
-(not retried); 4 stopped at the budget ceiling; 5 the account already had an assignment;
+Exit codes: 0 passed; 1 a check failed (what failed first is printed); 2 refused; 3 the GPU out of stock
+(on every one of the manager's attempts the run allows, paid.MAX_ALLOC_ATTEMPTS); 4 stopped at the budget ceiling; 5 the account already had an assignment;
 130 / 143 / 129 interrupted (Ctrl-C, SIGTERM, SIGHUP).
 """
 
@@ -59,19 +64,21 @@ from comfy_assets.custom_nodes.colab_routers.qwen_image import EDIT_RESOLUTION
 from manager import colab_lib, netinfo, vm
 from manager.contract import ImageTestResult, PresetDraft, PresetMachineDraft
 from scripts.gate.ui_shots import DESKTOP_WIDTH, _CdpClient, _HeadlessChrome
-from tests.real import make_isolated_config, say, seed_keyring_account
+from tests.real import say, seed_keyring_account
 from tests.real.native_ui import check_native_interface
 from tests.real.paid import (
     IDLE_MINUTES,
     PaidSession,
     RunStopped,
     approved_ceiling,
+    choose_gpu,
     deploy_and_wait,
     fresh_run_dir,
     http_req,
     mask_account,
     page_headers,
-    probe_vm_hardware,
+    report_machine,
+    run_config,
     start_manager,
     stop_manager,
 )
@@ -79,7 +86,6 @@ from tests.real.test_real_comfy_cpu import _decode_first_png_pixel, _make_solid_
 
 APPROVED_UNITS = 13.0
 MODEL, SERVED = "qwen-image-2.1-uc", "qwen-image-2.1"
-DEPLOY_DEADLINE_S = 75 * 60  # the catalog's 60-minute deploy deadline plus allocation and start
 STEPS_MINUTES = 25  # what steps 3-8 should take; checked against the ceiling before step 3
 JOB_TIMEOUT_S = 15 * 60
 STEPS = 8  # enough for a real image; the auto value is 25
@@ -150,7 +156,7 @@ def _through_generate_endpoints(session: PaidSession, mport: int, mid: str, out:
         return st, json.loads(raw) if raw.startswith((b"{", b"[")) else raw
 
     st, state = call("GET", "/api/state")
-    inst = next(m for m in state["machines"] if m["id"] == mid)["instances"][0]
+    inst = next(i for i in next(m for m in state["machines"] if m["id"] == mid)["instances"] if i["entry_id"] == MODEL)
     assert inst["generate"] == {"allowed": True, "reason": None}, f"生成 not offered: {inst['generate']}"
     st, schema = call("GET", base + "/schema")
     assert st == 200 and schema["entry_class"] == "QwenImageRouter", schema
@@ -197,6 +203,9 @@ def _wait_job(call: Any, base: str, prompt_id: str, case: str) -> dict[str, Any]
 
 def _page_shows_a_real_result(session: PaidSession, cdp: _CdpClient, mport: int, mid: str, shot: Path) -> None:
     cdp.navigate_and_wait_ready(f"http://127.0.0.1:{mport}/#tab=generate", DESKTOP_WIDTH)
+    cdp.eval_js(  # this model's row (one of several when the machine holds more than one image/video model)
+        f"[...document.querySelectorAll('#generate [data-slot=\"gen-models\"] .model-pick')].find((r) => r.querySelector('code').textContent === {json.dumps(SERVED)}).click()"
+    )
     cdp.wait_until(
         '(() => { const i = document.querySelector(\'#generate [data-slot="gen-recent"] .recent-item img\'); return Boolean(i && i.complete && i.naturalWidth > 0); })()',
         timeout=180.0, desc="a recent result loaded from the instance",
@@ -217,7 +226,7 @@ def _page_shows_a_real_result(session: PaidSession, cdp: _CdpClient, mport: int,
 
 
 def _native_interface(session: PaidSession, app: Any, cdp: _CdpClient, chrome: _HeadlessChrome, mport: int, gport: int, key: str) -> None:
-    comfy_ui = app.state().machines[0].instances[0].comfy_ui
+    comfy_ui = next(i for i in app.state().machines[0].instances if i.entry_id == MODEL).comfy_ui
     assert comfy_ui.allowed, comfy_ui
 
     def prompt_ids() -> set[str]:
@@ -260,15 +269,15 @@ def _wait_for_self_release(session: PaidSession) -> None:
     session.log("offline idle release: the VM released itself")
 
 
-def _run(session: PaidSession, cfg: Any, email: str, run_dir: Path) -> None:
+def _run(session: PaidSession, cfg: Any, email: str, run_dir: Path, gpu: str) -> None:
     app, srv = start_manager(cfg)
     session.attach(app)  # on any exit its machines are stopped through the manager's own stop path
     try:
         mport, gport, key = srv.bound_port, app.gateway.bound_port, app.key_store.current_key()
         lan_ip = netinfo.detect_lan_ip() or "127.0.0.1"
-        draft = PresetDraft(name="RT-b 生图", idle_minutes=IDLE_MINUTES, machines=[PresetMachineDraft(account=email, gpu="G4", models=[MODEL])])
-        mid = deploy_and_wait(session, app, mport, draft, deadline_s=DEPLOY_DEADLINE_S)
-        session.log(f"hardware: {json.dumps(probe_vm_hardware(app, mid), ensure_ascii=False)}")
+        draft = PresetDraft(name="RT-b 生图", idle_minutes=IDLE_MINUTES, machines=[PresetMachineDraft(account=email, gpu=gpu, models=[MODEL])])
+        mid = deploy_and_wait(session, app, mport, draft)
+        report_machine(session, app, mid)
         _gateway_refuses_without_key(session, lan_ip, gport)
         session.require_room(STEPS_MINUTES, "the generation, page, and release steps")
         _through_client(session, lan_ip, gport, key, run_dir / "client")
@@ -289,24 +298,30 @@ def main() -> int:
     if os.environ.get("ALLOW_REAL_P2_GPU") != "1":
         print("Refusing to spend compute units: set ALLOW_REAL_P2_GPU=1 (see the module docstring).", file=sys.stderr)
         return 2
-    ceiling = approved_ceiling("P2_MAX_UNITS", APPROVED_UNITS)
-    run_dir = fresh_run_dir("real-image-gpu")
-    cfg = make_isolated_config(run_dir)
+    try:  # an unknown GPU or a ceiling above the approved one is refused here, before anything starts
+        ceiling = approved_ceiling("P2_MAX_UNITS", APPROVED_UNITS)
+        run_dir = fresh_run_dir("real-image-gpu")
+        gpu = choose_gpu("P2_GPU", [MODEL], run_dir)
+    except ValueError as exc:
+        print(f"Refusing: {exc}", file=sys.stderr)
+        return 2
+    cfg = run_config(run_dir, gpu)
+    say(f"[RT-b] {gpu.notice()}")
     email, cred_path = seed_keyring_account(cfg)
     try:
         with PaidSession("RT-b", cred_path, ceiling, account=email) as session:
-            _run(session, cfg, email, run_dir)
+            _run(session, cfg, email, run_dir, gpu.gpu)
     except RunStopped as stop:
-        say(mask_account(f"[RT-b] STOPPED: {stop.reason}", email))
+        say(mask_account(f"[RT-b] STOPPED: {stop.reason} || {gpu.notice()}", email))
         return stop.code
     except KeyboardInterrupt:
-        print("[RT-b] STOPPED: interrupted (Ctrl-C)", flush=True)
+        say(f"[RT-b] STOPPED: interrupted (Ctrl-C) || {gpu.notice()}")
         return 130
     except Exception as exc:  # noqa: BLE001 - reported as the first failure, after the release above
         say(mask_account("".join(traceback.format_exception(exc)), email))
-        say(mask_account(f"[RT-b] FAILED FIRST: {exc}", email))
+        say(mask_account(f"[RT-b] FAILED FIRST: {gpu.failure(exc)} || {gpu.notice()}", email))
         return 1
-    print(f"[RT-b] PASSED; outputs in {run_dir}", flush=True)
+    say(f"[RT-b] PASSED; outputs in {run_dir} || {gpu.notice()}")
     return 0
 
 

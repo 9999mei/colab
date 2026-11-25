@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import shutil
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, NoReturn
+from typing import Any, Iterator, NoReturn
 
 from manager import colab_lib
 from manager.accounts import AccountManager, mask_email
@@ -55,6 +58,17 @@ def make_isolated_config(run_dir: Path, *, manager_port: int = 0, gateway_port: 
         manager_port=manager_port,
         gateway_port=gateway_port,
     )
+
+
+def run_only_catalog(run_dir: Path, edit: Callable[[dict[str, Any]], None], *, name: str) -> Path:
+    """A copy of the repository's models.json for one run, inside its own directory, changed by `edit`.
+    The run's Config points at it (catalog_path); the repository file is never written."""
+    doc = copy.deepcopy(json.loads((PROJECT_ROOT / "models.json").read_text(encoding="utf-8")))
+    edit(doc)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = run_dir / name
+    path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
 
 
 def seed_keyring_account(cfg: Config) -> tuple[str, Path]:
@@ -194,6 +208,7 @@ __all__ = [
     "format_ccu",
     "isolated_real_dir",
     "make_isolated_config",
+    "run_only_catalog",
     "safe_account_label",
     "say",
     "seed_keyring_account",

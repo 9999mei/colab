@@ -39,6 +39,11 @@ class TestCatalog(unittest.TestCase):
         self.assertEqual(cat.platform.max_machines_per_account, 2)
         self.assertTrue(cat.gpus["G4"].disk_estimated)
         self.assertEqual(cat.gpus["G4"].vram_gib, 96.0)
+        self.assertEqual({g.id for g in cat.gpus.values() if g.high_mem}, {"G4"})  # requested as high-memory
+        store = CatalogStore(REAL_CATALOG_PATH, PROJECT_ROOT)
+        store.reload()
+        view = store.view(lambda _id: (CatalogUsageView(machines=[], presets=[]), ActionView(allowed=True), ActionView(allowed=True)))
+        self.assertEqual({g.id for g in view.gpus if g.high_mem}, {"G4"})  # the page can show it
         self.assertEqual(cat.engines[EngineName.vllm].disk_gib, 12.0)
         self.assertEqual(cat.engines[EngineName.comfyui].disk_gib, 8.0)
         expected_ids = {
@@ -262,6 +267,11 @@ class TestCatalog(unittest.TestCase):
             )
             with self.assertRaises(CatalogLoadError):
                 load_catalog(p2, PROJECT_ROOT)
+
+            p3 = write_catalog_copy(Path(td) / "bad_hm.json", lambda d: d["gpus"]["G4"].__setitem__("high_mem", "yes"))
+            with self.assertRaises(CatalogLoadError) as bad_hm:
+                load_catalog(p3, PROJECT_ROOT)
+            self.assertIn("high_mem 必须为布尔值", str(bad_hm.exception))
 
     def test_store_retains_last_good_on_reload_error(self) -> None:
         with tempfile.TemporaryDirectory() as td:

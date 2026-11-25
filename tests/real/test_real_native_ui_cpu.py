@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import subprocess
-import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -24,19 +23,14 @@ from manager.colab_lib import CcuSnapshot
 from manager.contract import AuthStatus, InstanceState, MachinePhase, PresetDraft, PresetMachineDraft
 from manager.server import ManagerServer
 from scripts.gate import comfy_cpu
-from scripts.gate.ui_shots import DESKTOP_WIDTH, _CdpClient, _HeadlessChrome
+from scripts.gate.ui_shots import _HeadlessChrome
 from tests.real import build_real_app, isolated_real_dir, make_isolated_config
+from tests.real.native_ui import check_native_interface
 from tests.real.test_real_comfy_cpu import _http_call, _UnixToTcpBridge
 from tests.real.test_real_video_cpu import _start_comfy_cpu, _stop_proc
 
 ENTRY_ID = "qwen-image-2.1-uc"
 ACCOUNT = "native-ui@example.test"
-# Core nodes only: runs on CPU with no model file.
-GRAPH = {
-    "1": {"class_type": "EmptyImage", "inputs": {"width": 64, "height": 64, "batch_size": 1, "color": 0}},
-    "2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0], "filename_prefix": "rt_e"}},
-}
-LINK = '#generate [data-slot="gen-models"] .panel-head a'
 
 
 class TestRealNativeUiCpu(unittest.TestCase):
@@ -72,7 +66,11 @@ class TestRealNativeUiCpu(unittest.TestCase):
                 with chrome as cdp:
                     for host in ("127.0.0.1", "localhost"):
                         with self.subTest(host=host):
-                            self._check_host(cdp, chrome, host, srv.bound_port, comfy_ui.port, comfy_port, work)
+                            check_native_interface(
+                                cdp, chrome, host=host, page_port=srv.bound_port, listener_port=comfy_ui.port,
+                                prompt_ids=lambda: self._comfy_prompt_ids(comfy_port),
+                                diagnostics=lambda: "comfy.log tail:\n" + (work / "comfy.log").read_text(encoding="utf-8")[-2000:],
+                            )
             finally:
                 if srv is not None:
                     srv.stop()
@@ -98,23 +96,6 @@ class TestRealNativeUiCpu(unittest.TestCase):
             rec.instances[0].sock_path = str(sock)
             app.deploy._persist_locked()
 
-    def _wait_native_loaded(self, native: _CdpClient, expected: str, host: str, work: Path) -> None:
-        """The native frontend at the listener's address, its graph app and canvas up; fails with what it saw."""
-        probe = """({ href: location.href, ready: document.readyState, title: document.title,
-                      app: Boolean(window.app && window.app.graph), canvas: document.querySelectorAll("canvas").length,
-                      text: (document.body ? document.body.innerText : "").slice(0, 300) })"""
-        deadline = time.monotonic() + 90
-        while True:
-            seen = native.eval_js(probe)
-            # the static page is titled "ComfyUI"; the frontend retitles it "<workflow> - ComfyUI" once a graph opens
-            if seen["href"] == expected and seen["title"].endswith("ComfyUI") and seen["app"] and seen["canvas"]:
-                return
-            if time.monotonic() >= deadline:
-                log = (work / "comfy.log").read_text(encoding="utf-8")[-2000:]
-                self.fail(f"[{host}] native ComfyUI frontend did not load through the listener: {seen}; "
-                          f"console errors {native.console_errors[-5:]}; page errors {native.page_errors[-3:]}\ncomfy.log tail:\n{log}")
-            time.sleep(0.2)  # polling the page until the condition holds
-
     def _comfy_prompt_ids(self, comfy_port: int) -> set[str]:
         """Every prompt ComfyUI knows (queued, running, or done), asked directly."""
         st, raw = _http_call(comfy_port, "GET", "/queue", headers={})
@@ -124,61 +105,6 @@ class TestRealNativeUiCpu(unittest.TestCase):
         st, raw = _http_call(comfy_port, "GET", "/history", headers={})
         self.assertEqual(st, 200, raw)
         return ids | set(json.loads(raw))
-
-    def _check_host(self, cdp: _CdpClient, chrome: _HeadlessChrome, host: str, port: int, listener_port: int,
-                    comfy_port: int, work: Path) -> None:
-        cdp.navigate_and_wait_ready(f"http://{host}:{port}/#tab=generate", DESKTOP_WIDTH)
-        expected = f"http://{host}:{listener_port}/"
-        link = cdp.wait_until(f"(document.querySelector({json.dumps(LINK)}) || {{}}).href", desc=f"[{host}] 打开 ComfyUI link")
-        self.assertEqual(link, expected)
-
-        before = {t["id"] for t in chrome.page_targets()}
-        cdp.eval_js(f"document.querySelector({json.dumps(LINK)}).click()", user_gesture=True)
-        deadline = time.monotonic() + 15
-        while not (opened := [t for t in chrome.page_targets() if t["id"] not in before]):
-            self.assertLess(time.monotonic(), deadline, f"[{host}] 打开 ComfyUI opened no tab")
-            time.sleep(0.05)  # waiting for the browser to create the tab
-        native = _CdpClient(opened[0]["webSocketDebuggerUrl"])
-        try:
-            native.call("Page.enable")
-            native.call("Runtime.enable")
-            self._wait_native_loaded(native, expected, host, work)
-            queued = native.eval_js(
-                f"""(async () => {{
-                  const r = await fetch("/prompt", {{ method: "POST", headers: {{ "Content-Type": "application/json" }},
-                                                      body: JSON.stringify({{ prompt: {json.dumps(GRAPH)}, client_id: "rt-e-native" }}) }});
-                  return {{ status: r.status, body: await r.json() }};
-                }})()"""
-            )
-            self.assertEqual(queued["status"], 200, queued)
-            prompt_id = queued["body"]["prompt_id"]
-            outcome = native.wait_until(
-                f"""(async () => {{
-                  const h = await (await fetch("/history/{prompt_id}")).json();
-                  const e = h[{json.dumps(prompt_id)}];
-                  return e && e.status ? e.status.status_str : null;  // history holds a prompt once it has finished
-                }})()""",
-                timeout=120.0, desc=f"[{host}] job queued from the native page finished",
-            )
-            self.assertEqual(outcome, "success", (work / "comfy.log").read_text(encoding="utf-8")[-3000:])
-        finally:
-            native.close()
-            chrome.close_target(opened[0]["id"])
-
-        known = self._comfy_prompt_ids(comfy_port)
-        refused = cdp.eval_js(
-            f"""(async () => {{
-              await fetch({json.dumps(expected + "prompt")}, {{ method: "POST", mode: "no-cors", headers: {{ "Content-Type": "text/plain" }},
-                                                                body: JSON.stringify({{ prompt: {json.dumps(GRAPH)}, client_id: "rt-e-foreign" }}) }});
-              return await new Promise((resolve) => {{
-                const ws = new WebSocket({json.dumps(f"ws://{host}:{listener_port}/ws?clientId=rt-e-foreign")});
-                ws.onopen = () => {{ ws.close(); resolve("open"); }};
-                ws.onerror = () => resolve("refused");
-              }});
-            }})()"""
-        )
-        self.assertEqual(refused, "refused", f"[{host}] a WebSocket from the manager page's origin reached the instance")
-        self.assertEqual(self._comfy_prompt_ids(comfy_port), known, f"[{host}] a POST from the manager page's origin queued a job")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,520 @@
+"""What every paid real run shares (RT-b image, RT-c video; NOT run by scripts/gate.py).
+
+  approved_ceiling   the units the user approved; an environment variable may lower it, never raise it
+  PaidSession        the ceiling watchdog, release on every exit path, and the proof that nothing is left
+  start_manager      the manager started the way production starts it (manager/__main__.py)
+  deploy_and_wait    one deployment and no retry: stops at the first failure with what failed first
+
+Release (PaidSession.__exit__) runs on a normal end, a failed check, Ctrl-C, SIGTERM and SIGHUP (turned
+into exceptions; after the first one every further interrupt is ignored until the release is done), and
+when the watchdog stops the run. In order: stop every machine of this run through the product's own stop
+path (for a machine still allocating, its cancel path ends `colab new`); wait until no `colab new` of this
+run remains; then list the account and unassign whatever is there until it has stayed empty for a settle
+window, which catches an assignment the server completes after its client was stopped. Only then is the
+proof printed. Reporting is best-effort (`say`): a closed terminal cannot stop the release.
+
+The one path that cannot release: an abrupt kill of the run (SIGKILL, power loss) while a machine is
+allocating or being uploaded to, before its agent runs. The VM then has no idle release and stays billed
+until Colab reclaims it: run ./qwen.sh and release it under 账号 -> 未受管理机器, or end it in Colab's
+session list. Killed after the agent runs, the VM releases itself 15 minutes after its deployment ends.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TypeVar
+
+from manager import colab_lib, procs
+from manager.colab_lib import CcuSnapshot
+from manager.config import Config
+from manager.contract import TERMINAL_PHASES, MachinePhase, PresetDraft, StateView
+from manager.server import ManagerServer
+from tests.real import PROJECT_ROOT, build_real_app, format_ccu, safe_account_label, say
+
+IDLE_MINUTES = 15  # the presets' idle release (applies once a deployment has ended; see the docstring)
+MAX_FAILED_READS = 10  # balance reads in a row that fail or are slower than read_timeout_s
+MAX_LIST_FAILURES = 6  # the account cannot be listed this many times in a row at the end: give up, say so
+MAX_UNASSIGN_ATTEMPTS = 5  # one assignment is still listed after this many unassigns: give up, say so
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class Timing:
+    """Seconds. The stop rule is: estimate + rate x margin_s >= ceiling, where rate is the highest rate
+    reported since this run's assignment appeared and estimate is the larger of the balance's fall and
+    that rate x the time since the assignment appeared (so a balance that Colab updates late or in coarse
+    steps does not hide spend, and a reported rate that drops does not shrink the estimate).
+
+    margin_s covers the worst case from the moment the ceiling is truly reached to the end of billing:
+      at most one check interval until the next decision          check_s          30
+      plus that check's read, bounded (it is abandoned after)     read_timeout_s   20
+      plus the release: product stop, unassign, billing lag        release_allowance_s 180
+      = 230 s at the last known rate.
+    An unconfirmed read leaves the rate unknown: unreadable, slower than read_timeout_s, or showing this
+    run's assignment with a rate of 0. The time term keeps growing at the highest rate seen, and after
+    MAX_FAILED_READS of them in a row (worst 10 x (30 + 20) = 500 s) the run stops. Worst case, a rate
+    that is never confirmed: billed for at most 500 s of unconfirmed reads + 180 s of release = 680 s
+    (about 1.7 units at an assumed 9 units an hour) with no rate to count against the ceiling. A rate
+    above zero is trusted as reported; one under-reported but above zero is not detectable here.
+    A balance that has not fallen while a read confirms the rate above zero is different: the spend is
+    still bounded by the time term at that confirmed rate, so the stop rule above holds unchanged (the
+    230 s margin still covers decision to release). Colab may post the balance in coarse steps; this is
+    tolerated for stale_tolerance_s (900 s) from the first check that saw it, then the run stops saying
+    the balance is not updating. Every budget line shows when the balance last moved.
+    """
+
+    check_s: float = 30.0
+    read_timeout_s: float = 20.0
+    release_allowance_s: float = 180.0
+    settle_s: float = 300.0  # empty this long once this run started a deployment: a late assignment shows up
+    quiet_settle_s: float = 30.0  # empty this long when this run started no deployment
+    list_interval_s: float = 10.0
+    children_wait_s: float = 30.0  # the product's cancel ends `colab new` within about 5 s
+    stale_tolerance_s: float = 900.0  # a balance not falling under a confirmed rate, tolerated this long
+
+    @property
+    def margin_s(self) -> float:
+        return self.check_s + self.read_timeout_s + self.release_allowance_s
+
+
+class UnconfirmedRate(Exception):
+    """A balance reading that shows this run's assignment with a rate of 0."""
+
+
+class RunStopped(Exception):
+    """The run stopped before its end for a reason that is not a defect of the code under test."""
+
+    def __init__(self, reason: str, code: int) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.code = code
+
+
+def approved_ceiling(env_var: str, approved: float) -> float:
+    raw = os.environ.get(env_var)
+    value = approved if raw is None else float(raw)
+    if not 0 < value <= approved:
+        raise ValueError(f"{env_var}={raw} must be above 0 and at most the approved {approved:g} units")
+    return value
+
+
+def fresh_run_dir(name: str) -> Path:
+    """.pp/tmp/<name>, emptied: outputs (images, video, screenshots) stay there after the run for review."""
+    run_dir = PROJECT_ROOT / ".pp" / "tmp" / name
+    shutil.rmtree(run_dir, ignore_errors=True)
+    run_dir.mkdir(parents=True)
+    return run_dir
+
+
+def _bounded(timeout: float, fn: Callable[..., T], *args: Any) -> T:
+    """fn(*args), abandoned after `timeout` seconds (TimeoutError); its thread is left to finish alone."""
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["value"] = fn(*args)
+        except BaseException as exc:  # noqa: BLE001 - handed to the caller
+            box["error"] = exc
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise TimeoutError(f"{getattr(fn, '__name__', fn)} took more than {timeout:g}s")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def allocation_children(session_names: list[str]) -> list[tuple[int, str]]:
+    """Live `colab new` processes of these sessions, by command line (the manager's own token rule)."""
+    if not session_names:
+        return []
+    out = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,command="], capture_output=True, text=True, timeout=15, check=True).stdout
+    found = []
+    for line in out.splitlines():
+        pid, _, command = line.strip().partition(" ")
+        for name in session_names:
+            if pid.isdigit() and int(pid) != os.getpid() and " new " in f" {command} " and name in command:
+                found.append((int(pid), name))
+    return found
+
+
+class PaidSession:
+    def __init__(self, label: str, cred_path: Path, ceiling: float, *, account: str, timing: Timing = Timing()) -> None:
+        self.label = label
+        self.cred = cred_path
+        self.ceiling = ceiling
+        self.account = account
+        self.timing = timing
+        self.app: Any = None
+        self.pre: CcuSnapshot | None = None
+        self.stop_reason: str | None = None
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._handlers: dict[int, Any] = {}
+        # what the watchdog knows (under _lock)
+        self._balance_spent = 0.0
+        self._last_balance = 0.0
+        self._balance_moved_at = 0.0
+        self._rate = 0.0  # the highest rate reported since this run's assignment appeared
+        self._assigned_at: float | None = None
+        self._last_quiet = 0.0
+
+    def log(self, message: str) -> None:
+        say(f"[{self.label}] {message}")
+
+    def attach(self, app: Any) -> None:
+        """The manager this run deploys with; on exit its machines are stopped through its own stop path."""
+        self.app = app
+
+    # ------------------------------------------------------------------ start
+
+    def __enter__(self) -> PaidSession:
+        live = colab_lib.list_assignments(self.cred)
+        if live:
+            raise RunStopped(
+                f"the account already has {len(live)} assignment(s) ({', '.join(a.endpoint for a in live)}); "
+                "a run could not tell its own apart, so nothing was started: release them first",
+                5,
+            )
+        self.pre = colab_lib.ccu_info(self.cred)
+        self._last_balance = self.pre.balance
+        self._last_quiet = self._balance_moved_at = time.monotonic()
+        self.log(f"before: {format_ccu(self.pre)}; ceiling {self.ceiling:g} units")
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            self._handlers[sig] = signal.signal(sig, self._on_signal)
+        self._thread = threading.Thread(target=self._watch, daemon=True, name=f"{self.label}-budget")
+        self._thread.start()
+        return self
+
+    def _on_signal(self, signum: int, _frame: Any) -> None:
+        self._ignore_signals()  # the first interrupt starts the exit path; any further one is ignored
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise RunStopped(f"terminated by {signal.Signals(signum).name}", 128 + signum)
+
+    @staticmethod
+    def _ignore_signals() -> None:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+
+    # ------------------------------------------------------------------ budget
+
+    def _observe(self, snap: CcuSnapshot, now: float) -> bool:
+        """Take one balance reading; True when it is stale (billing, but the balance did not fall). A reading
+        that shows this run's assignment with a rate of 0 raises UnconfirmedRate (it confirms nothing)."""
+        assert self.pre is not None
+        with self._lock:
+            self._rate = max(self._rate, snap.rate_hourly)
+            if self._assigned_at is None and (snap.assignments_count > 0 or snap.rate_hourly > 0):
+                self._assigned_at = self._last_quiet  # billing may have begun right after the last quiet check
+            if self._assigned_at is None:
+                self._last_quiet = now
+            fell = snap.balance < self._last_balance
+            if fell:
+                self._balance_moved_at = now
+            stale = snap.rate_hourly > 0 and not fell
+            self._last_balance = min(self._last_balance, snap.balance)
+            self._balance_spent = max(self._balance_spent, self.pre.balance - snap.balance)
+            if snap.assignments_count > 0 and snap.rate_hourly <= 0:
+                raise UnconfirmedRate(f"{snap.assignments_count} assignment(s) but a rate of 0")
+            return stale
+
+    def _estimate(self, now: float) -> tuple[float, float]:
+        """(units spent: the larger of the balance's fall and the highest rate x the time since assignment,
+        the highest rate)."""
+        with self._lock:
+            by_time = self._rate * (now - self._assigned_at) / 3600 if self._assigned_at is not None else 0.0
+            return max(self._balance_spent, by_time), self._rate
+
+    def require_room(self, minutes: float, what: str) -> None:
+        """Stop before a step whose expected length at the current rate would pass the ceiling."""
+        try:
+            self._observe(_bounded(self.timing.read_timeout_s, colab_lib.ccu_info, self.cred), time.monotonic())
+        except Exception as exc:  # noqa: BLE001 - without a confirmed reading the step is not started
+            raise RunStopped(f"budget: the balance and rate could not be confirmed before {what} ({exc})", 4) from None
+        spent, rate = self._estimate(time.monotonic())
+        need = spent + rate * (minutes * 60 + self.timing.release_allowance_s) / 3600
+        self.log(f"budget before {what}: spent {spent:.2f}, rate {rate:.2f}/h, {minutes:g} min more -> {need:.2f} of {self.ceiling:g}")
+        if need >= self.ceiling:
+            raise RunStopped(f"budget: {what} ({minutes:g} min at {rate:.2f}/h) would pass the ceiling ({need:.2f} >= {self.ceiling:g})", 4)
+
+    def _watch(self) -> None:
+        failed_reads = 0
+        stale_since: float | None = None  # first check that saw the balance not falling under a confirmed rate
+        while not self._stop.wait(self.timing.check_s):
+            now = time.monotonic()
+            problem = ""
+            try:
+                stale = self._observe(_bounded(self.timing.read_timeout_s, colab_lib.ccu_info, self.cred), now)
+                failed_reads = 0
+                stale_since = (stale_since if stale_since is not None else now) if stale else None
+            except Exception as exc:  # noqa: BLE001 - unreadable, slow, or rate 0 while assigned: unconfirmed
+                failed_reads += 1
+                problem = f"; read {failed_reads}/{MAX_FAILED_READS} unconfirmed: {exc}"
+            spent, rate = self._estimate(time.monotonic())
+            with self._lock:
+                moved = now - self._balance_moved_at
+            self.log(f"budget: spent {spent:.2f} of {self.ceiling:g}, rate {rate:.2f}/h, balance last moved {moved:.0f} s ago{problem}")
+            if spent + rate * self.timing.margin_s / 3600 >= self.ceiling:
+                self._stop_now(f"budget: spent {spent:.2f} (estimate from the balance and the rate); at {rate:.2f}/h the ceiling {self.ceiling:g} would be passed")
+                return
+            if failed_reads >= MAX_FAILED_READS:
+                self._stop_now(f"budget: {failed_reads} unconfirmed balance reads in a row{problem}; the rate is not confirmed")
+                return
+            if stale_since is not None and now - stale_since >= self.timing.stale_tolerance_s:
+                self._stop_now(f"budget: the balance is not updating: it has not fallen for {now - stale_since:.0f} s while billing at {rate:.2f}/h")
+                return
+
+    def _stop_now(self, reason: str) -> None:
+        """From the watchdog: unassign at once, then interrupt the main thread, which releases in order.
+        Nothing happens once the exit path has begun (a late stop must not change a finished run)."""
+        with self._lock:
+            if self._stop.is_set():
+                return
+            self.stop_reason = reason
+        self.log(f"STOP {reason}; unassigning now")
+        try:
+            self._unassign(_bounded(self.timing.read_timeout_s, colab_lib.list_assignments, self.cred))
+        except Exception as exc:  # noqa: BLE001 - the main thread's ordered release follows anyway
+            self.log(f"immediate unassign failed: {exc}")
+        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+
+    # ------------------------------------------------------------------ release
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self._ignore_signals()
+        problem: str | None = None
+        for _attempt in range(3):
+            try:
+                problem = self._release_and_prove()
+                break
+            except (KeyboardInterrupt, RunStopped) as late:  # an interrupt that landed before the line above
+                self.log(f"an interrupt during the release was ignored ({late!r}); releasing again")
+        for sig, handler in self._handlers.items():
+            signal.signal(sig, handler)
+        self._log_final_balance()
+        if problem is not None:
+            message = (
+                f"A VM MAY STILL BE ASSIGNED to {safe_account_label(self.account)}: {problem}. Release it by hand: "
+                "run ./qwen.sh and release it under 账号 -> 未受管理机器, or end it in Colab's session list."
+            )
+            self.log(message)
+            raise RuntimeError(message)
+        if exc_type is KeyboardInterrupt and self.stop_reason is not None:
+            raise RunStopped(self.stop_reason, 4) from None
+        return False
+
+    def _release_and_prove(self) -> str | None:
+        """Stop the run's machines, wait for its allocations to end, then empty the account and keep it
+        empty for the settle window. Returns what prevented the proof, or None once it is printed."""
+        with self._lock:
+            self._stop.set()
+        if self._thread is not None:
+            self._thread.join(self.timing.read_timeout_s + 5)
+        try:
+            started = self._stop_machines()
+            self._wait_allocation_children()
+        except Exception as exc:  # noqa: BLE001 - the account is emptied regardless, with the long window
+            self.log(f"stopping the run's machines did not complete: {exc}")
+            started = True
+        return self._settle(self.timing.settle_s if started else self.timing.quiet_settle_s)
+
+    def _session_names(self) -> list[str]:
+        return [r.session_name for r in self.app.deploy.list_records()] if self.app is not None else []
+
+    def _stop_machines(self) -> bool:
+        """Every machine of this run, through the product's stop path. True once this run started a
+        deployment: any of its allocations, even one that failed or timed out on its own, may still be
+        completed by the server, so the long settle window applies."""
+        if self.app is None:
+            return False
+        records = self.app.deploy.list_records()
+        for rec in records:
+            if rec.phase in TERMINAL_PHASES:
+                continue
+            try:
+                self.app.deploy.stop_machine(rec.id, reason="user_stop", async_run=False)
+                self.log(f"stopped machine {rec.id} ({rec.phase.value}) through the manager")
+            except Exception as exc:  # noqa: BLE001 - reported; the account is still emptied below
+                self.log(f"stopping machine {rec.id} through the manager failed: {exc}")
+        return bool(records)
+
+    def _wait_allocation_children(self) -> None:
+        """Until no `colab new` of this run remains; one still running after half the wait is killed."""
+        names = self._session_names()
+        deadline = time.monotonic() + self.timing.children_wait_s
+        killed = False
+        while children := allocation_children(names):
+            if not killed and time.monotonic() > deadline - self.timing.children_wait_s / 2:
+                for pid, name in children:
+                    procs.terminate_verified(pid, ["new", name], sig=signal.SIGKILL, kill_pg=True)
+                killed = True
+            if time.monotonic() > deadline:
+                self.log(f"allocation process(es) still running: {children}")
+                return
+            time.sleep(0.2)  # polling the process table until the allocation has ended
+
+    def _unassign(self, assignments: list[Any]) -> None:
+        """Unassign each; one that fails stays listed and is tried again by the settle loop."""
+        for a in assignments:
+            try:
+                _bounded(60.0, colab_lib.unassign, self.cred, a.endpoint)
+                self.log(f"unassigned {a.endpoint} ({a.accelerator})")
+            except Exception as exc:  # noqa: BLE001 - retried by the settle loop
+                self.log(f"unassign {a.endpoint} failed: {exc}")
+
+    def _settle(self, window: float) -> str | None:
+        quiet_since: float | None = None
+        list_failures = 0
+        attempts: dict[str, int] = {}
+        while True:
+            try:
+                live = _bounded(self.timing.read_timeout_s, colab_lib.list_assignments, self.cred)
+                list_failures = 0
+            except Exception as exc:  # noqa: BLE001 - counted
+                list_failures += 1
+                self.log(f"listing the account failed ({list_failures}/{MAX_LIST_FAILURES}): {exc}")
+                if list_failures >= MAX_LIST_FAILURES:
+                    return f"the account could not be listed {list_failures} times in a row ({exc})"
+                time.sleep(self.timing.list_interval_s)  # waiting before the next listing
+                continue
+            if live:
+                quiet_since = None
+                for a in live:
+                    attempts[a.endpoint] = attempts.get(a.endpoint, 0) + 1
+                    if attempts[a.endpoint] > MAX_UNASSIGN_ATTEMPTS:
+                        return f"{a.endpoint} is still assigned after {MAX_UNASSIGN_ATTEMPTS} unassign attempts"
+                self._unassign(live)
+            else:
+                quiet_since = quiet_since or time.monotonic()
+                if time.monotonic() - quiet_since >= window:
+                    self.log(f"PROOF: the account has no assignment left (list_assignments -> [] for {window:g} s)")
+                    return None
+            time.sleep(self.timing.list_interval_s)  # waiting before the next listing
+
+    def _log_final_balance(self) -> None:
+        """For the record only: the release and its proof do not depend on it."""
+        assert self.pre is not None
+        try:
+            post = _bounded(self.timing.read_timeout_s, colab_lib.ccu_info, self.cred)
+        except Exception as exc:  # noqa: BLE001 - reported; the run's outcome is decided by the proof
+            self.log(f"after: the final balance could not be read ({exc}); spent unknown")
+            return
+        self.log(f"after: spent {max(0.0, self.pre.balance - post.balance):.2f} units; {format_ccu(post)}")
+
+
+# ---------------------------------------------------------------------- the manager
+
+
+def start_manager(cfg: Config) -> tuple[Any, ManagerServer]:
+    """manager/__main__.py: startup (listeners, routes, gateway on the LAN), the page server, the monitor."""
+    app, srv = build_real_app(cfg, gateway_host="0.0.0.0", spawn_workers=True, async_stop=False)
+    app.startup(start_gateway=True, start_monitor=False)
+    srv.start()
+    app.monitor.start()
+    return app, srv
+
+
+def stop_manager(app: Any, srv: ManagerServer) -> None:
+    srv.stop()
+    app.shutdown()
+
+
+def page_headers(mport: int) -> dict[str, str]:
+    return {"Host": f"127.0.0.1:{mport}", "Origin": f"http://127.0.0.1:{mport}"}
+
+
+def http_req(
+    host: str, port: int, method: str, path: str, *, headers: dict[str, str] | None = None,
+    body: bytes | dict[str, Any] | None = None, timeout: float = 120.0,
+) -> tuple[int, bytes]:
+    hdrs = dict(headers or {})
+    raw = json.dumps(body).encode("utf-8") if isinstance(body, dict) else body
+    if isinstance(body, dict):
+        hdrs.setdefault("Content-Type", "application/json")
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request(method, path, body=raw, headers=hdrs)
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+def probe_vm_hardware(app: Any, mid: str) -> dict[str, str]:
+    """GPU, driver, memory, and /content disk of the machine (printed for the record)."""
+    rec = app.deploy.get_record(mid)
+    if not rec.endpoint:
+        return {}
+    target = app.deploy.ssh_target_for(rec)
+    if not app.ssh.check(target):
+        return {}
+    gpu = "nvidia-smi --query-gpu=name,driver_version,memory.total,memory.used --format=csv,noheader"
+    disk = 'python3 -c \'import shutil; u=shutil.disk_usage("/content"); print(f"free={u.free/1024**3:.1f}GiB of {u.total/1024**3:.1f}GiB")\''
+    try:
+        return {"gpu": app.ssh.run(target, gpu, timeout=15.0).strip(), "disk": app.ssh.run(target, disk, timeout=15.0).strip()}
+    except Exception as exc:  # noqa: BLE001 - informational only
+        return {"probe_error": str(exc)}
+
+
+def _first_failure(m: Any, log_tail: list[str]) -> str:
+    parts = [f"machine {m.id} ended in {m.phase.value}"]
+    if m.failure is not None:
+        parts.append(f"failure: {m.failure.message}")
+    parts += [f"step {s.label}: {s.progress or s.state.value}" for s in m.steps if s.state.value == "failed"]
+    parts += [f"instance {i.served_name}: {i.error}" for i in m.instances if i.error]
+    if m.ended is not None:
+        parts.append(f"ended: {m.ended.reason}")
+    return "; ".join(parts) + "\nlast log lines:\n" + "\n".join(log_tail[-20:])
+
+
+def deploy_and_wait(session: PaidSession, app: Any, mport: int, draft: PresetDraft, *, deadline_s: float) -> str:
+    """One deployment through the page's API, followed until running. No retry: out of stock on the first
+    attempt stops the run (RunStopped, code 3); a failed or ended deployment raises with what failed first."""
+    pid = app.presets.create(draft)
+    st, raw = http_req("127.0.0.1", mport, "POST", f"/api/presets/{pid}/deploy", headers=page_headers(mport), body={})
+    if st != 202:
+        raise AssertionError(f"deploy refused: HTTP {st} {raw[:400]!r}")
+    mid = str(json.loads(raw)["machine_ids"][0])
+    session.log(f"deploying machine {mid} ({draft.machines[0].gpu}: {', '.join(draft.machines[0].models)})")
+    t0 = time.monotonic()
+    log_after, log_tail, last = 0, [], ""
+    while True:
+        st_l, raw_l = http_req("127.0.0.1", mport, "GET", f"/api/machines/{mid}/log?after={log_after}", headers=page_headers(mport))
+        if st_l == 200:
+            doc = json.loads(raw_l)
+            for line in doc.get("lines") or []:
+                text = f"{line['time']} {line['src']}: {line['text']}"
+                log_tail.append(text)
+                say(f"[{session.label} log] {text}")
+            log_after = int(doc.get("next", log_after))
+        _, raw_s = http_req("127.0.0.1", mport, "GET", "/api/state", headers=page_headers(mport))
+        m = next(x for x in StateView.model_validate_json(raw_s).machines if x.id == mid)
+        summary = f"{m.phase.value} steps={[(s.key, s.state.value, s.progress) for s in m.steps]}"
+        if summary != last:
+            session.log(f"+{time.monotonic() - t0:4.0f}s {summary}")
+            last = summary
+        if m.phase == MachinePhase.allocating and m.allocating is not None and m.allocating.next_retry_at is not None:
+            http_req("127.0.0.1", mport, "POST", f"/api/machines/{mid}/stop", headers=page_headers(mport), body={})
+            raise RunStopped(f"{draft.machines[0].gpu} out of stock on attempt {m.allocating.attempt}; not retried", 3)
+        if m.phase == MachinePhase.running:
+            session.log(f"running after {time.monotonic() - t0:.0f}s")
+            return mid
+        if m.phase in (MachinePhase.failed, MachinePhase.alloc_failed, MachinePhase.ended):
+            raise AssertionError(_first_failure(m, log_tail))
+        if time.monotonic() - t0 > deadline_s:
+            raise AssertionError(f"not running after {deadline_s:.0f}s; last: {summary}\n" + "\n".join(log_tail[-20:]))
+        time.sleep(5.0)  # polling the manager until the deployment moves

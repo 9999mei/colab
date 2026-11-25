@@ -12,7 +12,6 @@ the caller.
 
 from __future__ import annotations
 
-import http.server
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +19,7 @@ from typing import Any
 
 from manager import proxy
 from manager.gateway import DROP_HEADERS, WS_DROP_HEADERS, ThreadingHTTPServer
+from manager.http_handler import KeepAliveHandler
 from manager.proxy import ProxyRequest, UpstreamUnreachableError
 
 # The gateway's hop-by-hop lists without its API-key headers: this listener has no key of its own.
@@ -76,8 +76,7 @@ class ComfyListener:
         """Bind 127.0.0.1:0 and start serving; OSError propagates to the caller as the reason."""
         listener = self
 
-        class Handler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
+        class Handler(KeepAliveHandler):
             timeout = 60.0
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002

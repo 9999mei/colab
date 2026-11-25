@@ -18,7 +18,7 @@ _SYSTEM_DIRS = "/usr/bin:/bin:/usr/sbin:/sbin"
 SYSTEM_TOOLS: tuple[str, ...] = (
     "bash", "sh", "env", "head", "tail", "tr", "sed", "grep", "cat", "mkdir", "rm", "mv", "cp",
     "ln", "chmod", "touch", "seq", "sleep", "nohup", "uname", "dirname", "basename", "ps",
-    "wc", "cut", "sort", "date", "rmdir", "ls", "id", "readlink",
+    "wc", "cut", "sort", "date", "rmdir", "ls", "id", "readlink", "awk",
 )
 UV_INSTALLER_URL = "https://astral.sh/uv/install.sh"
 

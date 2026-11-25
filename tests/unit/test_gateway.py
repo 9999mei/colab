@@ -15,6 +15,7 @@ from pathlib import Path
 from manager.catalog import CatalogStore
 from manager.contract import ModelKind, ROUTE_PREFIX, RouteState
 from manager.gateway import GatewayKeyStore, GatewayServer, PortInUseError
+from manager.http_handler import KeepAliveHandler
 from manager.procs import PortHolder
 from manager.routes import RouteTarget, RoutesSnapshot
 from tests.fixtures.catalog import PROJECT_ROOT, write_catalog_copy
@@ -81,6 +82,14 @@ class TestGateway(unittest.TestCase):
             return resp.status, data, dict(resp.getheaders())
         finally:
             conn.close()
+
+    def test_handler_follows_the_keep_alive_rule(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gw, *_ = self._start_gw(Path(td), routes_ref=[_snapshot_from_targets([])])
+            try:
+                self.assertTrue(issubclass(gw._handler_cls, KeepAliveHandler))
+            finally:
+                gw.stop()
 
     def test_auth_bearer_and_x_api_key_and_missing_or_wrong_401(self) -> None:
         with tempfile.TemporaryDirectory() as td:

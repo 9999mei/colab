@@ -36,6 +36,7 @@ from manager.contract import (
     UnmanagedReleaseRequest,
 )
 from manager.gateway import DROP_HEADERS, WS_DROP_HEADERS, ThreadingHTTPServer, bind_tcp_server
+from manager.http_handler import KeepAliveHandler
 from manager.proxy import ProxyRequest, UpstreamUnreachableError
 
 _MAX_MGMT_BODY = 1024 * 1024
@@ -411,23 +412,11 @@ def build_manager_handler(
     """Build the HTTP handler class for the local management server."""
     assets_dir = web_dir or (app.config.project_root / "manager" / "web")
 
-    class ManagerHandler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+    class ManagerHandler(KeepAliveHandler):
         timeout = 30.0
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
-
-        def handle_one_request(self) -> None:
-            # A browser resets keep-alive connections it no longer needs while the server waits for the
-            # next request line: not an error. A reset in the middle of a request is reported as any other.
-            self.raw_requestline = b""
-            try:
-                super().handle_one_request()
-            except ConnectionResetError:
-                if self.raw_requestline:
-                    raise
-                self.close_connection = True
 
         def _send_bytes(
             self, status: int, content_type: str, raw: bytes | None = None

@@ -9,8 +9,6 @@ import io
 import json
 import os
 import socket
-import struct
-import sys
 import tempfile
 import threading
 import time
@@ -46,6 +44,7 @@ from manager.monitor import Monitor
 from manager.oauth import OAuthManager
 from manager.presets import PresetManager
 from manager.procs import PortHolder
+from manager.http_handler import KeepAliveHandler
 from manager.server import ManagerServer, ROUTES, STATIC_FILES
 from manager.ssh_link import SshLink
 from manager.store import JsonStore
@@ -303,41 +302,10 @@ class TestManagerServer(unittest.TestCase):
             finally:
                 srv.stop()
 
-    def test_idle_keep_alive_connection_reset_is_not_an_error(self) -> None:
-        """A browser resets a kept-alive connection it no longer needs; the server reports nothing for it."""
+    def test_handler_follows_the_keep_alive_rule(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             _, srv, _ = _build_app(Path(td))
-            srv.start()
-            httpd = srv._httpd
-            assert httpd is not None
-            errors: list[BaseException | None] = []
-            finished = threading.Event()
-            shutdown_request = httpd.shutdown_request
-
-            def finish(request: Any) -> None:
-                shutdown_request(request)
-                finished.set()
-
-            httpd.handle_error = lambda _request, _addr: errors.append(sys.exc_info()[1])  # type: ignore[method-assign]
-            httpd.shutdown_request = finish  # type: ignore[method-assign]
-            try:
-                port = srv.bound_port
-                sock = socket.create_connection(("127.0.0.1", port), timeout=5)
-                sock.sendall(f"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
-                reply = b""
-                while b"\r\n\r\n" not in reply:
-                    reply += sock.recv(4096)
-                head, body = reply.split(b"\r\n\r\n", 1)
-                length = int(next(line.split(b":")[1] for line in head.split(b"\r\n") if line.lower().startswith(b"content-length:")))
-                while len(body) < length:
-                    body += sock.recv(4096)
-                self.assertTrue(head.startswith(b"HTTP/1.1 200"), head)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # close with a reset
-                sock.close()
-                self.assertTrue(finished.wait(5), "the server never finished the connection")
-                self.assertEqual(errors, [])
-            finally:
-                srv.stop()
+            self.assertTrue(issubclass(srv._handler_cls, KeepAliveHandler))
 
     def test_registered_static_assets_served_with_type_and_missing_is_404(self) -> None:
         with tempfile.TemporaryDirectory() as td:

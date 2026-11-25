@@ -291,7 +291,9 @@ class TestQwenSh(unittest.TestCase):
             httpd.server_close()
 
     def _blocked_install_env(self, env: ShellEnv, url: str) -> tuple[Path, Path]:
-        """colab missing; its install stand-in records its pid and waits for a release file."""
+        """colab missing; its install stand-in works in a process of its own (as `curl | sh` or uv's own
+        subprocesses do), whose pid it records, and waits for a release file. Told to stop, that process
+        takes half a second to finish, as a real install cleaning up would; the stand-in itself stops at once."""
         env.set_colab_python(str(_fake_manager_python(env, url)))
         env.add_ssh_key()
         release = env.root / "release-install"
@@ -302,8 +304,10 @@ class TestQwenSh(unittest.TestCase):
             f'echo "uv $*" >> \'{env.log}\'\n'
             'case "$1 $2" in\n'
             '  "tool dir") echo "$HOME/.local/bin" ;;\n'
-            f'  "tool install") echo $$ > \'{uv_pid}\'; while [ ! -e \'{release}\' ]; do sleep 0.05; done\n'
-            f'    mkdir -p "$HOME/.local/bin" && cp \'{colab_template}\' "$HOME/.local/bin/colab" ;;\n'
+            '  "tool install")\n'
+            f'    ( trap "sleep 0.5; exit 143" TERM; while [ ! -e \'{release}\' ]; do sleep 0.05; done\n'
+            f'      mkdir -p "$HOME/.local/bin" && cp \'{colab_template}\' "$HOME/.local/bin/colab" ) &\n'
+            f'    echo $! > \'{uv_pid}\'; wait $! ;;\n'
             "esac\n",
         )
         return release, uv_pid
@@ -327,8 +331,9 @@ class TestQwenSh(unittest.TestCase):
                         proc.communicate()
                 self.assertEqual(proc.returncode, code)
                 self.assertFalse(lock.is_symlink())
+                # The start released its lock and exited only after its install had stopped.
                 installer = int(uv_pid.read_text().strip())
-                _wait_for(lambda: not _process_running(installer), "install command to stop")
+                self.assertFalse(_process_running(installer), "the start exited while its install was still running")
                 self.assertFalse((env.home / ".local" / "bin" / "colab").exists())
                 self.assertEqual(sorted(p.name for p in lock.parent.iterdir()), [])
 

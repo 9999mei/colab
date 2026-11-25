@@ -18,6 +18,7 @@ from manager import procs, proxy
 from manager.atomic_file import write_atomic
 from manager.catalog import CatalogStore
 from manager.contract import ModelKind, ROUTE_PREFIX, RouteState
+from manager.http_handler import KeepAliveHandler
 from manager.proxy import ProxyRequest, UpstreamUnreachableError
 from manager.routes import RoutesSnapshot
 
@@ -183,8 +184,7 @@ def build_gateway_handler(
     """Create the HTTP handler class bound to gateway dependencies."""
     access_log = on_access_log or (lambda _mid, _line: None)
 
-    class GatewayHandler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+    class GatewayHandler(KeepAliveHandler):
         timeout = 60.0
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002

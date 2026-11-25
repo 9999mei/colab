@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from manager.comfy_listener import ComfyListener, check_request
+from manager.http_handler import KeepAliveHandler
 from tests.fixtures.fakes import start_unix_http_server
 
 
@@ -65,6 +66,10 @@ class TestComfyListener(unittest.TestCase):
         self.listener.close()
         self.upstream.close()
         self._td.cleanup()
+
+    def test_handler_follows_the_keep_alive_rule(self) -> None:
+        assert self.listener._httpd is not None
+        self.assertTrue(issubclass(self.listener._httpd.RequestHandlerClass, KeepAliveHandler))
 
     def test_guard_matrix(self) -> None:
         p = 8123

@@ -140,6 +140,15 @@ def build_real_app(
     return app, srv
 
 
+def say(message: str) -> None:
+    """Best-effort report: after a closed terminal (SIGHUP) or a dead pipe, printing raises; nothing that
+    releases or proves a release may stop on that."""
+    try:
+        print(message, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def cleanup_all_assignments(cred_path: Path, *, label: str = "cleanup") -> list[ServerAssignment]:
     """Unassign every active server assignment on this account and verify list is empty."""
     remaining: list[ServerAssignment] = []
@@ -147,17 +156,17 @@ def cleanup_all_assignments(cred_path: Path, *, label: str = "cleanup") -> list[
         try:
             current = colab_lib.list_assignments(cred_path)
         except Exception as exc:  # noqa: BLE001
-            print(f"[{label}] attempt {attempt} list_assignments error: {exc}", flush=True)
+            say(f"[{label}] attempt {attempt} list_assignments error: {exc}")
             time.sleep(3.0)
             continue
         if not current:
             return []
         for a in current:
-            print(f"[{label}] unassigning {a.endpoint} ({a.accelerator})...", flush=True)
+            say(f"[{label}] unassigning {a.endpoint} ({a.accelerator})...")
             try:
                 colab_lib.unassign(cred_path, a.endpoint)
             except Exception as exc:  # noqa: BLE001
-                print(f"[{label}] unassign({a.endpoint}) error: {exc}", flush=True)
+                say(f"[{label}] unassign({a.endpoint}) error: {exc}")
         time.sleep(2.0)
         remaining = colab_lib.list_assignments(cred_path)
         if not remaining:
@@ -186,6 +195,7 @@ __all__ = [
     "isolated_real_dir",
     "make_isolated_config",
     "safe_account_label",
+    "say",
     "seed_keyring_account",
     "write_credentials_atomic",
 ]

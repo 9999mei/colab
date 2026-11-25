@@ -9,7 +9,9 @@
   fails or is slower than its bound is a failed read (tight limit); a balance that does not fall under a
   confirmed rate is tolerated for a while, then stops the run as "not updating";
 - an account that already has an assignment is refused; a run that cannot empty the account says that a
-  VM may still be assigned and how to release it by hand.
+  VM may still be assigned and how to release it by hand;
+- the deployment is requested only once the manager's page shows the account facts its check needs, and
+  a refusal is reported in full, readable, and without the account's address.
 
 The one path no code can cover: an abrupt kill (SIGKILL, power loss) during allocation or upload, before
 the VM's agent runs. Then run ./qwen.sh and release the VM under 账号 -> 未受管理机器, or end it in
@@ -18,7 +20,10 @@ Colab's session list.
 
 from __future__ import annotations
 
+import copy
+import http.server
 import io
+import json
 import os
 import signal
 import subprocess
@@ -33,9 +38,10 @@ from typing import Any
 from unittest import mock
 
 from manager.colab_lib import CcuSnapshot
-from manager.contract import MachinePhase
-from tests.real import paid
-from tests.real.paid import MAX_FAILED_READS, PaidSession, RunStopped, Timing, approved_ceiling
+from manager.contract import MachinePhase, PresetDraft, PresetMachineDraft
+from manager.gateway import ThreadingHTTPServer
+from tests.real import paid, safe_account_label
+from tests.real.paid import MAX_FAILED_READS, PaidSession, RunStopped, Timing, approved_ceiling, deploy_and_wait
 
 FAST = Timing(check_s=0.02, read_timeout_s=0.2, release_allowance_s=0.0, settle_s=0.6, quiet_settle_s=0.05,
               list_interval_s=0.02, children_wait_s=3.0, stale_tolerance_s=60.0)
@@ -359,6 +365,119 @@ class TestPaidSession(unittest.TestCase):
                 os.environ["PAID_TEST_UNITS"] = raw
                 with self.assertRaises(ValueError):
                     approved_ceiling("PAID_TEST_UNITS", 13.0)
+
+
+
+STATES = Path(__file__).resolve().parents[1] / "fixtures" / "states"
+EMAIL = "someone.name@example.test"
+
+
+class _Manager:
+    """The manager's page API as deploy_and_wait uses it: its state shows the preset refused for unfetched
+    account facts until `facts_after_s` after start, and a deploy request before that is refused (409)."""
+
+    def __init__(self, facts_after_s: float, refuse_with: list[dict[str, str]] | None = None) -> None:
+        self.base = json.loads((STATES / "unmanaged.json").read_text(encoding="utf-8"))
+        self.running = json.loads((STATES / "run.json").read_text(encoding="utf-8"))["machines"][0]
+        self.started = time.monotonic()
+        self.facts_after_s = facts_after_s
+        self.refuse_with = refuse_with
+        self.deployed = False
+        self.refusals = 0
+        self.deploy_at: float | None = None
+
+    def facts_in(self) -> bool:
+        return time.monotonic() - self.started >= self.facts_after_s
+
+    def unfetched(self) -> list[dict[str, str]]:
+        return [
+            {"code": "balance_unknown", "message": f"机器 1 账号 {EMAIL} 尚未获取余额"},
+            {"code": "account_facts_unknown", "message": f"机器 1 账号 {EMAIL} 尚未取得成功的会话列表"},
+        ]
+
+    def state(self) -> dict[str, Any]:
+        state = copy.deepcopy(self.base)
+        if not self.facts_in():
+            preset = state["presets"][0]
+            preset["fit"]["ok"], preset["fit"]["reasons"] = False, self.unfetched()
+            preset["deploy"] = {"allowed": False, "reason": self.unfetched()[0]["message"], "starts": []}
+        if self.deployed:
+            state["machines"] = [self.running]
+        return state
+
+    def deploy(self) -> tuple[int, dict[str, Any]]:
+        reasons = self.refuse_with if self.refuse_with is not None else (None if self.facts_in() else self.unfetched())
+        if reasons:
+            self.refusals += 1
+            message = "部署前检查未通过：" + "；".join(r["message"] for r in reasons)
+            return 409, {"error": {"code": "deploy_refused", "message": message, "details": {"ok": False, "reasons": reasons}}}
+        self.deployed, self.deploy_at = True, time.monotonic()
+        return 202, {"machine_ids": [self.running["id"]]}
+
+
+class TestDeployAndWait(unittest.TestCase):
+    def _serve(self, manager: _Manager) -> int:
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def _send(self, status: int, doc: Any) -> None:
+                raw = json.dumps(doc, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                if self.path == "/api/state":
+                    self._send(200, manager.state())
+                else:  # the machine's log
+                    self._send(200, {"lines": [], "next": 0})
+
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self._send(*manager.deploy())
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return int(httpd.server_address[1])
+
+    def _deploy(self, manager: _Manager, **kw: Any) -> str:
+        session = PaidSession("T", Path("cred"), 7.0, account=EMAIL)
+        app = SimpleNamespace(presets=SimpleNamespace(create=lambda _draft: "p1"))
+        draft = PresetDraft(name="facts", idle_minutes=15, machines=[PresetMachineDraft(account=EMAIL, gpu="G4", models=["qwen-image-2.1-uc"])])
+        with redirect_stdout(io.StringIO()):
+            return deploy_and_wait(session, app, self._serve(manager), draft, deadline_s=30, **kw)
+
+    def test_the_deploy_waits_for_the_account_facts_the_check_needs(self) -> None:
+        manager = _Manager(facts_after_s=1.5)  # the monitor's first fetches land 1.5 s after start
+        self.assertEqual(self._deploy(manager), "p1-m1")
+        self.assertEqual(manager.refusals, 0)
+        self.assertGreaterEqual(manager.deploy_at - manager.started, 1.5)
+
+    def test_facts_that_never_arrive_fail_naming_them_without_the_address(self) -> None:
+        with self.assertRaises(AssertionError) as failed:
+            self._deploy(_Manager(facts_after_s=float("inf")), facts_wait_s=1.5)
+        text = str(failed.exception)
+        self.assertIn("never fetched the balance, the session list", text)
+        self.assertIn(safe_account_label(EMAIL), text)
+        self.assertNotIn(EMAIL, text)
+
+    def test_a_refusal_is_reported_in_full_readably_and_without_the_address(self) -> None:
+        reasons = [
+            {"code": "balance_low", "message": f"机器 1 账号 {EMAIL} 余额 9.5 不高于阈值 10，部署后可能很快被自动释放，请先充值或调低阈值"},
+            {"code": "account_limit", "message": f"机器 1 账号 {EMAIL} 已有 2 台未结束的机器，达到单账号并发上限 2 台，先停止一台再部署"},
+        ]
+        with self.assertRaises(AssertionError) as failed:
+            self._deploy(_Manager(facts_after_s=0.0, refuse_with=reasons))
+        text = str(failed.exception)
+        for reason in reasons:
+            self.assertIn(reason["message"].replace(EMAIL, safe_account_label(EMAIL)), text)
+        self.assertNotIn(EMAIL, text)
+        self.assertNotIn("\\x", text)
 
 
 if __name__ == "__main__":

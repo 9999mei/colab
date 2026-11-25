@@ -24,6 +24,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -37,7 +38,7 @@ from typing import Any, TypeVar
 from manager import colab_lib, procs
 from manager.colab_lib import CcuSnapshot
 from manager.config import Config
-from manager.contract import TERMINAL_PHASES, MachinePhase, PresetDraft, StateView
+from manager.contract import TERMINAL_PHASES, FitReasonCode, MachinePhase, PresetDraft, StateView
 from manager.server import ManagerServer
 from tests.real import PROJECT_ROOT, build_real_app, format_ccu, safe_account_label, say
 
@@ -46,6 +47,30 @@ MAX_FAILED_READS = 10  # balance reads in a row that fail or are slower than rea
 MAX_LIST_FAILURES = 6  # the account cannot be listed this many times in a row at the end: give up, say so
 MAX_UNASSIGN_ATTEMPTS = 5  # one assignment is still listed after this many unassigns: give up, say so
 T = TypeVar("T")
+# The account facts the pre-deploy check needs and the manager's monitor fetches right after start (balance
+# at its first tick then every 30 s, the session list at its first tick then every 60 s): until both are
+# in, the page shows the preset as not deployable for these reasons and a deploy request is refused.
+UNFETCHED_FACTS = {FitReasonCode.balance_unknown.value: "the balance", FitReasonCode.account_facts_unknown.value: "the session list"}
+FACTS_WAIT_S = 150.0  # the first tick plus one retry of the slower (60 s) fetch, and the reads themselves
+_ADDRESS = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def mask_account(text: str, email: str) -> str:
+    """No address in a log: the account as its masked label, any other address as <address>."""
+    return _ADDRESS.sub("<address>", text.replace(email, safe_account_label(email)))
+
+
+def error_text(raw: bytes) -> str:
+    """A manager error body as readable text: its message and every reason in full."""
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        error = json.loads(text)["error"]
+    except (ValueError, KeyError, TypeError):
+        return text
+    reasons = (error.get("details") or {}).get("reasons") if isinstance(error.get("details"), dict) else None
+    parts = [f"{error.get('code')}: {error.get('message')}"]
+    parts += [f"{r.get('code')}: {r.get('message')}" if isinstance(r, dict) else str(r) for r in reasons or []]
+    return " | ".join(parts)
 
 
 @dataclass(frozen=True)
@@ -173,7 +198,10 @@ class PaidSession:
         self._last_quiet = 0.0
 
     def log(self, message: str) -> None:
-        say(f"[{self.label}] {message}")
+        say(self.mask(f"[{self.label}] {message}"))
+
+    def mask(self, text: str) -> str:
+        return mask_account(text, self.account)
 
     def attach(self, app: Any) -> None:
         """The manager this run deploys with; on exit its machines are stopped through its own stop path."""
@@ -481,13 +509,35 @@ def _first_failure(m: Any, log_tail: list[str]) -> str:
     return "; ".join(parts) + "\nlast log lines:\n" + "\n".join(log_tail[-20:])
 
 
-def deploy_and_wait(session: PaidSession, app: Any, mport: int, draft: PresetDraft, *, deadline_s: float) -> str:
-    """One deployment through the page's API, followed until running. No retry: out of stock on the first
-    attempt stops the run (RunStopped, code 3); a failed or ended deployment raises with what failed first."""
+def wait_for_account_facts(session: PaidSession, mport: int, preset_id: str, *, wait_s: float = FACTS_WAIT_S) -> None:
+    """Until the page's state stops showing the preset as refused for account facts the manager has not
+    fetched yet (UNFETCHED_FACTS); the manager is not asked to fetch them, and its check is unchanged."""
+    t0 = time.monotonic()
+    while True:
+        st, raw = http_req("127.0.0.1", mport, "GET", "/api/state", headers=page_headers(mport))
+        if st != 200:
+            raise AssertionError(f"state: HTTP {st}: {session.mask(error_text(raw))}")
+        preset = next(p for p in json.loads(raw)["presets"] if p["id"] == preset_id)
+        waiting = [r for r in preset["fit"]["reasons"] if r["code"] in UNFETCHED_FACTS]
+        if not waiting:
+            session.log(f"account facts in after {time.monotonic() - t0:.0f}s")
+            return
+        if time.monotonic() - t0 > wait_s:
+            missing = ", ".join(sorted({UNFETCHED_FACTS[r["code"]] for r in waiting}))
+            detail = " | ".join(f"{r['code']}: {r['message']}" for r in waiting)
+            raise AssertionError(session.mask(f"the manager never fetched {missing} of the account within {wait_s:.0f}s ({detail})"))
+        time.sleep(1.0)  # polling the page's state until the monitor's first fetches are in
+
+
+def deploy_and_wait(session: PaidSession, app: Any, mport: int, draft: PresetDraft, *, deadline_s: float, facts_wait_s: float = FACTS_WAIT_S) -> str:
+    """One deployment through the page's API once the account's facts are in, followed until running. No
+    retry: out of stock on the first attempt stops the run (RunStopped, code 3); a refused, failed, or
+    ended deployment raises with what failed first."""
     pid = app.presets.create(draft)
+    wait_for_account_facts(session, mport, pid, wait_s=facts_wait_s)
     st, raw = http_req("127.0.0.1", mport, "POST", f"/api/presets/{pid}/deploy", headers=page_headers(mport), body={})
     if st != 202:
-        raise AssertionError(f"deploy refused: HTTP {st} {raw[:400]!r}")
+        raise AssertionError(session.mask(f"deploy refused: HTTP {st}: {error_text(raw)}"))
     mid = str(json.loads(raw)["machine_ids"][0])
     session.log(f"deploying machine {mid} ({draft.machines[0].gpu}: {', '.join(draft.machines[0].models)})")
     t0 = time.monotonic()
@@ -499,7 +549,7 @@ def deploy_and_wait(session: PaidSession, app: Any, mport: int, draft: PresetDra
             for line in doc.get("lines") or []:
                 text = f"{line['time']} {line['src']}: {line['text']}"
                 log_tail.append(text)
-                say(f"[{session.label} log] {text}")
+                say(session.mask(f"[{session.label} log] {text}"))
             log_after = int(doc.get("next", log_after))
         _, raw_s = http_req("127.0.0.1", mport, "GET", "/api/state", headers=page_headers(mport))
         m = next(x for x in StateView.model_validate_json(raw_s).machines if x.id == mid)
@@ -514,7 +564,7 @@ def deploy_and_wait(session: PaidSession, app: Any, mport: int, draft: PresetDra
             session.log(f"running after {time.monotonic() - t0:.0f}s")
             return mid
         if m.phase in (MachinePhase.failed, MachinePhase.alloc_failed, MachinePhase.ended):
-            raise AssertionError(_first_failure(m, log_tail))
+            raise AssertionError(session.mask(_first_failure(m, log_tail)))
         if time.monotonic() - t0 > deadline_s:
-            raise AssertionError(f"not running after {deadline_s:.0f}s; last: {summary}\n" + "\n".join(log_tail[-20:]))
+            raise AssertionError(session.mask(f"not running after {deadline_s:.0f}s; last: {summary}\n" + "\n".join(log_tail[-20:])))
         time.sleep(5.0)  # polling the manager until the deployment moves

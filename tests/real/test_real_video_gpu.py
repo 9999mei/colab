@@ -56,7 +56,7 @@ from clients.h3_client import H3Client
 from manager import colab_lib, netinfo
 from manager.apitest import _iter_mp4_boxes, _parse_mp4_dimensions
 from manager.contract import MachinePhase, PresetDraft, PresetMachineDraft, StateView
-from tests.real import make_isolated_config, seed_keyring_account
+from tests.real import make_isolated_config, say, seed_keyring_account
 from tests.real.paid import (
     IDLE_MINUTES,
     PaidSession,
@@ -65,6 +65,7 @@ from tests.real.paid import (
     deploy_and_wait,
     fresh_run_dir,
     http_req,
+    mask_account,
     page_headers,
     probe_vm_hardware,
     start_manager,
@@ -180,14 +181,14 @@ def main() -> int:
         with PaidSession("RT-c", cred_path, ceiling, account=email) as session:
             _run(session, cfg, email, run_dir)
     except RunStopped as stop:
-        print(f"[RT-c] STOPPED: {stop.reason}", flush=True)
+        say(mask_account(f"[RT-c] STOPPED: {stop.reason}", email))
         return stop.code
     except KeyboardInterrupt:
         print("[RT-c] STOPPED: interrupted (Ctrl-C)", flush=True)
         return 130
     except Exception as exc:  # noqa: BLE001 - reported as the first failure, after the release above
-        traceback.print_exc()
-        print(f"[RT-c] FAILED FIRST: {exc}", flush=True)
+        say(mask_account("".join(traceback.format_exception(exc)), email))
+        say(mask_account(f"[RT-c] FAILED FIRST: {exc}", email))
         return 1
     print(f"[RT-c] PASSED; outputs in {run_dir}", flush=True)
     return 0

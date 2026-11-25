@@ -268,7 +268,7 @@ print(res["files"], res["route"])
   - VM 侧使用固定共享缓存路径：vLLM 权重按 `repo@revision` 存于 `/content/models/vllm/`（如 1M 与 512K 共享同一份 31 GB 权重）；ComfyUI 运行时与权重固定存于 `/content/comfy-runtime/` 与 `/content/models/comfyui/`（已转换并校验通过的 safetensors 会同时跳过源 GGUF 下载与转换）；`./qwen.sh`、vLLM 与 ComfyUI 均优先复用已运行的健康进程，不重复拉起。
   - **边界说明**：上述复用在**同一台 Colab VM 生命周期内**生效；一旦机器被 `unassign()` 释放后再次申请新 VM，Colab 新机 `/content` 为空盘，仍需重新下载权重与建环境。
 - **ComfyUI 同机混部显存提醒**：ComfyUI 采用动态显存分配（无硬上限开关）。与 vLLM 同机部署在 G4（96 GB）时，管理器强制先启 vLLM 锁定显存份额、再启 ComfyUI；但在高分辨率多图编辑或 4K 放大峰值下 ComfyUI 仍可能出现显存波动或 OOM，追求稳定建议为 `qwen-image-2.1-uc` 分配独立 G4。
-- **高内存规格**：`models.json` 中 GPU 定义带 `"high_mem": true`（当前为 G4）时，管理器申请该 GPU 时请求高内存规格（`colab new --high-mem`）；其余 GPU 按标准规格申请。
+- **高内存规格**：`models.json` 中 GPU 定义可带 `"high_mem": true`，管理器申请该 GPU 时会请求高内存规格（`colab new --high-mem`，即 `shape=hm`）；没有该规格资格的账号会被后端直接拒绝（400，申请失败信息会注明是以高内存规格申请），本项目的账号上 G4 即如此，因此目前没有 GPU 带此标记，全部按标准规格申请。
 - **GPU 磁盘标定说明**：标注「估」的 GPU 磁盘容量（`disk_estimated: true`）为估算值，待真机实测后逐步回填实测值。
 
 ---

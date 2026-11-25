@@ -1,4 +1,4 @@
-"""One combined paid run: both models on one high-memory G4, every image check and then every video check on
+"""One combined paid run: both models on one G4, every image check and then every video check on
 the same machine, released only at the end (paid; acceptance A6, A8, A9; NOT run by the gate). It replaces
 running test_real_image_gpu.py and test_real_video_gpu.py one after the other, and calls their checks.
 
@@ -15,8 +15,8 @@ Run (spends compute units; hard ceiling 100, approved for this combined run):
 
     ALLOW_REAL_COMBINED_GPU=1  required: without it the run refuses (exit 2) and touches nothing
     COMBINED_MAX_UNITS=<n>     optional: a lower ceiling (above 0, at most 100)
-    COMBINED_GPU=<id>          optional: the GPU (default G4, which the manager requests in its high-memory
-                               shape because the catalog marks it so)
+    COMBINED_GPU=<id>          optional: the GPU (default G4, requested in its standard shape as the
+                               product requests it)
 
 What it does, in order (the manager started as production starts it, its gateway on the LAN address):
   1. Refuses unless the account has no assignment. One deployment of qwen-image-2.1-uc and minimax-h3 on

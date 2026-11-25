@@ -6,8 +6,7 @@
     "G4": {
       "vram_gib": 96,
       "disk_gib": 235,
-      "disk_estimated": true,
-      "high_mem": true
+      "disk_estimated": true
     },
     "A100": {
       "vram_gib": 40,

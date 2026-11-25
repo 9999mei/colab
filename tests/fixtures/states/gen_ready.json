@@ -9,7 +9,7 @@
         "vram_gib": 96.0,
         "disk_gib": 235.0,
         "disk_estimated": true,
-        "high_mem": true
+        "high_mem": false
       },
       {
         "id": "A100",

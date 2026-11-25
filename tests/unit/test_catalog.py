@@ -39,11 +39,7 @@ class TestCatalog(unittest.TestCase):
         self.assertEqual(cat.platform.max_machines_per_account, 2)
         self.assertTrue(cat.gpus["G4"].disk_estimated)
         self.assertEqual(cat.gpus["G4"].vram_gib, 96.0)
-        self.assertEqual({g.id for g in cat.gpus.values() if g.high_mem}, {"G4"})  # requested as high-memory
-        store = CatalogStore(REAL_CATALOG_PATH, PROJECT_ROOT)
-        store.reload()
-        view = store.view(lambda _id: (CatalogUsageView(machines=[], presets=[]), ActionView(allowed=True), ActionView(allowed=True)))
-        self.assertEqual({g.id for g in view.gpus if g.high_mem}, {"G4"})  # the page can show it
+        self.assertEqual({g.id for g in cat.gpus.values() if g.high_mem}, set())  # nothing asks for high memory
         self.assertEqual(cat.engines[EngineName.vllm].disk_gib, 12.0)
         self.assertEqual(cat.engines[EngineName.comfyui].disk_gib, 8.0)
         expected_ids = {
@@ -129,6 +125,15 @@ class TestCatalog(unittest.TestCase):
         self.assertIn("comfy_assets/.manifest.json", extra)
         self.assertIn("comfy_assets/custom_nodes/colab_routers/__init__.py", extra)
         self.assertIn("comfy_assets/workflows/h3_auto_api.json", extra)
+
+    def test_a_gpu_marked_high_memory_is_loaded_and_shown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = write_catalog_copy(Path(td) / "hm.json", lambda d: d["gpus"]["A100"].__setitem__("high_mem", True))
+            self.assertEqual({g.id for g in load_catalog(path, PROJECT_ROOT).gpus.values() if g.high_mem}, {"A100"})
+            store = CatalogStore(path, PROJECT_ROOT)
+            store.reload()
+            view = store.view(lambda _id: (CatalogUsageView(machines=[], presets=[]), ActionView(allowed=True), ActionView(allowed=True)))
+            self.assertEqual({g.id for g in view.gpus if g.high_mem}, {"A100"})  # the page can show it
 
     def test_plans_equal_golden_except_keys_changed_on_purpose(self) -> None:
         """A3: plans captured before the runtime migration (tests/fixtures/plan_golden.json)."""

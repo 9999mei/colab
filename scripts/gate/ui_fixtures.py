@@ -143,7 +143,7 @@ def _sample_catalog(error: CatalogErrorView | None = None, *, in_use: bool = Tru
         fingerprint="3f2a" + "0" * 60,
         error=error,
         gpus=[
-            GpuView(id="G4", vram_gib=96, disk_gib=235, disk_estimated=True, high_mem=True),
+            GpuView(id="G4", vram_gib=96, disk_gib=235, disk_estimated=True),
             GpuView(id="A100", vram_gib=40, disk_gib=235, disk_estimated=False),
             GpuView(id="L4", vram_gib=22, disk_gib=166, disk_estimated=True),
             GpuView(id="T4", vram_gib=15, disk_gib=78, disk_estimated=True),

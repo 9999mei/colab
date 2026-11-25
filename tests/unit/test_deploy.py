@@ -421,9 +421,9 @@ class TestDeploy(unittest.TestCase):
             self.assertGreaterEqual(len([a for a in attempts if a[1] is not None]), 2)
 
     def test_allocation_asks_for_the_high_memory_shape_the_catalog_marks(self) -> None:
-        for gpu, high_mem in (("G4", True), ("L4", False)):
+        for gpu, high_mem in (("G4", True), ("L4", False)):  # G4 marked in this test's own catalog only
             with self.subTest(gpu=gpu), tempfile.TemporaryDirectory() as td:
-                env = _Env(Path(td))
+                env = _Env(Path(td), catalog_mutate=lambda d: d["gpus"]["G4"].__setitem__("high_mem", True))
                 env.add_ready_account("a1@example.test")
                 pid = env.presets.create(
                     PresetDraft(name="形状", idle_minutes=30, machines=[PresetMachineDraft(account="a1@example.test", gpu=gpu, models=["qwen3-8b-fp8"])])
@@ -439,9 +439,11 @@ class TestDeploy(unittest.TestCase):
             base = Path(td)
             cred = base / "a.json"
             cred.write_text("{}", encoding="utf-8")
-            for out_msg, expect_substr in (
-                ("412 precondition failed", "412"),
-                ("Backend rejected accelerator 'H100'", "400"),
+            for out_msg, high_mem, expect_substr in (
+                ("412 precondition failed", False, "412"),
+                ("Backend rejected accelerator 'H100'", False, "400 后端拒绝所选 GPU："),
+                # the high-memory shape asked for and refused (seen for G4 on an account without it)
+                ("Backend rejected accelerator 'G4'. You may not have quota or entitlement", True, "以高内存规格申请"),
             ):
                 res = allocation.run_allocation(
                     colab_bin=base / "fake-colab",
@@ -449,7 +451,7 @@ class TestDeploy(unittest.TestCase):
                     sessions_path=base / "s.json",
                     session_name="cm-p1-m1-deadbeef",
                     gpu="H100",
-                    high_mem=False,
+                    high_mem=high_mem,
                     cancel_event=threading.Event(),
                     list_fn=lambda _p: [],
                     adopt_fn=lambda _p, _n, _a: None,

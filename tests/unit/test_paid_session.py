@@ -650,7 +650,6 @@ class TestGpuChoice(unittest.TestCase):
         self.assertEqual([i["entry"]["vram_gib"] for i in plan["instances"]], [37.8, 50.4])
         self.assertIsNone(check_preflight(parse_plan(plan), disk_free_gib=1000.0, vram_total_gib=budget))
         self.assertEqual(plan["deploy_deadline_s"], 90 * 60)  # the larger of the two models' deploy deadlines
-        self.assertTrue(catalog.gpus["G4"].high_mem)  # the manager asks for the high-memory shape
 
     def test_the_combined_runs_catalog_carries_its_deadline_and_launch_argument_into_the_plan(self) -> None:
         from tests.real import test_real_combined_gpu as combined

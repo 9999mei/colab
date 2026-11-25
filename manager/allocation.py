@@ -199,7 +199,8 @@ def run_allocation(
         if kind == NewErrorKind.too_many_412:
             return AllocationResult(ok=False, error=f"412 会话数达上限或临时限流：{output.strip()[-200:]}")
         if kind == NewErrorKind.rejected_400:
-            return AllocationResult(ok=False, error=f"400 后端拒绝所选 GPU：{output.strip()[-200:]}")
+            shape = "（以高内存规格申请，--high-mem；没有该规格资格的账号会被拒绝）" if high_mem else ""
+            return AllocationResult(ok=False, error=f"400 后端拒绝所选 GPU{shape}：{output.strip()[-200:]}")
         if kind == NewErrorKind.auth_error:
             return AllocationResult(
                 ok=False, auth_expired=True, error=f"授权失效：{output.strip()[-200:]}"

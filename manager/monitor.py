@@ -51,7 +51,7 @@ class Monitor:
         self._list_fn = list_fn
         self._probe_fn = probe_fn
         self._notify = notify_fn or (
-            lambda title, body: notify.send_notification(self._config.notify_bin, title, body)
+            lambda title, body: notify.send_notification(title, body)
         )
         self._async_release = async_release
 

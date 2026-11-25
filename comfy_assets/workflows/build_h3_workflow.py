@@ -1,7 +1,11 @@
 """Generate h3_auto_api.json, the unified MiniMax H3 API workflow (Decision #18).
 
-Router output indices come directly from `h3_router.OUTPUT_INDEX`, so links cannot drift.
-All 11 model filenames match `models.json`'s `minimax-h3` entry 1:1.
+- The router (H3AutoRouter) is the entry node: its inputs are every user parameter and their values
+  here are the node's own defaults (read from INPUT_TYPES, never repeated).
+- Router output indices come from `colab_routers.nodes_h3.OUTPUT_INDEX`, so links cannot drift.
+- Weight file names come from the `minimax-h3` catalog entry by role (catalog_weights.py).
+- Every node names its progress stage; `render()` is the exact file text, so the committed file
+  can be compared byte for byte.
 
 Usage:
     python3 comfy_assets/workflows/build_h3_workflow.py [out.json]
@@ -18,26 +22,26 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from comfy_assets.custom_nodes.h3_router import OUTPUT_INDEX  # noqa: E402
-from comfy_assets.custom_nodes.h3_router.router import (  # noqa: E402
+from comfy_assets.custom_nodes.colab_routers.h3 import (  # noqa: E402
     MAX_IMAGES,
     MAX_REF_AUDIOS,
     MAX_REF_VIDEOS,
 )
+from comfy_assets.custom_nodes.colab_routers.nodes_h3 import OUTPUT_INDEX, H3AutoRouter  # noqa: E402
+from comfy_assets.workflows.catalog_weights import weight_names  # noqa: E402
+from comfy_assets.workflows.workflow_format import mark_entry, set_stage  # noqa: E402
 
-MODELS: dict[str, str] = {
-    "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
-    "video_vae": "minimax_h3_video_vae_int8_convrot.safetensors",
-    "sol_vae": "minimax_h3_sol_vae_int8_convrot.safetensors",
-    "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
-    "unet_fl2va": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
-    "unet_ref2va": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
-    "lora_fl2va": "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
-    "lora_ref2va": "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
-    "controlnet": "minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors",
-    "depth": "depth_anything_3_mono_large.safetensors",
-    "upscaler": "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
-}
+MODEL_ID = "minimax-h3"
+WORKFLOW_PATH = Path(__file__).resolve().with_name("h3_auto_api.json")
+
+# Progress stages, in the order they run (shown on the 生成 page; uploads are a page-side stage).
+ST_MEDIA = "读取素材"
+ST_ENCODE = "编码提示词"
+ST_SAMPLE = "采样（第一遍）"
+ST_UPSCALE = "潜空间放大"
+ST_REFINE = "精修 3 步"
+ST_DECODE = "解码视频与音轨"
+ST_SAVE = "封装 MP4"
 
 # Second-pass 3-step schedule after 3D latent upscale.
 UPSCALE_SIGMAS = "0.9035, 0.6316, 0.3158, 0.0000"
@@ -47,55 +51,44 @@ def R(name: str) -> list[Any]:
     return ["router", OUTPUT_INDEX[name]]
 
 
+def router_defaults() -> dict[str, Any]:
+    """The entry node's inputs at their defaults, from the node definition itself."""
+    return {name: spec[1]["default"] for name, spec in H3AutoRouter.INPUT_TYPES()["required"].items()}
+
+
 def build() -> dict[str, Any]:
     wf: dict[str, Any] = {}
+    weights = weight_names(MODEL_ID)
+    stage = ST_MEDIA
 
     def node(nid: str, cls: str, title: str, **inputs: Any) -> None:
-        wf[nid] = {"class_type": cls, "_meta": {"title": title}, "inputs": inputs}
+        wf[nid] = set_stage({"class_type": cls, "_meta": {"title": title}, "inputs": inputs}, stage)
 
-    node(
-        "router",
-        "H3AutoRouter",
-        "H3 Auto Router (API 参数都在这里)",
-        prompt="",
-        mode="auto",
-        images="",
-        ref_videos="",
-        ref_audios="",
-        control_video="",
-        control_type="depth",
-        seconds=0.0,
-        aspect_ratio="auto",
-        megapixels=1.04,
-        upscale=1.0,
-        turbo=True,
-        sparse_attn=True,
-        fast_decode=True,
-        steps=0,
-        shift=0.0,
-        seed=-1,
-    )
+    node("router", "H3AutoRouter", "H3 自动路由（入口：所有参数都在这里）", **router_defaults())
+    mark_entry(wf["router"])
+    stage = ST_ENCODE
 
     # Shared loaders (sol_vae is lazy-gated exclusively into final VAEDecode).
     node(
         "clip",
         "CLIPLoader",
         "Text Encoder (Qwen3-VL 32B)",
-        clip_name=MODELS["text_encoder"],
+        clip_name=weights["text_encoder"],
         type="minimax",
         device="default",
     )
-    node("vae", "VAELoader", "Video VAE", vae_name=MODELS["video_vae"])
-    node("sol_vae", "VAELoader", "Sol-H3-VAE (Fast Decode)", vae_name=MODELS["sol_vae"])
-    node("audio_vae", "VAELoader", "Audio VAE", vae_name=MODELS["audio_vae"])
+    node("vae", "VAELoader", "Video VAE", vae_name=weights["video_vae"])
+    node("sol_vae", "VAELoader", "Sol-H3-VAE (Fast Decode)", vae_name=weights["sol_vae"])
+    node("audio_vae", "VAELoader", "Audio VAE", vae_name=weights["audio_vae"])
 
     # Two diffusion branches; lazy switch loads only the chosen branch.
+    stage = ST_SAMPLE
     for b in ("fl2va", "ref2va"):
         node(
             "unet_" + b,
             "UNETLoader",
             "Diffusion " + b.upper(),
-            unet_name=MODELS["unet_" + b],
+            unet_name=weights["unet_" + b],
             weight_dtype="default",
         )
         node(
@@ -103,7 +96,7 @@ def build() -> dict[str, Any]:
             "LoraLoaderModelOnly",
             "Turbo LoRA " + b.upper(),
             model=["unet_" + b, 0],
-            lora_name=MODELS["lora_" + b],
+            lora_name=weights["lora_" + b],
             strength_model=R("lora_strength"),
         )
     node(
@@ -155,7 +148,7 @@ def build() -> dict[str, Any]:
         "da3_model",
         "LoadDA3Model",
         "Depth Anything 3",
-        model_name=MODELS["depth"],
+        model_name=weights["depth"],
         weight_dtype="default",
     )
     node(
@@ -184,7 +177,7 @@ def build() -> dict[str, Any]:
         on_true=["da3_render", 0],
         on_false=R("control_video"),
     )
-    node("cn_patch", "ModelPatchLoader", "Fun ControlNet Union 2.0", name=MODELS["controlnet"])
+    node("cn_patch", "ModelPatchLoader", "Fun ControlNet Union 2.0", name=weights["controlnet"])
     node(
         "cn_apply",
         "MiniMaxH3FunControlNetApply",
@@ -192,7 +185,7 @@ def build() -> dict[str, Any]:
         model=["model_sparse", 0],
         model_patch=["cn_patch", 0],
         vae=["vae", 0],
-        strength=1.0,
+        strength=R("control_strength"),
         start_percent=0.0,
         end_percent=1.0,
         control_video=["ctrl_video", 0],
@@ -207,6 +200,7 @@ def build() -> dict[str, Any]:
     )
 
     # Conditioning: FL2VA (t2v / i2v / flf2v) or Ref2VA (r2v). Encoding stays on standard Video VAE.
+    stage = ST_ENCODE
     common = dict(
         clip=["clip", 0],
         vae=["vae", 0],
@@ -235,7 +229,7 @@ def build() -> dict[str, Any]:
         "MiniMaxH3ReferenceToVideo",
         "Reference to Video",
         audio_vae=["audio_vae", 0],
-        ref_image_size="match",
+        ref_image_size=R("ref_image_size"),
         **common,
         **refs,
     )
@@ -257,6 +251,7 @@ def build() -> dict[str, Any]:
     )
 
     # Pass-1 sampling: turbo -> euler (8 steps), full -> res_multistep (20 steps).
+    stage = ST_SAMPLE
     node("noise", "RandomNoise", "Noise", noise_seed=R("seed"))
     node("sampler_turbo", "KSamplerSelect", "Sampler (Turbo: euler)", sampler_name="euler")
     node("sampler_full", "KSamplerSelect", "Sampler (Full: res_multistep)", sampler_name="res_multistep")
@@ -296,11 +291,12 @@ def build() -> dict[str, Any]:
     )
 
     # Optional second pass: 3D latent 2x upscale, refine 3 steps with frozen pass-1 audio.
+    stage = ST_UPSCALE
     node(
         "upscale_model",
         "LatentUpscaleModelLoader",
         "H3 Latent Upscaler (3D conv)",
-        model_name=MODELS["upscaler"],
+        model_name=weights["upscaler"],
     )
     node(
         "upscale",
@@ -311,6 +307,7 @@ def build() -> dict[str, Any]:
         width=R("up_width"),
         height=R("up_height"),
     )
+    stage = ST_REFINE
     node(
         "i2v_up",
         "MiniMaxH3ImageToVideo",
@@ -377,6 +374,7 @@ def build() -> dict[str, Any]:
     )
 
     # Decode video (lazy Sol-H3-VAE vs standard Video VAE) + audio, save MP4 (H.264).
+    stage = ST_DECODE
     node(
         "decode_vae",
         "ComfySwitchNode",
@@ -387,6 +385,7 @@ def build() -> dict[str, Any]:
     )
     node("decode", "VAEDecode", "Decode Video", samples=["final_latent", 0], vae=["decode_vae", 0])
     node("decode_audio", "VAEDecodeAudio", "Decode Audio", samples=["final_latent", 0], vae=["audio_vae", 0])
+    stage = ST_SAVE
     node("video", "CreateVideo", "Create Video", images=["decode", 0], audio=["decode_audio", 0], fps=24.0)
     node(
         "save",
@@ -400,10 +399,15 @@ def build() -> dict[str, Any]:
     return wf
 
 
+def render() -> str:
+    """The exact text of h3_auto_api.json."""
+    return json.dumps(build(), ensure_ascii=False, indent=1) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    out = Path(args[0]) if args else Path(__file__).resolve().with_name("h3_auto_api.json")
-    out.write_text(json.dumps(build(), ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    out = Path(args[0]) if args else WORKFLOW_PATH
+    out.write_text(render(), encoding="utf-8")
     print("wrote", out)
     return 0
 

@@ -1,16 +1,26 @@
-"""Contract consistency tests across StateView UI fixtures and agent.protocol (2 tests)."""
+"""Contract consistency of the UI fixtures (state, catalog editing, 生成) and agent.protocol, and the
+fixture server's catalog / 生成 endpoints the page is checked against."""
 
 from __future__ import annotations
 
+import http.client
 import json
+import socket
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 from agent import protocol
 from agent.status import StatusStore
 from manager import vm
 from manager.contract import (
+    CatalogCheckView,
+    CatalogModelDetailView,
+    CatalogOptionsView,
+    ErrorResponse,
+    GenerateJobsView,
+    GenerateSubmitView,
     IdleView,
     InstanceState,
     MachineAlert,
@@ -20,13 +30,106 @@ from manager.contract import (
     StateView,
     StepState,
     TodoKind,
+    WorkflowSchemaView,
 )
+from scripts.gate.ui_shots import _FixtureServer
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 STATES_DIR = PROJECT_ROOT / "tests" / "fixtures" / "states"
 
 
+FIXTURE_MODELS = {
+    "options": CatalogOptionsView, "model_": CatalogModelDetailView, "check_": CatalogCheckView,
+    "error_": ErrorResponse, "schema_": WorkflowSchemaView, "jobs_": GenerateJobsView, "submit": GenerateSubmitView,
+}
+
+
 class TestContractFixtures(unittest.TestCase):
+    def test_catalog_and_generate_fixtures_validate_against_the_contract(self) -> None:
+        checked = 0
+        for folder in ("catalog", "generate"):
+            for path in sorted((PROJECT_ROOT / "tests" / "fixtures" / folder).glob("*.json")):
+                model = next((m for prefix, m in FIXTURE_MODELS.items() if path.stem.startswith(prefix)), None)
+                if model is None:
+                    continue  # upload / ws_*: the instance's own shapes, passed through unchanged
+                with self.subTest(fixture=f"{folder}/{path.name}"):
+                    model.model_validate_json(path.read_text(encoding="utf-8"))
+                    checked += 1
+        self.assertGreaterEqual(checked, 18)
+
+    def test_fixture_server_catalog_and_generate_endpoints(self) -> None:
+        states = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in STATES_DIR.glob("*.json")}
+        srv = _FixtureServer(PROJECT_ROOT / "manager" / "web", states)  # the screenshot tool's own server
+        srv.current_name = "gen_reasons"
+        port = srv.start()
+
+        def call(method: str, path: str, body: Any = None, headers: dict[str, str] | None = None) -> tuple[int, Any]:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                raw = json.dumps(body).encode() if body is not None else None
+                conn.request(method, path, body=raw, headers={"Content-Type": "application/json", **(headers or {})})
+                resp = conn.getresponse()
+                data = resp.read()
+                return resp.status, json.loads(data) if data and "json" in (resp.getheader("Content-Type") or "") else data
+            finally:
+                conn.close()
+
+        try:
+            fp = states["gen_reasons"]["catalog"]["fingerprint"]
+            self.assertEqual(call("GET", "/api/catalog/options")[0], 200)
+            self.assertEqual(call("GET", "/api/catalog/models/minimax-h3")[0], 200)
+            self.assertEqual(call("GET", "/api/catalog/models/nope")[0], 404)
+            good = {"name": "x", "comfyui": {"files": [{"repo": "r", "path": "p", "folder": "vae"}]}}
+            st, check = call("POST", "/api/catalog/check", {"draft": good, "editing_id": None})
+            self.assertEqual((st, check["ok"], check["fingerprint"]), (200, True, fp))
+            self.assertFalse(call("POST", "/api/catalog/check", {"draft": {"name": ""}})[1]["ok"])
+            self.assertEqual(call("POST", "/api/catalog/models", {"draft": good, "fingerprint": "stale"})[0], 409)
+            self.assertEqual(call("POST", "/api/catalog/models", {"draft": {}, "fingerprint": fp})[0], 422)
+            self.assertEqual(call("POST", "/api/catalog/models", {"draft": good, "fingerprint": fp})[0], 201)
+            self.assertEqual(call("PUT", "/api/catalog/models/qwen3-8b-fp8", {"draft": good, "fingerprint": fp})[1]["error"]["code"], "model_in_use")
+            self.assertEqual(call("DELETE", "/api/catalog/models/minimax-h3", {"fingerprint": fp})[0], 200)
+
+            st, err = call("GET", "/api/generate/p-img-m1/qwen-image-2.1-uc/schema")
+            self.assertEqual((st, err["error"]["message"]), (409, "由旧版本部署，重新部署后可用"))
+            srv.current_name = "gen_ready"
+            base = "/api/generate/p-img-m1/qwen-image-2.1-uc"
+            st, schema = call("GET", base + "/schema")
+            self.assertEqual((st, schema["entry_class"]), (200, "QwenImageRouter"))
+            self.assertEqual(call("POST", base + "/jobs", {"client_id": "t1", "params": {"steps": 120}})[0], 422)
+            self.assertEqual(call("GET", base + "/jobs")[1]["jobs"][0]["id"], "job-4")
+            self.assertEqual(call("POST", base + "/upload", None)[0], 403)
+            st, png = call("GET", base + "/media?filename=a.png&type=output")
+            self.assertTrue(png.startswith(b"\x89PNG"))
+
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as ws:
+                ws.sendall(
+                    (f"GET {base}/ws?clientId=t1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n"
+                     "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                     "Sec-WebSocket-Version: 13\r\n\r\n").encode()
+                )
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    head += ws.recv(1)
+                self.assertIn(b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", head)
+                self.assertEqual(call("POST", base + "/jobs", {"client_id": "t1", "params": {"steps": 0}})[1]["prompt_id"], "6a1f0c2e-fixture")
+
+                def own() -> dict[str, Any]:
+                    return next(j for j in call("GET", base + "/jobs")[1]["jobs"] if j["id"] == "6a1f0c2e-fixture")
+
+                self.assertEqual(own()["status"], "pending")  # listed right after the submit
+                self.assertEqual(call("POST", "/__fixture/ws", {"client_id": "t1", "count": 2})[1], {"sent": 2})
+                first = _read_ws_text(ws)
+                self.assertEqual(json.loads(first)["type"], "status")
+                self.assertEqual(json.loads(_read_ws_text(ws))["type"], "execution_start")
+                self.assertEqual(own()["status"], "in_progress")
+                self.assertEqual(call("POST", "/__fixture/ws", {"client_id": "t1", "count": None})[1], {"sent": 23})
+                done = own()
+                self.assertEqual(done["status"], "completed")
+                self.assertTrue(done["media"]["url"].startswith(base + "/media?"))
+                self.assertEqual(call("GET", "/api/generate/p-vid-m1/minimax-h3/jobs")[1]["jobs"][0]["id"], "job-4")  # per instance
+        finally:
+            srv.stop()
+
     def test_all_ui_state_fixtures_validate_against_state_view_and_cover_contract_enums(
         self,
     ) -> None:
@@ -208,6 +311,7 @@ class TestContractFixtures(unittest.TestCase):
 
         mv = MachineView(
             id="adhoc-m1-abcd",
+            label="机器 1 · G4 · a***",
             preset_id=None,
             preset_name="临时测试",
             index=0,
@@ -219,6 +323,23 @@ class TestContractFixtures(unittest.TestCase):
         )
         self.assertIsNone(mv.preset_id)
         self.assertEqual(mv.ended_at, 1_700_000_123.0)
+
+
+
+def _read_ws_text(sock: socket.socket) -> str:
+    """One unmasked server text frame."""
+    def read(n: int) -> bytes:
+        out = b""
+        while len(out) < n:
+            out += sock.recv(n - len(out))
+        return out
+
+    _op, length = read(2)
+    if length == 126:
+        length = int.from_bytes(read(2), "big")
+    elif length == 127:
+        length = int.from_bytes(read(8), "big")
+    return read(length).decode("utf-8")
 
 
 if __name__ == "__main__":

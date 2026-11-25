@@ -1,0 +1,37 @@
+{
+  "jobs": [
+    {
+      "id": "6a1f0c2e-fixture",
+      "status": "in_progress",
+      "ahead": 0,
+      "create_time": 1795420795.0,
+      "start_time": 1795420797.0,
+      "end_time": null,
+      "error": null,
+      "media": null
+    },
+    {
+      "id": "job-2",
+      "status": "failed",
+      "ahead": null,
+      "create_time": 1795419900.0,
+      "start_time": 1795419905.0,
+      "end_time": 1795419940.0,
+      "error": "CUDA out of memory. Tried to allocate 2.00 GiB",
+      "media": null
+    },
+    {
+      "id": "job-1",
+      "status": "completed",
+      "ahead": null,
+      "create_time": 1795419500.0,
+      "start_time": 1795419510.0,
+      "end_time": 1795419600.0,
+      "error": null,
+      "media": {
+        "url": "/api/generate/p-img-m1/qwen-image-2.1-uc/media?filename=QwenImage%2Ft2i_00001_.png&subfolder=&type=output",
+        "kind": "image"
+      }
+    }
+  ]
+}

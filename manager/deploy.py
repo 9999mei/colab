@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from manager import allocation, colab_cmd, colab_lib, deploy_models, placement, release, vm
-from manager.accounts import AccountManager, mask_email
+from manager.accounts import AccountManager
 from manager.catalog import CatalogStore
 from manager.colab_lib import AuthExpiredError, CcuSnapshot, ServerAssignment
 from manager.config import Config
 from manager.contract import (
     AllocatingView,
     ApiError,
+    AuthStatus,
     ErrorCode,
     IdleMinutes,
     InstanceState,
@@ -63,6 +65,12 @@ from manager.store import JsonStore
 from manager.vm import VmProtocolError, VmStatus
 
 HEARTBEAT_STALE_S = 90.0
+T = TypeVar("T")
+
+
+def unbuildable_plan_message(exc: Exception) -> str:
+    """The failure of a deployment whose stored plan names bundled assets that no longer exist."""
+    return f"该部署由旧版本发起，内置节点已变更，请重新部署（{exc}）"
 
 
 class DeployManager:
@@ -106,6 +114,7 @@ class DeployManager:
         self._verify_comfyui_identity = verify_comfyui_identity_fn
         self._notify = on_notify or (lambda _t, _b: None)
         self._spawn_workers = spawn_workers
+        self._on_routes_published: Callable[[RoutesSnapshot], None] = lambda _snap: None
 
         self._lock = threading.RLock()
         self._machines: dict[str, MachineRecord] = {}
@@ -133,7 +142,7 @@ class DeployManager:
         self._store.update(lambda d: d.__setitem__("machines", snapshot))
 
     def _machine_label(self, rec: MachineRecord) -> str:
-        return f"机器 {rec.index + 1} · {rec.gpu} · {mask_email(rec.account).split('@', 1)[0]}"
+        return deploy_models.machine_label(rec.index, rec.gpu, rec.account)
 
     def _republish_routes(self) -> RoutesSnapshot:
         with self._lock:
@@ -160,12 +169,19 @@ class DeployManager:
                 )
                 for m in self._machines.values()
             ]
-        snap = build_routes_snapshot(inputs, self._catalog_store.last_good)
-        self._routes = snap
+            snap = build_routes_snapshot(inputs, self._catalog_store.last_good)
+            # Published and observed under the lock, so listeners follow publications in order.
+            self._routes = snap
+            self._on_routes_published(snap)
         return snap
 
     def refresh_routes(self) -> RoutesSnapshot:
         return self._republish_routes()
+
+    def observe_routes(self, observer: Callable[[RoutesSnapshot], None]) -> None:
+        """The one observer of route publication (the app's listeners); called under the lock."""
+        with self._lock:
+            self._on_routes_published = observer
 
     def routes(self) -> RoutesSnapshot:
         """Read-only immutable route snapshot for gateway and StateView."""
@@ -194,6 +210,27 @@ class DeployManager:
                 )
                 self._logbooks[machine_id] = book
         book.append(src, tag, text)
+
+    def _models_in_use_locked(self) -> dict[str, list[str]]:
+        used: dict[str, list[str]] = {}
+        for m in self._machines.values():
+            if m.phase in TERMINAL_PHASES:
+                continue
+            for inst in m.instances:
+                used.setdefault(inst.entry_id, []).append(self._machine_label(m))
+        return used
+
+    def models_in_use(self) -> dict[str, list[str]]:
+        """Model id -> labels of the machines that have not ended and run it."""
+        with self._lock:
+            return self._models_in_use_locked()
+
+    def run_catalog_write(self, fn: Callable[[dict[str, list[str]]], T]) -> T:
+        """Run a catalog write under the lock a deployment launch takes, so a launch and a save cannot
+        pass each other; `fn` receives the models in use. The state poll and gateway logging take
+        this lock too, so `fn` must not do anything slow (no network)."""
+        with self._lock:
+            return fn(self._models_in_use_locked())
 
     def list_records(self) -> list[MachineRecord]:
         with self._lock:
@@ -665,6 +702,13 @@ class DeployManager:
             rec = self.get_record(machine_id)
             if not rec.endpoint or not rec.plan:
                 return
+            # Built first, from the stored plan, before anything is opened or uploaded: a plan stored
+            # before an upgrade can name bundled assets that no longer exist.
+            try:
+                extra_files = vm.collect_comfy_bundle_files(self._config.project_root, rec.plan)
+            except (ValueError, FileNotFoundError) as exc:
+                self._fail_unbuildable_plan(machine_id, exc)
+                return
             target = self.ssh_target_for(rec)
             proof = PrecheckProof(
                 local_record_exists=True,
@@ -676,7 +720,6 @@ class DeployManager:
             try:
                 with connect_lock:
                     self._ssh.open_master(target, proof)
-                extra_files = vm.collect_comfy_bundle_files(self._config.project_root, rec.plan)
                 vm.upload_bundle(
                     self._ssh,
                     target,
@@ -684,6 +727,7 @@ class DeployManager:
                     rec.plan,
                     extra_files=extra_files or None,
                 )
+                self._record_workflow_hashes(machine_id, extra_files)
                 exec_log = self._config.logs_dir / f"{rec.id}.exec.log"
                 proc = colab_cmd.start_exec(
                     self._config.colab_bin,
@@ -712,6 +756,39 @@ class DeployManager:
         finally:
             with self._lock:
                 self._bootstrapping.discard(machine_id)
+
+    def _record_workflow_hashes(self, machine_id: str, extra_files: dict[str, bytes]) -> None:
+        """The sha256 of each workflow just uploaded, from the bundle's manifest; a bundle without one
+        (no bundled assets) records {}, which marks the machine as deployed by this version."""
+        raw = extra_files.get(vm.COMFY_MANIFEST_ARCNAME)
+        hashes = dict(json.loads(raw.decode("utf-8"))["workflows"]) if raw is not None else {}
+        with self._lock:
+            m = self._machines.get(machine_id)
+            if m is not None and m.phase not in TERMINAL_PHASES:
+                m.workflow_sha256 = hashes
+                self._persist_locked()
+
+    def _fail_unbuildable_plan(self, machine_id: str, exc: Exception) -> None:
+        """A deterministic failure decided before any upload: released at once through the stop path,
+        except with idle release 0, which means no automatic release of any kind (README)."""
+        self.append_log(machine_id, LogSource.local, "本机", f"无法从保存的部署计划打包内置节点与工作流：{exc}")
+        with self._lock:
+            m = self._machines.get(machine_id)
+            if m is None or m.phase in TERMINAL_PHASES:
+                return
+            m.failure = {
+                "message": unbuildable_plan_message(exc),
+                "deterministic": True,
+                "auto_release_at": None,
+            }
+            if m.idle_minutes == 0:
+                m.phase = MachinePhase.failed
+                self._persist_locked()
+                self._republish_routes()
+                return
+            self._persist_locked()
+        # The release makes network calls, so it runs only after the lock is left.
+        self.stop_machine(machine_id, reason="deterministic_failure", async_run=False)
 
     def _ensure_forwards(self, machine_id: str) -> None:
         rec = self.get_record(machine_id)
@@ -1274,5 +1351,7 @@ class DeployManager:
                 f"清理冒烟产物失败（已忽略）：{exc}",
             )
 
-    def build_machine_views(self) -> list[MachineView]:
-        return deploy_models.build_machine_views(self.list_records())
+    def build_machine_views(self, extras_fn: deploy_models.InstanceExtras) -> list[MachineView]:
+        return deploy_models.build_machine_views(
+            self.list_records(), label_fn=self._machine_label, extras_fn=extras_fn
+        )

@@ -98,8 +98,7 @@ def make_test_config(tmp_dir: Path, *, project_root: Path | None = None) -> Conf
         cache_dir=tmp_dir / "cache",
         colab_bin=fake_bin / "fake-colab",
         ssh_bin=fake_bin / "fake-ssh",
-        ss_bin=fake_bin / "fake-ss",
-        notify_bin=fake_bin / "fake-notify",
+        lsof_bin=fake_bin / "fake-lsof",
         manager_port=18766,
         gateway_port=18000,
     )

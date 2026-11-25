@@ -1,0 +1,48 @@
+{
+  "runtimes": [
+    {
+      "name": "comfyui-cu130",
+      "repo": "https://github.com/Comfy-Org/ComfyUI.git",
+      "ref": "da8bd08e48deee74d9f6c3bc00aed365b00ec209",
+      "python": "3.14",
+      "torch_index": "https://download.pytorch.org/whl/cu130",
+      "torch_packages": [
+        "torch==2.14.1",
+        "torchvision==0.29.1",
+        "torchaudio==2.11.0"
+      ],
+      "extra_packages": [
+        "gguf==0.19.0",
+        "huggingface_hub[hf_xet]"
+      ],
+      "used_by": [
+        "qwen-image-2.1-uc",
+        "minimax-h3"
+      ]
+    }
+  ],
+  "custom_nodes": [
+    "colab_routers"
+  ],
+  "workflows": [
+    {
+      "name": "h3_auto_api.json",
+      "entry_class": "H3AutoRouter"
+    },
+    {
+      "name": "qwen_image_auto_api.json",
+      "entry_class": "QwenImageRouter"
+    }
+  ],
+  "target_folders": [
+    "clip",
+    "diffusion_models",
+    "geometry_estimation",
+    "latent_upscale_models",
+    "loras",
+    "model_patches",
+    "text_encoders",
+    "unet",
+    "vae"
+  ]
+}

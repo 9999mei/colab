@@ -101,6 +101,7 @@ class TestApiTestImage(unittest.TestCase):
                 n = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(n).decode("utf-8"))
                 seen_graph["prompt"] = body["prompt"]
+                seen_graph["extra_data"] = body.get("extra_data")
                 resp = json.dumps({"prompt_id": "job-42"}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(resp)))
@@ -153,6 +154,7 @@ class TestApiTestImage(unittest.TestCase):
             self.assertGreaterEqual(res.elapsed_s, 0.0)
             self.assertEqual(seen_auth, ["Bearer sk-test-key"] * 4)
             self.assertEqual(seen_graph["prompt"]["3"]["inputs"]["filename_prefix"], "consolesmoke_deadbeef")
+            self.assertEqual(seen_graph["extra_data"], {"extra_pnginfo": {"workflow": {"id": "consolesmoke_deadbeef"}}})
         finally:
             httpd.shutdown()
             httpd.server_close()

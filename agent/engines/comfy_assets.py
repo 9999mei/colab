@@ -21,7 +21,6 @@ from agent.plan import InstancePlan
 from agent.protocol import _validate_path_token
 
 MANIFEST_REL_PATH = Path("comfy_assets") / ".manifest.json"
-SMOKE_PREFIXES: tuple[str, ...] = ("consolesmoke_", "agentsmoke_")
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _BACKEND_LINE_RE = re.compile(r"Found comfy_kitchen backend (\w+):\s*(\{[^\r\n]*\})")
@@ -55,56 +54,6 @@ def argv_has_flag_value(argv: list[str], flag: str, expected: str) -> bool:
         if token == f"{prefix}{expected}":
             return True
     return False
-
-
-def is_smoke_job(job: dict[str, Any]) -> bool:
-    """Return True when a ComfyUI /api/jobs record belongs to consolesmoke_ or agentsmoke_."""
-    preview = job.get("preview_output")
-    if isinstance(preview, dict):
-        fname = preview.get("filename")
-        if isinstance(fname, str) and fname.startswith(SMOKE_PREFIXES):
-            return True
-    outputs = job.get("outputs")
-    if isinstance(outputs, dict):
-        for node_out in outputs.values():
-            if not isinstance(node_out, dict):
-                continue
-            for items in node_out.values():
-                if not isinstance(items, list):
-                    continue
-                for item in items:
-                    if isinstance(item, dict):
-                        fname = item.get("filename")
-                        if isinstance(fname, str) and fname.startswith(SMOKE_PREFIXES):
-                            return True
-    return False
-
-
-def extract_first_media_output(job: dict[str, Any]) -> dict[str, str] | None:
-    """Extract first saved image/video output descriptor from a ComfyUI job payload."""
-    preview = job.get("preview_output")
-    if isinstance(preview, dict) and isinstance(preview.get("filename"), str):
-        return {
-            "filename": str(preview["filename"]),
-            "subfolder": str(preview.get("subfolder") or ""),
-            "type": str(preview.get("type") or "output"),
-        }
-    outputs = job.get("outputs")
-    if isinstance(outputs, dict):
-        for node_out in outputs.values():
-            if not isinstance(node_out, dict):
-                continue
-            for key in ("images", "videos", "gifs"):
-                items = node_out.get(key)
-                if isinstance(items, list):
-                    for item in items:
-                        if isinstance(item, dict) and isinstance(item.get("filename"), str):
-                            return {
-                                "filename": str(item["filename"]),
-                                "subfolder": str(item.get("subfolder") or ""),
-                                "type": str(item.get("type") or "output"),
-                            }
-    return None
 
 
 def is_valid_mp4_bytes(data: bytes) -> bool:

@@ -1,0 +1,422 @@
+{
+  "workflow": "h3_auto_api.json",
+  "entry_node": "router",
+  "entry_class": "H3AutoRouter",
+  "params": [
+    {
+      "name": "prompt",
+      "label": "提示词",
+      "type": "string",
+      "default": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": true,
+      "tooltip": "可以用 <Picture 1> 指代第 1 张图",
+      "advanced": false,
+      "options": null,
+      "media": null
+    },
+    {
+      "name": "mode",
+      "label": "模式",
+      "type": "enum",
+      "default": "auto",
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "自动：有参考或 ≥3 张图 → 参考生视频；2 张 → 首尾帧；1 张 → 图生视频；没有图 → 文生视频",
+      "advanced": false,
+      "options": [
+        {
+          "value": "auto",
+          "label": "自动"
+        },
+        {
+          "value": "t2v",
+          "label": "文生视频"
+        },
+        {
+          "value": "i2v",
+          "label": "图生视频"
+        },
+        {
+          "value": "flf2v",
+          "label": "首尾帧"
+        },
+        {
+          "value": "r2v",
+          "label": "参考生视频"
+        }
+      ],
+      "media": null
+    },
+    {
+      "name": "images",
+      "label": "图片",
+      "type": "media",
+      "default": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "图生视频：首帧；首尾帧：首帧 + 尾帧；参考生视频：最多 9 张参考图",
+      "advanced": false,
+      "options": null,
+      "media": {
+        "kind": "image",
+        "max": 9
+      }
+    },
+    {
+      "name": "ref_videos",
+      "label": "参考视频",
+      "type": "media",
+      "default": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "参考生视频：最多 3 段，同时使用它们的音轨",
+      "advanced": true,
+      "options": null,
+      "media": {
+        "kind": "video",
+        "max": 3
+      }
+    },
+    {
+      "name": "ref_audios",
+      "label": "参考音频",
+      "type": "media",
+      "default": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "参考生视频：最多 3 段音频",
+      "advanced": true,
+      "options": null,
+      "media": {
+        "kind": "audio",
+        "max": 3
+      }
+    },
+    {
+      "name": "control_video",
+      "label": "控制视频",
+      "type": "media",
+      "default": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "可选的结构 / 运动视频，例如白模渲染",
+      "advanced": true,
+      "options": null,
+      "media": {
+        "kind": "video",
+        "max": 1
+      }
+    },
+    {
+      "name": "control_type",
+      "label": "控制方式",
+      "type": "enum",
+      "default": "depth",
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "深度：对控制视频跑 Depth Anything 3；灰度：灰度视频；边缘：分块边缘；原样：已预先算好的控制通道",
+      "advanced": true,
+      "options": [
+        {
+          "value": "depth",
+          "label": "深度"
+        },
+        {
+          "value": "gray",
+          "label": "灰度"
+        },
+        {
+          "value": "canny",
+          "label": "边缘"
+        },
+        {
+          "value": "raw",
+          "label": "原样"
+        }
+      ],
+      "media": null
+    },
+    {
+      "name": "control_strength",
+      "label": "控制强度",
+      "type": "float",
+      "default": 1.0,
+      "min": 0.0,
+      "max": 10.0,
+      "step": 0.01,
+      "multiline": false,
+      "tooltip": "控制视频的作用强度，0 = 不使用控制",
+      "advanced": true,
+      "options": null,
+      "media": null
+    },
+    {
+      "name": "seconds",
+      "label": "时长（秒）",
+      "type": "float",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 15.0,
+      "step": 0.5,
+      "multiline": false,
+      "tooltip": "0 = 自动（有控制视频按它的长度，否则 5 秒），取整到 5–15 秒",
+      "advanced": false,
+      "options": null,
+      "media": null
+    },
+    {
+      "name": "aspect_ratio",
+      "label": "画幅",
+      "type": "enum",
+      "default": "auto",
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "自动：按首帧或控制视频比例，否则 16:9",
+      "advanced": false,
+      "options": [
+        {
+          "value": "auto",
+          "label": "自动"
+        },
+        {
+          "value": "16:9",
+          "label": "16:9"
+        },
+        {
+          "value": "9:16",
+          "label": "9:16"
+        },
+        {
+          "value": "1:1",
+          "label": "1:1"
+        },
+        {
+          "value": "4:3",
+          "label": "4:3"
+        },
+        {
+          "value": "3:4",
+          "label": "3:4"
+        },
+        {
+          "value": "21:9",
+          "label": "21:9"
+        }
+      ],
+      "media": null
+    },
+    {
+      "name": "ref_image_size",
+      "label": "参考图尺寸",
+      "type": "enum",
+      "default": "match",
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "参考生视频：匹配画面 = 按生成画面面积缩小参考图；最大 = 2048 短边，人物还原最好但可能慢几倍",
+      "advanced": true,
+      "options": [
+        {
+          "value": "match",
+          "label": "匹配画面"
+        },
+        {
+          "value": "max",
+          "label": "最大（2048 短边）"
+        }
+      ],
+      "media": null
+    },
+    {
+      "name": "megapixels",
+      "label": "画面像素（百万）",
+      "type": "float",
+      "default": 1.04,
+      "min": 0.25,
+      "max": 1.04,
+      "step": 0.01,
+      "multiline": false,
+      "tooltip": "1.04 = 原生 768p；调低出草稿更快",
+      "advanced": true,
+      "options": null,
+      "media": null
+    },
+    {
+      "name": "upscale",
+      "label": "放大倍数",
+      "type": "float",
+      "default": 1.0,
+      "min": 1.0,
+      "max": 2.0,
+      "step": 0.25,
+      "multiline": false,
+      "tooltip": "1 = 关闭；大于 1 先小尺寸生成再 3D 潜空间放大并保留音轨（16:9 下 2× 为 1920×1088）",
+      "advanced": true,
+      "options": null,
+      "media": null
+    },
+    {
+      "name": "turbo",
+      "label": "Turbo 8 步",
+      "type": "bool",
+      "default": true,
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "LightX2V 8 步 768p Turbo LoRA；关闭则用完整 20 步",
+      "advanced": true,
+      "options": null,
+      "media": null
+    },
+    {
+      "name": "sparse_attn",
+      "label": "稀疏注意力",
+      "type": "bool",
+      "default": true,
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "ComfyUI 原生 BlockSparseAttention（sol-attn）",
+      "advanced": true,
+      "options": null,
+      "media": null
+    },
+    {
+      "name": "fast_decode",
+      "label": "快速解码",
+      "type": "bool",
+      "default": true,
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "只在最终解码用 Sol-H3-VAE；编码仍用标准视频 VAE",
+      "advanced": true,
+      "options": null,
+      "media": null
+    },
+    {
+      "name": "steps",
+      "label": "步数",
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "max": 100,
+      "step": null,
+      "multiline": false,
+      "tooltip": "0 = 按分支与 Turbo 自动",
+      "advanced": true,
+      "options": null,
+      "media": null
+    },
+    {
+      "name": "shift",
+      "label": "Shift",
+      "type": "float",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 100.0,
+      "step": 0.1,
+      "multiline": false,
+      "tooltip": "视频 sigma shift，0 = 自动",
+      "advanced": true,
+      "options": null,
+      "media": null
+    },
+    {
+      "name": "seed",
+      "label": "种子",
+      "type": "int",
+      "default": -1,
+      "min": -1,
+      "max": 9007199254740992,
+      "step": null,
+      "multiline": false,
+      "tooltip": "-1 = 每次随机",
+      "advanced": true,
+      "options": null,
+      "media": null
+    }
+  ],
+  "stages": [
+    "读取素材",
+    "编码提示词",
+    "采样（第一遍）",
+    "潜空间放大",
+    "精修 3 步",
+    "解码视频与音轨",
+    "封装 MP4"
+  ],
+  "node_stages": {
+    "router": 0,
+    "clip": 1,
+    "vae": 1,
+    "sol_vae": 1,
+    "audio_vae": 1,
+    "unet_fl2va": 2,
+    "lora_fl2va": 2,
+    "unet_ref2va": 2,
+    "lora_ref2va": 2,
+    "model_switch": 2,
+    "shift": 2,
+    "sparse_attn": 2,
+    "model_sparse": 2,
+    "da3_model": 2,
+    "da3": 2,
+    "da3_render": 2,
+    "ctrl_video": 2,
+    "cn_patch": 2,
+    "cn_apply": 2,
+    "model_final": 2,
+    "i2v": 1,
+    "r2v": 1,
+    "cond": 1,
+    "latent": 1,
+    "noise": 2,
+    "sampler_turbo": 2,
+    "sampler_full": 2,
+    "sampler": 2,
+    "scheduler": 2,
+    "guider": 2,
+    "sample": 2,
+    "upscale_model": 3,
+    "upscale": 3,
+    "i2v_up": 4,
+    "cond_up": 4,
+    "guider_up": 4,
+    "sampler_up": 4,
+    "sigmas_up": 4,
+    "up_split": 4,
+    "keep_mask": 4,
+    "audio_keep": 4,
+    "up_latent": 4,
+    "sample_up": 4,
+    "final_latent": 4,
+    "decode_vae": 5,
+    "decode": 5,
+    "decode_audio": 5,
+    "video": 6,
+    "save": 6
+  },
+  "max_upload_bytes": 536870912
+}

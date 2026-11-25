@@ -82,6 +82,28 @@ class RoutesSnapshot:
         return self.targets_by_key.get((kind, served_name))
 
 
+_ROUTE_STATE_TEXT: dict[RouteState, str] = {
+    RouteState.available: "已就绪但转发未建立",
+    RouteState.available_unknown: "状态未知",
+    RouteState.allocating: "申请机器中",
+    RouteState.deploying: "部署中",
+    RouteState.reconnecting: "SSH 重连中",
+    RouteState.failed: "已失败",
+    RouteState.releasing: "释放中",
+    RouteState.release_failed: "释放失败",
+    RouteState.not_running: "未运行",
+}
+
+
+def not_ready_text(state: RouteState) -> str:
+    return f"实例当前{_ROUTE_STATE_TEXT[state]}，暂不可用"
+
+
+def not_ready_reason(target: RouteTarget | None) -> str:
+    """The one text for an instance that is not forwardable (生成 and the native interface)."""
+    return not_ready_text(target.state if target is not None else RouteState.not_running)
+
+
 def derive_route_state(
     phase: MachinePhase,
     alert: MachineAlert | None,

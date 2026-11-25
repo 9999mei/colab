@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,6 +37,17 @@ def _resolve_bin(name: str, fallback: str | None = None) -> Path | None:
     return None
 
 
+def locate_colab_bin(project_root: Path) -> Path:
+    """Ask scripts/colab_env.sh, the one place that decides where the colab CLI is."""
+    script = project_root / "scripts" / "colab_env.sh"
+    proc = subprocess.run(
+        ["bash", str(script), "colab-bin"], capture_output=True, text=True, timeout=30, check=False
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError((proc.stderr or proc.stdout).strip() or f"{script} 未返回 colab 路径")
+    return Path(proc.stdout.strip())
+
+
 @dataclass(frozen=True)
 class Config:
     project_root: Path
@@ -44,8 +56,7 @@ class Config:
     cache_dir: Path
     colab_bin: Path
     ssh_bin: Path
-    ss_bin: Path
-    notify_bin: Path | None = None
+    lsof_bin: Path
     manager_port: int = 8766
     gateway_port: int = 8000
     gateway_max_body: int = 16 * 1024 * 1024
@@ -66,11 +77,10 @@ class Config:
         xdg_cache = os.environ.get("XDG_CACHE_HOME")
         config_base = Path(xdg_config).resolve() if xdg_config else (home / ".config")
         cache_base = Path(xdg_cache).resolve() if xdg_cache else (home / ".cache")
-        colab = _resolve_bin("colab") or (home / ".local" / "bin" / "colab")
+        colab = locate_colab_bin(root)
         ssh = _resolve_bin("ssh", "/usr/bin/ssh")
-        ss = _resolve_bin("ss", "/usr/sbin/ss")
-        notify = _resolve_bin("notify-send")
-        assert ssh is not None and ss is not None
+        lsof = _resolve_bin("lsof", "/usr/sbin/lsof")
+        assert ssh is not None and lsof is not None
         return cls(
             project_root=root,
             catalog_path=root / "models.json",
@@ -78,8 +88,7 @@ class Config:
             cache_dir=cache_base / "colab-manager",
             colab_bin=colab,
             ssh_bin=ssh,
-            ss_bin=ss,
-            notify_bin=notify,
+            lsof_bin=lsof,
             manager_port=manager_port,
             gateway_port=gateway_port,
             gateway_max_body=gateway_max_body,

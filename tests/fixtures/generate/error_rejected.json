@@ -1,0 +1,12 @@
+{
+  "error": {
+    "code": "upstream_rejected",
+    "message": "实例拒绝了这次生成",
+    "details": {
+      "reasons": [
+        "Prompt outputs failed validation",
+        "节点 router（QwenImageRouter）：Value bigger than max：steps: 120 > 100"
+      ]
+    }
+  }
+}

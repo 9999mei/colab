@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import compileall
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,16 @@ class CheckResult:
     name: str
     ok: bool
     detail: str
+
+
+def project_files(project_root: Path, suffix: str) -> list[Path]:
+    """Project files with `suffix`, sorted; excluded directories are never entered (`.pp` holds venvs
+    and the local ComfyUI checkout)."""
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(project_root):
+        dirnames[:] = [d for d in dirnames if d not in SCAN_EXCLUDE_DIRS]
+        found.extend(Path(dirpath) / name for name in filenames if name.endswith(suffix))
+    return sorted(found)
 
 
 def check_compileall(project_root: Path, dirs: list[str]) -> CheckResult:
@@ -67,20 +78,30 @@ def check_node_js(project_root: Path) -> CheckResult:
     return CheckResult("node_check", True, f"ok: {', '.join(checked)}")
 
 
-def check_bash_qwen(project_root: Path) -> CheckResult:
-    """Run `bash -n qwen.sh`."""
-    script = project_root / "qwen.sh"
-    if not script.is_file():
-        return CheckResult("bash_n", False, "qwen.sh not found")
-    proc = subprocess.run(
-        ["bash", "-n", str(script)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return CheckResult("bash_n", False, (proc.stderr or proc.stdout).strip())
-    return CheckResult("bash_n", True, "qwen.sh syntax ok")
+# The shell scripts run on the user's machine, where macOS ships bash 3.2 as /bin/bash; parse them
+# with the system bash, never a newer one found on PATH.
+SYSTEM_BASH = "/bin/bash"
+
+
+def check_bash_syntax(project_root: Path) -> CheckResult:
+    """Run `/bin/bash -n` on every shell script in the project."""
+    scripts = project_files(project_root, ".sh")
+    if not scripts:
+        return CheckResult("bash_n", False, "no *.sh found (qwen.sh is expected)")
+    errors: list[str] = []
+    for path in scripts:
+        proc = subprocess.run(
+            [SYSTEM_BASH, "-n", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            errors.append((proc.stderr or proc.stdout).strip())
+    if errors:
+        return CheckResult("bash_n", False, "; ".join(errors))
+    checked = [p.relative_to(project_root).as_posix() for p in scripts]
+    return CheckResult("bash_n", True, f"{SYSTEM_BASH} -n ok: {', '.join(checked)}")
 
 
 def _is_colab_cli_name(name: str | None) -> bool:
@@ -121,10 +142,7 @@ def check_colab_cli_boundary(
         return CheckResult("colab_cli_ast", False, f"root does not exist: {project_root}")
     violations: list[str] = []
     scanned = 0
-    for path in sorted(project_root.rglob("*.py")):
-        rel_parts = path.relative_to(project_root).parts
-        if any(part in SCAN_EXCLUDE_DIRS for part in rel_parts):
-            continue
+    for path in project_files(project_root, ".py"):
         rel = path.relative_to(project_root).as_posix()
         scanned += 1
         try:
@@ -144,12 +162,12 @@ def check_colab_cli_boundary(
 
 
 def check_ui_fixtures(project_root: Path) -> CheckResult:
-    """Verify tests/fixtures/states/*.json match freshly generated contract fixtures."""
-    errors = ui_fixtures.verify_fixtures(project_root)
+    """Verify tests/fixtures/{states,catalog,generate}/*.json match freshly generated contract fixtures."""
+    errors, counts = ui_fixtures.verify_fixtures(project_root)
     if errors:
         return CheckResult("ui_fixtures", False, "; ".join(errors))
-    count = len(ui_fixtures.build_all_fixtures())
-    return CheckResult("ui_fixtures", True, f"{count} fixtures match StateView contract")
+    summary = ", ".join(f"{n} {folder}" for folder, n in counts.items())
+    return CheckResult("ui_fixtures", True, f"fixtures match the contract ({summary})")
 
 
 def run_static_checks(project_root: Path) -> list[dict[str, Any]]:
@@ -161,7 +179,7 @@ def run_static_checks(project_root: Path) -> list[dict[str, Any]]:
     results = [
         check_compileall(project_root, compile_dirs),
         check_node_js(project_root),
-        check_bash_qwen(project_root),
+        check_bash_syntax(project_root),
         check_colab_cli_boundary(project_root),
         check_ui_fixtures(project_root),
     ]

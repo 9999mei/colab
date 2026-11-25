@@ -36,6 +36,24 @@ def _child_main(start_dir: str, top_level: str, pattern: str) -> int:
     return 0 if result.wasSuccessful() else 1
 
 
+# What a real prerequisite install would leave in HOME: the SSH key, uv's tool directory, and
+# anything in ~/.local/bin (where the uv installer puts `uv` and uv puts tool executables).
+INSTALL_TRACES: tuple[str, ...] = (".ssh/id_ed25519", ".local/share/uv/tools")
+INSTALL_BIN_DIR = ".local/bin"
+
+
+def check_gate_home(home_dir: Path) -> dict[str, Any]:
+    """After the unit run: nothing in the gate's HOME may look like a real install or a new key."""
+    found = [rel for rel in INSTALL_TRACES if (home_dir / rel).exists()]
+    bin_dir = home_dir / INSTALL_BIN_DIR
+    if bin_dir.is_dir():
+        found += [f"{INSTALL_BIN_DIR}/{child.name}" for child in sorted(bin_dir.iterdir())]
+    watched = ", ".join([*INSTALL_TRACES, f"{INSTALL_BIN_DIR}/*"])
+    if found:
+        return {"ok": False, "detail": f"unit run left install traces in {home_dir}: {', '.join(found)}"}
+    return {"ok": True, "detail": f"no {watched} under {home_dir}"}
+
+
 def run_unit_tests(
     project_root: Path,
     *,
@@ -100,7 +118,8 @@ def run_unit_tests(
             parsed = json.loads(line.split("=", 1)[1])
             summary.update(parsed)
             break
-    summary["ok"] = bool(summary["ok"] and proc.returncode == 0)
+    summary["gate_home"] = check_gate_home(home_dir)
+    summary["ok"] = bool(summary["ok"] and proc.returncode == 0 and summary["gate_home"]["ok"])
     return summary
 
 

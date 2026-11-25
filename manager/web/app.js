@@ -7,7 +7,7 @@
   const POLL_MS = 2000;
   const CHECK_DEBOUNCE_MS = 180;
   const KIND_ORDER = ["llm", "image", "video"];
-  const TABS = ["running", "presets", "accounts", "gateway", "catalog"];
+  const TABS = ["running", "generate", "presets", "accounts", "gateway", "catalog"];
   const LEGACY_RUNNING_TABS = new Set(["deploy", "overview"]);
   const TERMINAL_PHASES = new Set(["alloc_failed", "ended"]);
   const TESTABLE_ROUTE_KINDS = new Set(["llm", "image", "video"]);
@@ -83,6 +83,16 @@
     release_failed: { text: "不可用 · 释放失败", cls: "tag-danger" },
     not_running: { text: "未运行", cls: "tag-muted" },
   };
+
+  const JOB_STATUS_META = {
+    pending: { text: "排队中", cls: "tag-info" },
+    in_progress: { text: "生成中", cls: "tag-info" },
+    completed: { text: "完成", cls: "tag-ok" },
+    failed: { text: "失败", cls: "tag-danger" },
+    cancelled: { text: "已取消", cls: "tag-muted" },
+  };
+
+  const MEDIA_KIND_LABELS = { image: "图片", video: "视频", audio: "音频", other: "文件" };
 
   const enumLabel = (t, k) => (Object.prototype.hasOwnProperty.call(t, k) ? t[k] : String(k));
   const enumMeta = (t, k) =>
@@ -233,41 +243,10 @@
     return doneCount > 0 ? Math.round((doneCount / steps.length) * 100) : null;
   }
 
-  /* ---------- HTTP API client ---------- */
+  /* ---------- HTTP API client (shared: manager/web/api.js) ---------- */
 
-  async function apiFetch(method, path, body) {
-    const opts = { method, headers: {} };
-    if (body !== undefined) {
-      opts.headers["Content-Type"] = "application/json";
-      opts.body = JSON.stringify(body);
-    }
-    const resp = await fetch(path, opts);
-    if (resp.status === 204) return null;
-    const text = await resp.text();
-    let payload = null;
-    if (text) {
-      try {
-        payload = JSON.parse(text);
-      } catch (_err) {
-        if (!resp.ok) {
-          const e = new Error(`HTTP ${resp.status}: ${text.slice(0, 160)}`);
-          e.status = resp.status;
-          throw e;
-        }
-        throw new Error(`返回内容不是合法 JSON（HTTP ${resp.status}）`);
-      }
-    }
-    if (!resp.ok) {
-      const detail = payload && payload.error;
-      const msg = (detail && detail.message) || `请求失败（HTTP ${resp.status}）`;
-      const err = new Error(msg);
-      err.status = resp.status;
-      err.code = detail ? detail.code : null;
-      err.details = detail ? detail.details : null;
-      throw err;
-    }
-    return payload;
-  }
+  const { apiFetch } = window.ColabApi;
+  const { reasonList } = window.ColabUI.catalogCommon;
 
   async function copyString(text, btn) {
     try {
@@ -450,6 +429,7 @@
     renderAccounts(state.accounts);
     renderGateway(state.gateway);
     renderCatalog(state.catalog);
+    window.ColabGenerate.update(state);
     if (ui.modal.open) renderModal(false);
   }
 
@@ -510,6 +490,9 @@
       routes.length > 0 ? `${availRoutes}/${routes.length}` : null,
       availRoutes > 0 ? "tag-ok" : ""
     );
+
+    const offered = activeMachines.reduce((n, m) => n + (m.instances || []).filter((i) => i.generate && i.generate.allowed).length, 0);
+    setNavBadge("nav-badge-generate", offered > 0 ? String(offered) : null, offered > 0 ? "tag-ok" : "");
 
     const models = (state.catalog && state.catalog.models) || [];
     if (state.catalog && state.catalog.error) setNavBadge("nav-badge-catalog", "出错", "tag-danger");
@@ -871,6 +854,10 @@
       if (m.spend != null) parts.push(`${m.spend.final ? "冻结花费" : "花费"} ${m.spend.value.toFixed(2)}`);
       subEl.textContent = parts.join(" · ");
       setVis(subEl, true);
+      if (m.failure) {
+        errEl.textContent = m.failure.message;
+        setVis(errEl, true);
+      }
     }
 
     const rowErr = ui.machineActionErrors.get(m.id) || ui.idleErrors.get(m.id) || "";
@@ -1098,7 +1085,12 @@
     }
 
     // Failure / Release error / Ended
-    setVis(slot(drawer, "dr-failure-box"), m.phase === "failed");
+    const endedFailure = m.phase === "ended" && Boolean(m.failure);
+    setVis(slot(drawer, "dr-failure-box"), m.phase === "failed" || endedFailure);
+    if (endedFailure) {
+      slot(drawer, "dr-failure-text").textContent = m.failure.message;
+      setVis(slot(drawer, "dr-failure-policy"), false);
+    }
     if (m.phase === "failed") {
       const f = m.failure;
       slot(drawer, "dr-failure-text").textContent = `部署失败：${(f && f.message) || "部署未完成"}`;
@@ -1730,6 +1722,28 @@
         modelsBox.appendChild(gNode);
       }
 
+      // A model id no longer in the catalog stays as a checked row so the preset can be repaired by unchecking it
+      // (same treatment as a deleted account or a GPU missing from the catalog above).
+      const catalogIds = new Set((ui.state.catalog.models || []).map((cm) => cm.id));
+      const missingIds = md.models.filter((mid) => !catalogIds.has(mid));
+      if (missingIds.length > 0) {
+        const gNode = cloneTemplate("tpl-dm-model-group");
+        slot(gNode, "group-title").textContent = "不在目录中";
+        const itemsEl = slot(gNode, "group-items");
+        for (const mid of missingIds) {
+          const row = cloneTemplate("tpl-dm-model");
+          const cb = slot(row, "model-check");
+          cb.value = mid;
+          cb.checked = true;
+          slot(row, "model-name").textContent = mid;
+          const noteEl = slot(row, "model-note");
+          noteEl.textContent = "· 已从模型目录删除，取消勾选即可移除";
+          setVis(noteEl, true);
+          itemsEl.appendChild(row);
+        }
+        modelsBox.appendChild(gNode);
+      }
+
       wrap.appendChild(card);
     });
   }
@@ -2224,10 +2238,9 @@
 
     const errBox = slot(document, "catalog-error-box");
     if (cat.error) {
-      const parts = [cat.error.message];
-      if (cat.error.line != null) parts.push(`第 ${cat.error.line} 行`);
-      if (cat.error.entry) parts.push(`条目 ${cat.error.entry}`);
-      slot(document, "catalog-error-text").textContent = `models.json 读取失败：${parts.join(" · ")}`;
+      const reasons = cat.error.reasons;
+      slot(document, "catalog-error-text").textContent = `models.json 读取失败（${reasons.length} 项）：`;
+      slot(document, "catalog-error-reasons").replaceChildren(reasonList(reasons));
       setVis(errBox, true);
     } else {
       setVis(errBox, false);
@@ -2249,35 +2262,7 @@
     }
     gpuBody.appendChild(gFrag);
 
-    const models = cat.models || [];
-    setVis(slot(document, "catalog-empty"), models.length === 0);
-    setVis(slot(document, "catalog-table-wrap"), models.length > 0);
-    const mBody = slot(document, "catalog-models");
-    mBody.textContent = "";
-    const mFrag = document.createDocumentFragment();
-    for (const grp of groupModelsByKind(models)) {
-      const gTr = cloneTemplate("tpl-catalog-group");
-      const pref = grp.models[0] ? grp.models[0].route_prefix : "";
-      slot(gTr, "cg-group-title").textContent = pref
-        ? `${enumLabel(MODEL_KIND_LABELS, grp.kind)} · ${pref}`
-        : enumLabel(MODEL_KIND_LABELS, grp.kind);
-      mFrag.appendChild(gTr);
-      for (const m of grp.models) {
-        const tr = cloneTemplate("tpl-catalog-model");
-        slot(tr, "cm-name").textContent = m.name;
-        const noteEl = slot(tr, "cm-note");
-        if (m.note) {
-          noteEl.textContent = `· ${m.note}`;
-          setVis(noteEl, true);
-        }
-        slot(tr, "cm-engine").textContent = enumLabel(ENGINE_LABELS, m.engine);
-        slot(tr, "cm-served").textContent = m.served_name;
-        slot(tr, "cm-vram").textContent = `${fmtNum(m.vram_gib)} GB`;
-        slot(tr, "cm-disk").textContent = `${fmtNum(m.disk_gib)} GB`;
-        mFrag.appendChild(tr);
-      }
-    }
-    mBody.appendChild(mFrag);
+    window.ColabCatalogEdit.update(cat);
   }
 
   /* ---------- Polling ---------- */
@@ -2511,6 +2496,7 @@
     } catch (err) {
       setVis(slot(document, "catalog-error-box"), true);
       slot(document, "catalog-error-text").textContent = `重新读取失败：${err.message}`;
+      slot(document, "catalog-error-reasons").replaceChildren();
     } finally {
       btn.disabled = false;
     }
@@ -2778,6 +2764,19 @@
     ui.pendingScrollId = initial.anchor;
     switchTab(initial.tab, { skipHash: !location.hash || location.hash === `#tab=${initial.tab}` });
     bindEvents();
+    window.ColabGenerate.mount(document.getElementById("generate"), {
+      labels: { instanceState: INSTANCE_STATE_META, mediaDone: formatMediaDone, jobStatus: JOB_STATUS_META, mediaKind: MEDIA_KIND_LABELS },
+      fmt: { clock: fmtClock, duration: fmtDuration },
+      terminalPhases: TERMINAL_PHASES,
+      gotoTab: (tab) => switchTab(tab),
+      openDeploy: () => openDeployModal(),
+    });
+    window.ColabCatalogEdit.mount(document.getElementById("catalog"), document.getElementById("catalog-modal"), {
+      labels: { kind: MODEL_KIND_LABELS, engine: ENGINE_LABELS },
+      fmtNum,
+      groupModelsByKind,
+      refresh: () => pollState(true),
+    });
     pollState(true);
     ui.pollTimer = setInterval(() => pollState(false), POLL_MS);
   }

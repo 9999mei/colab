@@ -1,0 +1,413 @@
+{
+  "id": "qwen-image-2.1-uc",
+  "draft": {
+    "id": "qwen-image-2.1-uc",
+    "name": "Qwen-Image 2.1 无审查完整版",
+    "kind": "image",
+    "engine": "comfyui",
+    "served_name": "qwen-image-2.1",
+    "vram_gib": 60,
+    "disk_gib": 66,
+    "note": "多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大",
+    "deploy_deadline_minutes": 60,
+    "vllm": null,
+    "comfyui": {
+      "runtime": "comfyui-cu130",
+      "max_run_minutes": 60,
+      "max_upload_mb": null,
+      "files": [
+        {
+          "role": "unet_gguf",
+          "repo": "0xSojalSec/Qwen-Image-2.1-Uncensored-HF",
+          "path": "qwen-image-2.1-UC-BF16.gguf",
+          "folder": "gguf_src",
+          "revision": "d94be5d7a09b47b0211b03d0f23d20bc18203358"
+        },
+        {
+          "role": "clip",
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "path": "text_encoders/qwen3vl_8b_bf16.safetensors",
+          "folder": "text_encoders",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b"
+        },
+        {
+          "role": "vae",
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "path": "vae/qwen_image_2.1_vae_bf16.safetensors",
+          "folder": "vae",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b"
+        },
+        {
+          "role": "pe_t2i",
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "path": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors",
+          "folder": "text_encoders",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b"
+        },
+        {
+          "role": "pe_i2i",
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "path": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors",
+          "folder": "text_encoders",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b"
+        },
+        {
+          "role": "upscale_unet",
+          "repo": "Comfy-Org/SeedVR2",
+          "path": "diffusion_models/seedvr2_3b_int8_convrot.safetensors",
+          "folder": "diffusion_models",
+          "revision": "df48879708206a403d2a61acd55578c2e80fd233"
+        },
+        {
+          "role": "upscale_vae",
+          "repo": "Comfy-Org/SeedVR2",
+          "path": "vae/seedvr2_ema_vae_fp16.safetensors",
+          "folder": "vae",
+          "revision": "df48879708206a403d2a61acd55578c2e80fd233"
+        }
+      ],
+      "custom_nodes": [
+        "colab_routers"
+      ],
+      "workflows": [
+        "qwen_image_auto_api.json"
+      ],
+      "smoke": {
+        "timeout_s": 900,
+        "graph": {
+          "router": {
+            "class_type": "QwenImageRouter",
+            "inputs": {
+              "prompt": "a red apple on a wooden table",
+              "images": "",
+              "aspect_ratio": "1:1",
+              "upscale_4k": false,
+              "enhance": false,
+              "steps": 2,
+              "seed": 1
+            }
+          },
+          "pe_clip": {
+            "class_type": "CLIPLoader",
+            "inputs": {
+              "clip_name": "qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors",
+              "type": "stable_diffusion",
+              "device": "default"
+            }
+          },
+          "pe_text": {
+            "class_type": "TextGenerateV2",
+            "inputs": {
+              "clip": [
+                "pe_clip",
+                0
+              ],
+              "prompt": [
+                "router",
+                3
+              ],
+              "system_prompt": "Describe the image in one short English sentence.",
+              "max_length": 16,
+              "sampling_mode": "off",
+              "thinking": false,
+              "use_default_template": true,
+              "mtp": "auto"
+            }
+          },
+          "unet": {
+            "class_type": "UNETLoader",
+            "inputs": {
+              "unet_name": "qwen-image-2.1-UC-BF16.safetensors",
+              "weight_dtype": "default"
+            }
+          },
+          "clip": {
+            "class_type": "CLIPLoader",
+            "inputs": {
+              "clip_name": "qwen3vl_8b_bf16.safetensors",
+              "type": "qwen_image",
+              "device": "default"
+            }
+          },
+          "vae": {
+            "class_type": "VAELoader",
+            "inputs": {
+              "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+            }
+          },
+          "encode": {
+            "class_type": "TextEncodeQwenImage21",
+            "inputs": {
+              "clip": [
+                "clip",
+                0
+              ],
+              "prompt": [
+                "pe_text",
+                0
+              ],
+              "negative_prompt": "",
+              "vae": [
+                "vae",
+                0
+              ],
+              "resolution": 0
+            }
+          },
+          "latent": {
+            "class_type": "EmptyLatentImage",
+            "inputs": {
+              "width": 512,
+              "height": 512,
+              "batch_size": 1
+            }
+          },
+          "sample": {
+            "class_type": "KSampler",
+            "inputs": {
+              "model": [
+                "unet",
+                0
+              ],
+              "positive": [
+                "encode",
+                0
+              ],
+              "negative": [
+                "encode",
+                1
+              ],
+              "latent_image": [
+                "latent",
+                0
+              ],
+              "seed": [
+                "router",
+                7
+              ],
+              "steps": [
+                "router",
+                6
+              ],
+              "cfg": 1.0,
+              "sampler_name": "euler",
+              "scheduler": "simple",
+              "denoise": 1.0
+            }
+          },
+          "decode": {
+            "class_type": "VAEDecode",
+            "inputs": {
+              "samples": [
+                "sample",
+                0
+              ],
+              "vae": [
+                "vae",
+                0
+              ]
+            }
+          },
+          "up_vae": {
+            "class_type": "VAELoader",
+            "inputs": {
+              "vae_name": "seedvr2_ema_vae_fp16.safetensors"
+            }
+          },
+          "up_unet": {
+            "class_type": "UNETLoader",
+            "inputs": {
+              "unet_name": "seedvr2_3b_int8_convrot.safetensors",
+              "weight_dtype": "default"
+            }
+          },
+          "up_resize": {
+            "class_type": "ResizeImageMaskNode",
+            "inputs": {
+              "input": [
+                "decode",
+                0
+              ],
+              "resize_type": "scale longer dimension",
+              "resize_type.longer_size": 1024,
+              "scale_method": "lanczos"
+            }
+          },
+          "up_pre": {
+            "class_type": "SeedVR2Preprocess",
+            "inputs": {
+              "resized_images": [
+                "up_resize",
+                0
+              ]
+            }
+          },
+          "up_enc": {
+            "class_type": "VAEEncodeTiled",
+            "inputs": {
+              "pixels": [
+                "up_pre",
+                0
+              ],
+              "vae": [
+                "up_vae",
+                0
+              ],
+              "tile_size": 512,
+              "overlap": 128,
+              "temporal_size": 4096,
+              "temporal_overlap": 8
+            }
+          },
+          "up_cond": {
+            "class_type": "SeedVR2Conditioning",
+            "inputs": {
+              "model": [
+                "up_unet",
+                0
+              ],
+              "vae_conditioning": [
+                "up_enc",
+                0
+              ]
+            }
+          },
+          "up_sample": {
+            "class_type": "KSampler",
+            "inputs": {
+              "model": [
+                "up_unet",
+                0
+              ],
+              "positive": [
+                "up_cond",
+                0
+              ],
+              "negative": [
+                "up_cond",
+                1
+              ],
+              "latent_image": [
+                "up_enc",
+                0
+              ],
+              "seed": [
+                "router",
+                7
+              ],
+              "steps": 1,
+              "cfg": 1.0,
+              "sampler_name": "euler",
+              "scheduler": "simple",
+              "denoise": 1.0
+            }
+          },
+          "up_dec": {
+            "class_type": "VAEDecodeTiled",
+            "inputs": {
+              "samples": [
+                "up_sample",
+                0
+              ],
+              "vae": [
+                "up_vae",
+                0
+              ],
+              "tile_size": 512,
+              "overlap": 128,
+              "temporal_size": 4096,
+              "temporal_overlap": 8
+            }
+          },
+          "up_post": {
+            "class_type": "SeedVR2PostProcessing",
+            "inputs": {
+              "images": [
+                "up_dec",
+                0
+              ],
+              "original_resized_images": [
+                "up_resize",
+                0
+              ],
+              "color_correction_method": "none"
+            }
+          },
+          "save": {
+            "class_type": "SaveImage",
+            "inputs": {
+              "images": [
+                "up_post",
+                0
+              ],
+              "filename_prefix": ""
+            }
+          }
+        }
+      }
+    }
+  },
+  "files": [
+    {
+      "index": 0,
+      "revision": "d94be5d7a09b47b0211b03d0f23d20bc18203358",
+      "bytes": 14230272800,
+      "sha256": "f151c683a8aed4b310777017ebbbe3f2180f1180f7867115171adb7d50b0762a",
+      "target": "gguf_src/qwen-image-2.1-UC-BF16.gguf"
+    },
+    {
+      "index": 1,
+      "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+      "bytes": 17534334616,
+      "sha256": "68bdc82bc1b66851162ae656225e7e2068166b603db19bd5d5a3b90eb12669a9",
+      "target": "text_encoders/qwen3vl_8b_bf16.safetensors"
+    },
+    {
+      "index": 2,
+      "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+      "bytes": 675509688,
+      "sha256": "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9",
+      "target": "vae/qwen_image_2.1_vae_bf16.safetensors"
+    },
+    {
+      "index": 3,
+      "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+      "bytes": 9471072252,
+      "sha256": "9182abae56fe05459840a86d22abd21f972061c92fce032630af680c8c5178d3",
+      "target": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors"
+    },
+    {
+      "index": 4,
+      "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+      "bytes": 9471072252,
+      "sha256": "32707d01b427e488af252b95c551989aad59f9fec611a694f5db6bde7f0f1f6c",
+      "target": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors"
+    },
+    {
+      "index": 5,
+      "revision": "df48879708206a403d2a61acd55578c2e80fd233",
+      "bytes": 3458259704,
+      "sha256": "c3dec8bcc5916843a8a858572970597462e1f2dc598d6dfd818f6cd40f53a157",
+      "target": "diffusion_models/seedvr2_3b_int8_convrot.safetensors"
+    },
+    {
+      "index": 6,
+      "revision": "df48879708206a403d2a61acd55578c2e80fd233",
+      "bytes": 501324814,
+      "sha256": "20678548f420d98d26f11442d3528f8b8c94e57ee046ef93dbb7633da8612ca1",
+      "target": "vae/seedvr2_ema_vae_fp16.safetensors"
+    }
+  ],
+  "convert": [
+    {
+      "source": "unet_gguf",
+      "target": "diffusion_models/qwen-image-2.1-UC-BF16.safetensors",
+      "bytes": 14230284584,
+      "sha256": "faa442cc1a1724dd1972aadbdad782e998053e97948f9dde4a4fc341bcb6b21f",
+      "remove_source": true
+    }
+  ],
+  "locked_file_indexes": [
+    0
+  ]
+}

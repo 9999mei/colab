@@ -6,7 +6,7 @@ import shutil
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, NoReturn
 
 from manager import colab_lib
 from manager.accounts import AccountManager, mask_email
@@ -51,8 +51,7 @@ def make_isolated_config(run_dir: Path, *, manager_port: int = 0, gateway_port: 
         cache_dir=run_dir / "c",
         colab_bin=base.colab_bin,
         ssh_bin=base.ssh_bin,
-        ss_bin=base.ss_bin,
-        notify_bin=None,  # Avoid noisy desktop popups during automated real tests.
+        lsof_bin=base.lsof_bin,
         manager_port=manager_port,
         gateway_port=gateway_port,
     )
@@ -68,6 +67,10 @@ def seed_keyring_account(cfg: Config) -> tuple[str, Path]:
     return email, cfg.account_cred_path(email)
 
 
+def _offline_colab(*_args: object, **_kwargs: object) -> NoReturn:
+    raise RuntimeError("离线：这个测试不连接 Colab")
+
+
 def build_real_app(
     cfg: Config,
     *,
@@ -75,8 +78,12 @@ def build_real_app(
     spawn_workers: bool = False,
     async_stop: bool = False,
     notifications: list[tuple[str, str]] | None = None,
+    offline: bool = False,
 ) -> tuple[ManagerApp, ManagerServer]:
-    cat_store = CatalogStore(cfg.catalog_path)
+    """offline: every Colab call fails (the monitor skips the account), the start self-check and the
+    keyring import find nothing; the rest of the manager is real (zero-unit tests)."""
+    colab = {"list_fn": _offline_colab, "unassign_fn": _offline_colab} if offline else {}
+    cat_store = CatalogStore(cfg.catalog_path, cfg.project_root)
     cat_store.reload()
     store = JsonStore(cfg.state_path)
     oauth = OAuthManager()
@@ -93,6 +100,7 @@ def build_real_app(
         ssh=ssh,
         on_notify=lambda t, b: notifs.append((t, b)),
         spawn_workers=spawn_workers,
+        **colab,
     )
     key_store = GatewayKeyStore(cfg.gateway_key_path)
     gateway = GatewayServer(
@@ -102,7 +110,7 @@ def build_real_app(
         routes_fn=deploy.routes,
         catalog_store=cat_store,
         max_body=cfg.gateway_max_body,
-        ss_bin=cfg.ss_bin,
+        lsof_bin=cfg.lsof_bin,
     )
     monitor = Monitor(
         config=cfg,
@@ -111,6 +119,7 @@ def build_real_app(
         ssh=ssh,
         notify_fn=lambda t, b: notifs.append((t, b)),
         async_release=async_stop,
+        **({"ccu_fn": _offline_colab, "list_fn": _offline_colab} if offline else {}),
     )
     app = ManagerApp(
         config=cfg,
@@ -125,6 +134,7 @@ def build_real_app(
         gateway=gateway,
         monitor=monitor,
         async_stop=async_stop,
+        **({**colab, "self_check_fn": lambda: None, "export_keyring_fn": lambda: None} if offline else {}),
     )
     srv = ManagerServer(app, host="127.0.0.1", port=cfg.manager_port)
     return app, srv

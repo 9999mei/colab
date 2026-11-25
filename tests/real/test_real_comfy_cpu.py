@@ -1,6 +1,6 @@
 """Zero-cost local CPU ComfyUI real end-to-end verification (0 compute units).
 
-Launches a real local `~/ComfyUI` process (`--cpu`), bridges it through a real AF_UNIX socket,
+Launches the real local CPU ComfyUI of scripts/gate/comfy_cpu.py (`--cpu`), bridges it through a real AF_UNIX socket,
 and verifies live:
   1. ComfyUI identity verification (`/system_stats` `--user-directory` match & mismatch)
   2. Mandatory gateway API key auth on HTTP and WebSocket (`Bearer`, `x-api-key`, 401 fail-closed)
@@ -48,10 +48,9 @@ from manager.contract import (
 )
 from manager.deploy_models import verify_comfyui_identity
 from manager.server import ManagerServer
+from scripts.gate import comfy_cpu
 from tests.real import PROJECT_ROOT, build_real_app
 
-COMFY_DIR = Path.home() / "ComfyUI"
-COMFY_PYTHON = COMFY_DIR / ".venv" / "bin" / "python"
 REAL_CPU_TMP = PROJECT_ROOT / ".pp" / "tmp" / "p2-cpu-real"
 
 
@@ -275,8 +274,8 @@ def _multipart_png(field_name: str, filename: str, png_bytes: bytes) -> tuple[by
 
 
 def main() -> int:
-    assert COMFY_PYTHON.is_file(), f"local ComfyUI venv not found: {COMFY_PYTHON}"
-    assert (COMFY_DIR / "main.py").is_file(), f"local ComfyUI main.py not found: {COMFY_DIR}"
+    missing = comfy_cpu.missing()
+    assert missing is None, missing
 
     if REAL_CPU_TMP.exists():
         shutil.rmtree(REAL_CPU_TMP)
@@ -303,10 +302,10 @@ def main() -> int:
     app = None
 
     try:
-        # 1. Start real local ~/ComfyUI --cpu
+        # 1. Start the real local CPU ComfyUI (--cpu)
         cmd = [
-            str(COMFY_PYTHON),
-            str(COMFY_DIR / "main.py"),
+            str(comfy_cpu.python()),
+            str(comfy_cpu.comfy_dir() / "main.py"),
             "--cpu",
             "--listen",
             "127.0.0.1",
@@ -328,7 +327,7 @@ def main() -> int:
         try:
             comfy_proc = subprocess.Popen(
                 cmd,
-                cwd=str(COMFY_DIR),
+                cwd=str(comfy_cpu.comfy_dir()),
                 stdout=log_fp,
                 stderr=log_fp,
                 start_new_session=True,
@@ -373,8 +372,7 @@ def main() -> int:
             cache_dir=REAL_CPU_TMP / "cache" / "colab-manager",
             colab_bin=base_cfg.colab_bin,
             ssh_bin=base_cfg.ssh_bin,
-            ss_bin=base_cfg.ss_bin,
-            notify_bin=None,
+            lsof_bin=base_cfg.lsof_bin,
             manager_port=0,
             gateway_port=0,
         )

@@ -1,0 +1,36 @@
+{
+  "id": "qwen3-8b-fp8",
+  "draft": {
+    "id": "qwen3-8b-fp8",
+    "name": "Qwen3-8B FP8",
+    "kind": "llm",
+    "engine": "vllm",
+    "served_name": "qwen3-8b",
+    "vram_gib": 18,
+    "disk_gib": 10,
+    "note": "官方 FP8 小模型（支持同机双实例）",
+    "deploy_deadline_minutes": null,
+    "vllm": {
+      "repo": "Qwen/Qwen3-8B-FP8",
+      "revision": "220b46e3b2180893580a4454f21f22d3ebb187d3",
+      "max_model_len": 32768,
+      "env": {},
+      "extra_args": [
+        "--kv-cache-dtype",
+        "fp8",
+        "--enable-prefix-caching",
+        "--max-num-seqs",
+        "4",
+        "--reasoning-parser",
+        "qwen3",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "hermes"
+      ]
+    },
+    "comfyui": null
+  },
+  "files": [],
+  "convert": [],
+  "locked_file_indexes": []
+}

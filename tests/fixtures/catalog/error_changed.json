@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "catalog_changed",
+    "message": "models.json 已被修改，请重新读取后再保存",
+    "details": null
+  }
+}

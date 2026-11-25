@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
 import tempfile
@@ -13,7 +14,7 @@ from typing import Any
 from manager import allocation
 from manager.accounts import AccountManager
 from manager.catalog import CatalogStore
-from manager.colab_lib import CcuSnapshot, ServerAssignment
+from manager.colab_lib import AuthExpiredError, CcuSnapshot, ServerAssignment
 from manager.contract import (
     ApiError,
     AuthStatus,
@@ -28,6 +29,8 @@ from manager.contract import (
     RouteState,
 )
 from manager.deploy import DeployManager, HEARTBEAT_STALE_S
+from manager.generate import NO_ENTRY_WORKFLOW, GenerateService
+from manager.routes import not_ready_text
 from manager.monitor import Monitor
 from manager.oauth import OAuthManager
 from manager.presets import PresetManager
@@ -80,11 +83,12 @@ class _Env:
         ssh_runner=None,
         spawn_workers: bool = False,
         catalog_mutate=None,
+        unassign_fn=None,
     ) -> None:
         self.td = td
         self.cfg = make_test_config(td)
         self.cat_path = write_catalog_copy(td / "models.json", mutate=catalog_mutate)
-        self.cat_store = CatalogStore(self.cat_path)
+        self.cat_store = CatalogStore(self.cat_path, self.cfg.project_root)
         self.cat_store.reload()
         self.store = JsonStore(self.cfg.state_path, dict)
         self.clock = FakeClock(start=1_700_000_000.0)
@@ -116,7 +120,7 @@ class _Env:
             adopt_fn=adopt_fn or _default_adopt,
             get_local_fn=get_local_fn or (lambda _p, _n: None),
             remove_local_fn=lambda _p, _n: None,
-            unassign_fn=lambda _p, _ep: None,
+            unassign_fn=unassign_fn or (lambda _p, _ep: None),
             popen_fn=popen_fn or _default_popen,
             verify_identity_fn=lambda _s, _n, _m: True,
             on_notify=lambda t, b: self.notified.append((t, b)),
@@ -172,7 +176,78 @@ def _vm_status(dep_id: str, entry_id: str, *, updated_at: float, phase: str = "r
     )
 
 
+def _no_extras(_rec: Any, _inst: Any) -> tuple[None, None]:
+    return None, None
+
+
+def _try_lock(lock: Any) -> bool:
+    """From another thread: True when `lock` is free (it is released again at once)."""
+    if lock.acquire(blocking=False):
+        lock.release()
+        return True
+    return False
+
+
 class TestDeploy(unittest.TestCase):
+    def test_auth_expired_marks_the_account_on_allocation_reconnect_and_stop(self) -> None:
+        """The three paths that learn an account's authorization expired (manager/deploy.py
+        apply_allocation_result, reconnect_machine, stop_machine) record it on the account."""
+        with tempfile.TemporaryDirectory() as td:
+            expired = {"list": False, "unassign": False}
+
+            def list_fn(_p: Path) -> list[ServerAssignment]:
+                if expired["list"]:
+                    raise AuthExpiredError("401 from list")
+                return []
+
+            def unassign_fn(_p: Path, _ep: str) -> None:
+                if expired["unassign"]:
+                    raise AuthExpiredError("401 from unassign")
+
+            env = _Env(Path(td), list_fn=list_fn, unassign_fn=unassign_fn)
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(
+                    name="授权过期",
+                    idle_minutes=30,
+                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
+                )
+            )
+
+            def auth() -> AuthStatus:
+                return env.accounts.get_facts("a1@example.test").auth
+
+            def deployed_machine() -> str:
+                env.accounts.record_facts("a1@example.test", auth=AuthStatus.ok)
+                mid = env.deploy.start_preset(pid)[0]
+                assign = ServerAssignment(f"m-s-{mid}", "G4", "GPU", "STANDARD", "t", "u")
+                env.deploy.apply_allocation_result(mid, allocation.AllocationResult(ok=True, assignment=assign))
+                return mid
+
+            # 1. Allocation reports it.
+            env.accounts.record_facts("a1@example.test", auth=AuthStatus.ok)
+            mid = env.deploy.start_preset(pid)[0]
+            env.deploy.apply_allocation_result(
+                mid, allocation.AllocationResult(ok=False, error="401", auth_expired=True)
+            )
+            self.assertEqual(env.deploy.get_record(mid).phase, MachinePhase.alloc_failed)
+            self.assertEqual(auth(), AuthStatus.reauth_required)
+
+            # 2. The fresh list before a reconnect reports it.
+            mid = deployed_machine()
+            expired["list"] = True
+            self.assertFalse(env.deploy.reconnect_machine(mid))
+            self.assertEqual(auth(), AuthStatus.reauth_required)
+            expired["list"] = False
+
+            # 3. Releasing the machine reports it.
+            env.deploy.stop_machine(mid)  # ends the reconnect case's machine cleanly
+            mid = deployed_machine()
+            expired["unassign"] = True
+            env.deploy.stop_machine(mid)
+            self.assertEqual(env.deploy.get_record(mid).phase, MachinePhase.release_failed)
+            self.assertEqual(auth(), AuthStatus.reauth_required)
+
     def test_concurrent_deploy_same_model_only_one_succeeds(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             env = _Env(Path(td))
@@ -692,7 +767,7 @@ class TestDeploy(unittest.TestCase):
                 assignments=[ServerAssignment("m-s-1", "G4", "GPU", "STANDARD", "t", "u"), other],
             )
             env.deploy.observe_ccu("a1@example.test", CcuSnapshot(92.5, 8.71, 2, ("G4",), ()))
-            v_run = env.deploy.build_machine_views()[0]
+            v_run = env.deploy.build_machine_views(_no_extras)[0]
             self.assertIsNotNone(v_run.spend)
             assert v_run.spend is not None
             self.assertAlmostEqual(v_run.spend.value, 7.5)
@@ -704,7 +779,7 @@ class TestDeploy(unittest.TestCase):
             env.deploy.observe_ccu("a1@example.test", CcuSnapshot(88.0, 2.0, 1, ("G4",), ()))
             # Subsequent ccu drop (from the other machine) MUST NOT alter frozen spend!
             env.deploy.observe_ccu("a1@example.test", CcuSnapshot(70.0, 2.0, 1, ("G4",), ()))
-            v_end = env.deploy.build_machine_views()[0]
+            v_end = env.deploy.build_machine_views(_no_extras)[0]
             assert v_end.spend is not None
             self.assertAlmostEqual(v_end.spend.value, 12.0)
             self.assertTrue(v_end.spend.final)
@@ -879,7 +954,7 @@ class TestDeploy(unittest.TestCase):
 
             # When endpoint disappears after VM self-release, ended.reason keeps deterministic_failure (NB-6).
             env.deploy.observe_assignments("a1@example.test", [])
-            mv = env.deploy.build_machine_views()[0]
+            mv = env.deploy.build_machine_views(_no_extras)[0]
             self.assertEqual(mv.phase, MachinePhase.ended)
             assert mv.ended is not None
             self.assertEqual(mv.ended.reason, "deterministic_failure")
@@ -898,7 +973,7 @@ class TestDeploy(unittest.TestCase):
             )
             mid = env.deploy.start_preset(pid)[0]
             # NB-2: while allocating, spend MUST be None.
-            self.assertIsNone(env.deploy.build_machine_views()[0].spend)
+            self.assertIsNone(env.deploy.build_machine_views(_no_extras)[0].spend)
 
             rec = env.deploy.get_record(mid)
             assign = ServerAssignment("m-s-f1", "G4", "GPU", "STANDARD", "t", "u")
@@ -920,7 +995,7 @@ class TestDeploy(unittest.TestCase):
                 release_error=None,
             )
             env.deploy.observe_probe(mid, det1)
-            mv1 = env.deploy.build_machine_views()[0]
+            mv1 = env.deploy.build_machine_views(_no_extras)[0]
             assert mv1.failure is not None
             self.assertEqual(mv1.failure.auto_release_at, t0 + 30.0)
 
@@ -939,7 +1014,7 @@ class TestDeploy(unittest.TestCase):
                 release_error=None,
             )
             env.deploy.observe_probe(mid, det2)
-            mv2 = env.deploy.build_machine_views()[0]
+            mv2 = env.deploy.build_machine_views(_no_extras)[0]
             assert mv2.failure is not None
             self.assertEqual(mv2.failure.auto_release_at, t0 + 30.0)
 
@@ -958,7 +1033,7 @@ class TestDeploy(unittest.TestCase):
                 release_error=None,
             )
             env.deploy.observe_probe(mid, nondet)
-            mv3 = env.deploy.build_machine_views()[0]
+            mv3 = env.deploy.build_machine_views(_no_extras)[0]
             assert mv3.failure is not None
             self.assertEqual(mv3.failure.auto_release_at, t0 + 30 * 60.0)
 
@@ -977,7 +1052,7 @@ class TestDeploy(unittest.TestCase):
                 release_error=None,
             )
             env.deploy.observe_probe(mid, n_zero)
-            mv4 = env.deploy.build_machine_views()[0]
+            mv4 = env.deploy.build_machine_views(_no_extras)[0]
             assert mv4.failure is not None
             self.assertIsNone(mv4.failure.auto_release_at)
 
@@ -1093,7 +1168,7 @@ class TestDeploy(unittest.TestCase):
             self.assertEqual(verified_comfy, [(rec.deployment_id, entry_id)])
             # Reload from persisted JSON store to verify view survived persistence.
             env2 = _Env(base)
-            mv = env2.deploy.build_machine_views()[0]
+            mv = env2.deploy.build_machine_views(_no_extras)[0]
             self.assertEqual(mv.instances[0].compute_backend, "cuda")
             self.assertEqual(mv.instances[0].images_done, 5)
             labels = {s.key: s.label for s in mv.steps}
@@ -1687,6 +1762,152 @@ class TestDeploy(unittest.TestCase):
                 env.deploy.start_deploy(valid_off, source_preset_id="p-missing", update_preset=False)
             self.assertEqual(ctx_404.exception.code, ErrorCode.not_found)
 
+    def test_b1_stored_plan_that_cannot_be_bundled_fails_before_upload_and_is_released(self) -> None:
+        for idle_minutes in (30, 0):
+            with self.subTest(idle_minutes=idle_minutes), tempfile.TemporaryDirectory() as td:
+                lock_held_during_release: list[bool] = []
+                unassigned: list[str] = []
+                env_ref: list[_Env] = []
+
+                def unassign_fn(_p: Path, endpoint: str) -> None:
+                    # The release makes network calls: _lock must not be held by this thread then.
+                    lock = env_ref[0].deploy._lock
+                    probe = threading.Thread(target=lambda: lock_held_during_release.append(not _try_lock(lock)))
+                    probe.start()
+                    probe.join()
+                    unassigned.append(endpoint)
+
+                env = _Env(Path(td), unassign_fn=unassign_fn)
+                env_ref.append(env)
+                env.add_ready_account("a1@example.test")
+                pid = env.presets.create(
+                    PresetDraft(
+                        name="旧计划",
+                        idle_minutes=idle_minutes,
+                        machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["minimax-h3"])],
+                    )
+                )
+                mid = env.deploy.start_preset(pid)[0]
+                env.deploy.apply_allocation_result(
+                    mid, allocation.AllocationResult(ok=True, assignment=ServerAssignment("m-s-old", "G4", "GPU", "STANDARD", "t", "u"))
+                )
+                # A plan stored before the upgrade names the package that was renamed since.
+                with env.deploy._lock:
+                    args = env.deploy._machines[mid].plan["instances"][0]["entry"]["engine_args"]
+                    args["custom_nodes"] = [{"name": "h3_router", "source": "comfy_assets/custom_nodes/h3_router"}]
+
+                env.deploy._bootstrap_vm(mid)
+
+                rec = env.deploy.get_record(mid)
+                # Nothing opened, nothing uploaded (the stop path only asks a master to exit, if any).
+                self.assertEqual([c.argv for c in env.ssh_runner.calls if c.argv[-3:-1] != ["-O", "exit"]], [])
+                self.assertEqual(env.popen_calls, [])
+                self.assertTrue(rec.failure["deterministic"])
+                self.assertIn("该部署由旧版本发起，内置节点已变更，请重新部署", rec.failure["message"])
+                self.assertIn("h3_router", rec.failure["message"])
+                if idle_minutes == 0:
+                    self.assertEqual(rec.phase, MachinePhase.failed)  # no automatic release of any kind
+                    self.assertEqual(unassigned, [])
+                else:
+                    self.assertEqual(rec.phase, MachinePhase.ended)
+                    self.assertEqual(rec.ended_reason, "deterministic_failure")
+                    self.assertEqual(unassigned, ["m-s-old"])
+                    self.assertEqual(lock_held_during_release, [False])
+
+    def test_bootstrap_records_uploaded_workflow_hashes_even_when_empty(self) -> None:
+        """{} marks a machine deployed by this version (no bundled workflow); None marks an older one."""
+        for model_id, expected in (
+            ("qwen3-8b-fp8", {}),
+            ("qwen-image-2.1-uc", {"qwen_image_auto_api.json": hashlib.sha256(
+                (Path(__file__).resolve().parents[2] / "comfy_assets" / "workflows" / "qwen_image_auto_api.json").read_bytes()
+            ).hexdigest()}),
+        ):
+            with self.subTest(model=model_id), tempfile.TemporaryDirectory() as td:
+                env = _Env(Path(td))
+                env.add_ready_account("a1@example.test")
+                pid = env.presets.create(
+                    PresetDraft(name="哈希", idle_minutes=30, machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=[model_id])])
+                )
+                mid = env.deploy.start_preset(pid)[0]
+                env.deploy.apply_allocation_result(
+                    mid, allocation.AllocationResult(ok=True, assignment=ServerAssignment("m-s-h", "G4", "GPU", "STANDARD", "t", "u"))
+                )
+                self.assertIsNone(env.deploy.get_record(mid).workflow_sha256)
+                env.deploy._bootstrap_vm(mid)
+                rec = env.deploy.get_record(mid)
+                self.assertEqual(rec.workflow_sha256, expected)
+                self.assertEqual(len(env.popen_calls), 1)  # the agent still starts
+                self.assertEqual(env.store.read()["machines"][mid]["workflow_sha256"], expected)  # persisted
+
+    def test_asset_less_comfyui_model_is_offered_no_entry_reason_once_forwardable(self) -> None:
+        def strip_assets(d: dict) -> None:
+            for m in d["models"]:
+                if m["id"] == "qwen-image-2.1-uc":
+                    m["engine_args"].pop("custom_nodes")
+                    m["engine_args"].pop("workflows")
+
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td), catalog_mutate=strip_assets)
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(name="无工作流", idle_minutes=30, machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen-image-2.1-uc"])])
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            env.deploy.apply_allocation_result(
+                mid, allocation.AllocationResult(ok=True, assignment=ServerAssignment("m-s-n", "G4", "GPU", "STANDARD", "t", "u"))
+            )
+            env.deploy._bootstrap_vm(mid)
+            self.assertEqual(env.deploy.get_record(mid).workflow_sha256, {})
+            service = GenerateService(deploy=env.deploy, project_root=env.cfg.project_root)
+
+            def generate_reason() -> str | None:
+                return env.deploy.build_machine_views(lambda r, i: (service.instance_action(r, i), None))[0].instances[0].generate.reason
+
+            self.assertEqual(generate_reason(), not_ready_text(RouteState.deploying))  # still deploying: not "old"
+            with env.deploy._lock:
+                m = env.deploy._machines[mid]
+                m.phase = MachinePhase.running
+                m.instances[0].state = InstanceState.ready
+                m.instances[0].forward_ready = True
+                m.instances[0].sock_path = str(Path(td) / "fwd.sock")
+            env.deploy.refresh_routes()
+            self.assertEqual(generate_reason(), NO_ENTRY_WORKFLOW)
+            view = env.deploy.build_machine_views(lambda r, i: (service.instance_action(r, i), None))[0]
+            self.assertEqual(view.label, "机器 1 · G4 · a***")
+
+    def test_route_publication_is_observed_inside_the_lock_in_order(self) -> None:
+        seen: list[tuple[bool, Any]] = []
+        env_ref: list[_Env] = []
+
+        def observe(snap: Any) -> None:
+            held = []
+            if env_ref:
+                probe = threading.Thread(target=lambda: held.append(not _try_lock(env_ref[0].deploy._lock)))
+                probe.start()
+                probe.join()
+            seen.append((held == [True], snap))
+
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td))
+            env.deploy.observe_routes(observe)
+            env_ref.append(env)
+            seen.clear()
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(name="发布", idle_minutes=30, machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen-image-2.1-uc"])])
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            env.deploy.apply_allocation_result(
+                mid, allocation.AllocationResult(ok=True, assignment=ServerAssignment("m-s-p", "G4", "GPU", "STANDARD", "t", "u"))
+            )
+            self.assertTrue(seen)
+            self.assertTrue(all(held for held, _ in seen))  # every publication observed under the lock
+            # A publication from a caller that holds no lock (refresh after a catalog write, startup).
+            seen.clear()
+            snap = env.deploy.refresh_routes()
+            self.assertEqual([(held, s is snap) for held, s in seen], [(True, True)])
+            self.assertIs(env.deploy.routes(), snap)
+
     def test_phase3_bootstrap_vm_bundles_comfy_custom_nodes_and_workflows_via_extra_files(self) -> None:
         import io
         import tarfile
@@ -1724,8 +1945,8 @@ class TestDeploy(unittest.TestCase):
                 names = set(tf.getnames())
             self.assertIn("agent/engines/comfy_assets.py", names)
             self.assertIn("comfy_assets/.manifest.json", names)
-            self.assertIn("comfy_assets/custom_nodes/h3_router/__init__.py", names)
-            self.assertIn("comfy_assets/custom_nodes/h3_router/router.py", names)
+            self.assertIn("comfy_assets/custom_nodes/colab_routers/__init__.py", names)
+            self.assertIn("comfy_assets/custom_nodes/colab_routers/h3.py", names)
             self.assertIn("comfy_assets/workflows/h3_auto_api.json", names)
 
 

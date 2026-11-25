@@ -278,14 +278,12 @@ class TestVm(unittest.TestCase):
             self.assertEqual(len(runner.calls), calls_before)
 
     def test_collect_comfy_bundle_files_builds_manifest_and_cross_checks_workflows(self) -> None:
-        from manager.catalog import CatalogLoadError
-
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            cn_dir = root / "comfy_assets" / "custom_nodes" / "h3_router"
+            cn_dir = root / "comfy_assets" / "custom_nodes" / "colab_routers"
             cn_dir.mkdir(parents=True)
             (cn_dir / "__init__.py").write_text("NODE_CLASS_MAPPINGS = {}\n", encoding="utf-8")
-            (cn_dir / "router.py").write_text("FPS = 24\n", encoding="utf-8")
+            (cn_dir / "h3.py").write_text("FPS = 24\n", encoding="utf-8")
             (cn_dir / "__pycache__").mkdir()
             (cn_dir / "__pycache__" / "junk.pyc").write_bytes(b"pyc")
 
@@ -317,7 +315,7 @@ class TestVm(unittest.TestCase):
                                     {"target": "model_patches/cn_union.safetensors"},
                                 ],
                                 "custom_nodes": [
-                                    {"name": "h3_router", "source": "comfy_assets/custom_nodes/h3_router"}
+                                    {"name": "colab_routers", "source": "comfy_assets/custom_nodes/colab_routers"}
                                 ],
                                 "workflows": [
                                     {"name": "h3_auto_api.json", "source": "comfy_assets/workflows/h3_auto_api.json"}
@@ -329,14 +327,14 @@ class TestVm(unittest.TestCase):
             }
 
             extra = vm.collect_comfy_bundle_files(root, plan)
-            self.assertIn("comfy_assets/custom_nodes/h3_router/__init__.py", extra)
-            self.assertIn("comfy_assets/custom_nodes/h3_router/router.py", extra)
+            self.assertIn("comfy_assets/custom_nodes/colab_routers/__init__.py", extra)
+            self.assertIn("comfy_assets/custom_nodes/colab_routers/h3.py", extra)
             self.assertIn("comfy_assets/workflows/h3_auto_api.json", extra)
             self.assertIn("comfy_assets/.manifest.json", extra)
             self.assertFalse(any("__pycache__" in k for k in extra))
 
             manifest = json.loads(extra["comfy_assets/.manifest.json"].decode("utf-8"))
-            self.assertEqual(set(manifest["custom_nodes"]["h3_router"].keys()), {"__init__.py", "router.py"})
+            self.assertEqual(set(manifest["custom_nodes"]["colab_routers"].keys()), {"__init__.py", "h3.py"})
             self.assertIn("h3_auto_api.json", manifest["workflows"])
 
             # Workflow referencing undeclared weight fails loudly via shared validate_comfy_graph_loaders!
@@ -346,8 +344,9 @@ class TestVm(unittest.TestCase):
                 "inputs": {"lora_name": "missing_lora.safetensors"},
             }
             (wf_dir / "h3_auto_api.json").write_text(json.dumps(bad_wf), encoding="utf-8")
-            with self.assertRaises(CatalogLoadError):
+            with self.assertRaises(ValueError) as loader_ctx:
                 vm.collect_comfy_bundle_files(root, plan)
+            self.assertIn("lora_name='missing_lora.safetensors'", str(loader_ctx.exception))
 
             # Invalid workflow JSON rejected.
             (wf_dir / "h3_auto_api.json").write_text("{not-json", encoding="utf-8")

@@ -15,7 +15,7 @@ from agent.protocol import BASE_PORT
 from agent.status import StatusStore
 from manager.catalog import load_catalog
 from manager.placement import instance_plan
-from tests.fixtures.catalog import REAL_CATALOG_PATH
+from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH
 from tests.fixtures.fakes import FakeClock
 
 
@@ -60,7 +60,7 @@ class _FakeSequentialEngine(Engine):
 class TestAgentPlan(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.catalog = load_catalog(REAL_CATALOG_PATH)
+        cls.catalog = load_catalog(REAL_CATALOG_PATH, PROJECT_ROOT)
 
     def _build_two_instance_plan_dict(self) -> dict[str, Any]:
         return instance_plan(

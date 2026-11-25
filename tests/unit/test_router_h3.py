@@ -1,17 +1,19 @@
-"""Isolated unit tests for H3AutoRouter pure routing logic and unified workflow (stdlib only)."""
+"""Isolated unit tests for the H3 entry node (colab_routers), its routing logic, and the built workflow."""
 
 from __future__ import annotations
 
 import base64
-import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from comfy_assets.custom_nodes import h3_router
-from comfy_assets.custom_nodes.h3_router import router as r
+from comfy_assets.custom_nodes import colab_routers
+from comfy_assets.custom_nodes.colab_routers import h3 as r
+from comfy_assets.custom_nodes.colab_routers import media, nodes_h3
 from comfy_assets.workflows import build_h3_workflow
+from comfy_assets.workflows.catalog_weights import weight_names
+from comfy_assets.workflows.workflow_format import find_entry, stages
 
 WORKFLOW_JSON_PATH = (
     Path(__file__).resolve().parents[2] / "comfy_assets" / "workflows" / "h3_auto_api.json"
@@ -41,8 +43,10 @@ def _base_req(**kw):
         "ref_audios": "",
         "control_video": "",
         "control_type": "depth",
+        "control_strength": 1.0,
         "seconds": 0.0,
         "aspect_ratio": "auto",
+        "ref_image_size": "match",
         "megapixels": 1.04,
         "upscale": 1.0,
         "turbo": True,
@@ -75,7 +79,7 @@ class TestH3Router(unittest.TestCase):
         for mode, prompt, ni, nv, na, expected in cases:
             self.assertEqual(r.decide_mode(mode, prompt, ni, nv, na), expected)
         for bad_mode, ni in (("i2v", 0), ("flf2v", 1), ("bogus", 0)):
-            with self.assertRaises(r.RouterError):
+            with self.assertRaises(media.RouterError):
                 r.decide_mode(bad_mode, "", ni, 0, 0)
 
     def test_canvas_size_and_plan_canvas_grid_and_caps(self) -> None:
@@ -108,7 +112,7 @@ class TestH3Router(unittest.TestCase):
             self.assertEqual((b, f), (base, final))
             self.assertLessEqual(f[0] * f[1], r.MAX_UPSCALED_PIXELS)
         for bad_factor in (0.5, 2.5):
-            with self.assertRaises(r.RouterError):
+            with self.assertRaises(media.RouterError):
                 r.plan_canvas(16 / 9, 1.04, bad_factor)
 
     def test_frame_count_snaps_to_17k_plus_5(self) -> None:
@@ -138,17 +142,22 @@ class TestH3Router(unittest.TestCase):
         )
 
     def test_split_specs_json_lines_and_commas(self) -> None:
-        self.assertEqual(r.split_specs(""), [])
-        self.assertEqual(r.split_specs("a.png\n\n h3/b.png \n"), ["a.png", "h3/b.png"])
+        self.assertEqual(media.split_specs(""), [])
+        self.assertEqual(media.split_specs("a.png\n\n h3/b.png \n"), ["a.png", "h3/b.png"])
         self.assertEqual(
-            r.split_specs("https://cdn.x/w_500,h_300/a.jpg\nshot 1, take 2.png"),
+            media.split_specs("https://cdn.x/w_500,h_300/a.jpg\nshot 1, take 2.png"),
             ["https://cdn.x/w_500,h_300/a.jpg", "shot 1, take 2.png"],
         )
-        self.assertEqual(r.split_specs('["a.png", "h3/b.png"]'), ["a.png", "h3/b.png"])
+        self.assertEqual(media.split_specs('["a.png", "h3/b.png"]'), ["a.png", "h3/b.png"])
         uri = "data:image/png;base64,AAAA"
-        self.assertEqual(r.split_specs(uri + "\nx.png"), [uri, "x.png"])
-        with self.assertRaises(r.RouterError):
-            r.split_specs("[bad json")
+        self.assertEqual(media.split_specs(uri + "\nx.png"), [uri, "x.png"])
+        with self.assertRaises(media.RouterError):
+            media.split_specs("[bad json")
+        # What programs write (join_specs) reads back unchanged for any name.
+        for names in ([], ["[draft].png"], ["[a].png", "b\nc.png", " x, y.png"[1:]], ["https://cdn.x/w_500,h_300/a.jpg"]):
+            self.assertEqual(media.split_specs(media.join_specs(names)), names)
+        with self.assertRaises(media.RouterError):
+            media.join_specs([""])
 
     def test_media_resolver_paths_ssrf_toggle_and_data_uri(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -156,13 +165,13 @@ class TestH3Router(unittest.TestCase):
             (root / "h3").mkdir()
             sq = root / "h3" / "sq.jpg"
             sq.write_bytes(b"img")
-            res = r.MediaResolver(root)
+            res = media.MediaResolver(root)
 
             self.assertEqual(res.resolve("h3/sq.jpg"), str(sq.resolve()))
             for bad in ("../etc/passwd", "/etc/passwd", "h3/../../x"):
-                with self.assertRaises(r.RouterError):
+                with self.assertRaises(media.RouterError):
                     res.resolve(bad)
-            with self.assertRaisesRegex(r.RouterError, "not found"):
+            with self.assertRaisesRegex(media.RouterError, "not found"):
                 res.resolve("missing.png")
 
             for url in (
@@ -172,11 +181,11 @@ class TestH3Router(unittest.TestCase):
                 "http://10.0.0.1/a.png",
                 "http://[::1]/a.png",
             ):
-                with self.assertRaises(r.RouterError):
+                with self.assertRaises(media.RouterError):
                     res.resolve(url)
 
-            with self.assertRaisesRegex(r.RouterError, "disabled"):
-                r.MediaResolver(root, allow_urls=False).resolve("https://example.com/a.png")
+            with self.assertRaisesRegex(media.RouterError, "disabled"):
+                media.MediaResolver(root, allow_urls=False).resolve("https://example.com/a.png")
 
             payload = b"\x89PNG\r\n\x1a\nfake"
             uri = "data:image/png;base64," + base64.b64encode(payload).decode("ascii")
@@ -189,7 +198,7 @@ class TestH3Router(unittest.TestCase):
             root = Path(td)
             for name in ("portrait.png", "land.png", "clay.mp4", "short.mp4", "voice.wav", "silent.mp4"):
                 (root / name).write_bytes(b"x")
-            res = r.MediaResolver(root)
+            res = media.MediaResolver(root)
 
             def fake_img(path: str) -> _FakeTensor:
                 if path.endswith("portrait.png"):
@@ -249,35 +258,93 @@ class TestH3Router(unittest.TestCase):
             self.assertEqual(ctrl["control_video"].shape[0], 158)
             self.assertEqual(ctrl["control_video"].tag, "gray")
 
+            # The control video is a media list like the other media inputs (what clients and 生成 write).
+            listed = r.route(_base_req(control_video=media.join_specs(["clay.mp4"])), res, video_loader=fake_vid)
+            self.assertEqual(listed["control_video"].shape[0], ctrl["control_video"].shape[0])
+            with self.assertRaisesRegex(media.RouterError, "at most 1 control video"):
+                r.route(_base_req(control_video=media.join_specs(["clay.mp4", "short.mp4"])), res, video_loader=fake_vid)
+
             # error paths
-            with self.assertRaises(r.RouterError):
+            with self.assertRaises(media.RouterError):
                 r.route(_base_req(images="\n".join(["portrait.png"] * 10)), res, image_loader=fake_img)
-            with self.assertRaises(r.RouterError):
+            with self.assertRaises(media.RouterError):
                 r.route(_base_req(ref_audios="silent.mp4"), res, audio_loader=fake_aud)
-            with self.assertRaises(r.RouterError):
+            with self.assertRaises(media.RouterError):
                 r.route(_base_req(aspect_ratio="5:4"), res)
 
     def test_h3_auto_router_schema_and_zero_heavy_deps_at_import(self) -> None:
-        inputs = h3_router.H3AutoRouter.INPUT_TYPES()["required"]
-        self.assertIn("sparse_attn", inputs)
-        self.assertIn("fast_decode", inputs)
+        self.assertIs(colab_routers.NODE_CLASS_MAPPINGS["H3AutoRouter"], nodes_h3.H3AutoRouter)
+        inputs = nodes_h3.H3AutoRouter.INPUT_TYPES()["required"]
         self.assertTrue(inputs["sparse_attn"][1]["default"])
         self.assertTrue(inputs["fast_decode"][1]["default"])
-        for out_name in ("use_turbo", "use_sparse_attn", "use_fast_decode"):
-            self.assertIn(out_name, h3_router.OUTPUT_INDEX)
+        for out_name in ("use_turbo", "use_sparse_attn", "use_fast_decode", "ref_image_size", "control_strength"):
+            self.assertIn(out_name, nodes_h3.OUTPUT_INDEX)
         # Pure stdlib import guarantee in manager venv
         for heavy in ("torch", "av", "kornia", "folder_paths"):
             self.assertNotIn(heavy, sys.modules)
 
-    def test_workflow_build_matches_json_and_enforces_decision18_wiring(self) -> None:
-        built = build_h3_workflow.build()
-        disk = json.loads(WORKFLOW_JSON_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(built, disk)
+    def test_entry_node_definition_carries_every_form_need_in_chinese(self) -> None:
+        inputs = nodes_h3.H3AutoRouter.INPUT_TYPES()["required"]
+        # The two parameters that used to sit on other nodes, with the pinned node's options and range.
+        self.assertEqual(inputs["ref_image_size"][0], ["match", "max"])
+        self.assertEqual(inputs["ref_image_size"][1]["default"], "match")
+        strength = inputs["control_strength"][1]
+        self.assertEqual((strength["default"], strength["min"], strength["max"], strength["step"]), (1.0, 0.0, 10.0, 0.01))
+        for name, (kind, opts) in inputs.items():
+            with self.subTest(input=name):
+                self.assertIn("default", opts)
+                self.assertTrue(any("\u4e00" <= ch <= "\u9fff" for ch in opts["display_name"]) or opts["display_name"] == "Shift")
+                self.assertTrue(any("\u4e00" <= ch <= "\u9fff" for ch in opts["tooltip"]))
+                self.assertIsInstance(opts["advanced"], bool)
+                if isinstance(kind, list):
+                    labels = opts.get("colab_option_labels", {})
+                    self.assertTrue(set(labels) <= set(kind))
+        self.assertEqual(
+            {n: o["colab_media"] for n, (_, o) in inputs.items() if "colab_media" in o},
+            {
+                "images": {"kind": "image", "max": 9},
+                "ref_videos": {"kind": "video", "max": 3},
+                "ref_audios": {"kind": "audio", "max": 3},
+                "control_video": {"kind": "video", "max": 1},
+            },
+        )
+        self.assertEqual([n for n, (_, o) in inputs.items() if not o["advanced"]], ["prompt", "mode", "images", "seconds", "aspect_ratio"])
 
-        # Verify all 11 model files match Decision #17/#18 filenames
-        self.assertEqual(built["lora_fl2va"]["inputs"]["lora_name"], "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors")
-        self.assertEqual(built["lora_ref2va"]["inputs"]["lora_name"], "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors")
-        self.assertEqual(built["sol_vae"]["inputs"]["vae_name"], "minimax_h3_sol_vae_int8_convrot.safetensors")
+    def test_route_outputs_the_two_moved_parameters_and_checks_them(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            res = media.MediaResolver(td)
+            out = r.route(_base_req(ref_image_size="max", control_strength=0.6), res)
+            self.assertEqual((out["ref_image_size"], out["control_strength"]), ("max", 0.6))
+            with self.assertRaises(media.RouterError):
+                r.route(_base_req(ref_image_size="huge"), res)
+            with self.assertRaises(media.RouterError):
+                r.route(_base_req(control_strength=10.5), res)
+
+    def test_workflow_build_matches_json_and_enforces_decision18_wiring(self) -> None:
+        # Byte for byte: the committed file is exactly what the builder renders.
+        self.assertEqual(build_h3_workflow.render(), WORKFLOW_JSON_PATH.read_text(encoding="utf-8"))
+        built = build_h3_workflow.build()
+        router = nodes_h3.OUTPUT_INDEX
+
+        # The router is the one entry node; its values are the node's own defaults.
+        self.assertEqual(find_entry(built).node_id, "router")
+        defaults = {n: spec[1]["default"] for n, spec in nodes_h3.H3AutoRouter.INPUT_TYPES()["required"].items()}
+        self.assertEqual(built["router"]["inputs"], defaults)
+        # The two moved parameters are links from the router, not literals on other nodes.
+        self.assertEqual(built["r2v"]["inputs"]["ref_image_size"], ["router", router["ref_image_size"]])
+        self.assertEqual(built["cn_apply"]["inputs"]["strength"], ["router", router["control_strength"]])
+        # Stages cover every node, in run order.
+        order, by_node = stages(built)
+        self.assertEqual(order, ["读取素材", "编码提示词", "采样（第一遍）", "潜空间放大", "精修 3 步", "解码视频与音轨", "封装 MP4"])
+        self.assertEqual(set(by_node), set(built))
+
+        # Every loader file name comes from the catalog entry by role.
+        names = weight_names("minimax-h3")
+        self.assertEqual(built["lora_fl2va"]["inputs"]["lora_name"], names["lora_fl2va"])
+        self.assertEqual(built["lora_ref2va"]["inputs"]["lora_name"], names["lora_ref2va"])
+        self.assertEqual(built["sol_vae"]["inputs"]["vae_name"], names["sol_vae"])
+        self.assertEqual(built["clip"]["inputs"]["clip_name"], names["text_encoder"])
+        self.assertEqual(built["cn_patch"]["inputs"]["name"], names["controlnet"])
 
         # Critical ordering: BlockSparseAttention BEFORE MiniMaxH3FunControlNetApply
         sa = built["sparse_attn"]
@@ -285,12 +352,12 @@ class TestH3Router(unittest.TestCase):
         self.assertEqual(sa["inputs"]["model"], ["shift", 0])
         self.assertEqual(sa["inputs"]["selection"], "sol-attn")
         self.assertEqual(sa["inputs"]["selection.tau"], 1.3)
-        self.assertEqual(built["model_sparse"]["inputs"]["switch"], ["router", h3_router.OUTPUT_INDEX["use_sparse_attn"]])
+        self.assertEqual(built["model_sparse"]["inputs"]["switch"], ["router", router["use_sparse_attn"]])
         self.assertEqual(built["cn_apply"]["inputs"]["model"], ["model_sparse", 0])
         self.assertEqual(built["model_final"]["inputs"]["on_false"], ["model_sparse", 0])
 
         # Sol-H3-VAE wired ONLY to final VAEDecode; all encoding nodes stay on standard video_vae
-        self.assertEqual(built["decode_vae"]["inputs"]["switch"], ["router", h3_router.OUTPUT_INDEX["use_fast_decode"]])
+        self.assertEqual(built["decode_vae"]["inputs"]["switch"], ["router", router["use_fast_decode"]])
         self.assertEqual(built["decode_vae"]["inputs"]["on_true"], ["sol_vae", 0])
         self.assertEqual(built["decode_vae"]["inputs"]["on_false"], ["vae", 0])
         self.assertEqual(built["decode"]["inputs"]["vae"], ["decode_vae", 0])
@@ -300,7 +367,7 @@ class TestH3Router(unittest.TestCase):
         # Sampler lazy switch + SaveVideo flat keys + pass-2 frozen audio
         self.assertEqual(built["sampler_turbo"]["inputs"]["sampler_name"], "euler")
         self.assertEqual(built["sampler_full"]["inputs"]["sampler_name"], "res_multistep")
-        self.assertEqual(built["sampler"]["inputs"]["switch"], ["router", h3_router.OUTPUT_INDEX["use_turbo"]])
+        self.assertEqual(built["sampler"]["inputs"]["switch"], ["router", router["use_turbo"]])
         self.assertEqual(built["save"]["class_type"], "SaveVideo")
         self.assertEqual(built["save"]["inputs"]["format"], "mp4")
         self.assertEqual(built["save"]["inputs"]["format.codec"], "h264")

@@ -16,30 +16,20 @@ usage() {
   exit 1
 }
 
+# shellcheck source=scripts/colab_env.sh
+source "$HERE/scripts/colab_env.sh"
+
 resolve_python() {
-  if [[ -n "${COLAB_MANAGER_PYTHON:-}" ]]; then
-    printf '%s\n' "$COLAB_MANAGER_PYTHON"
-    return
-  fi
-  local colab_bin shebang py
-  colab_bin=$(command -v colab 2>/dev/null || true)
-  if [[ -z "$colab_bin" ]]; then
-    echo "缺少 colab 命令：请先执行 uv tool install google-colab-cli" >&2
-    exit 1
-  fi
-  shebang=$(head -n 1 "$colab_bin" 2>/dev/null || true)
-  if [[ "$shebang" == "#!"* ]]; then
-    py="${shebang#\#!}"
-    py="${py#/usr/bin/env }"
-    py="${py## }"
-    py="${py%% *}"
-    if [[ -x "$py" ]]; then
-      printf '%s\n' "$py"
-      return
-    fi
-  fi
-  echo "无法从 $colab_bin 解析 Python 解释器" >&2
-  exit 1
+  colab_env_python || exit 1
+}
+
+# Best effort, like the desktop notification: a missing opener never fails the start.
+open_url() {
+  [[ -n "${COLAB_MANAGER_NO_OPEN:-}" ]] && return 0
+  local opener="xdg-open"
+  [[ "$(uname -s)" == "Darwin" ]] && opener="open"
+  command -v "$opener" >/dev/null 2>&1 || return 0
+  "$opener" "$1" >/dev/null 2>&1 &
 }
 
 _START_URL_FILE=""
@@ -50,19 +40,14 @@ _cleanup_start_files() {
   if [[ -n "$_START_ERR_FILE" ]]; then rm -f "${_START_ERR_FILE:?}"; fi
 }
 
-_is_live_manager_pid() {
-  local pid="$1"
+# Decision #13: the reuse path starts no Python and reads no command line. The saved address
+# must answer its ping with the process id recorded in the PID file (PingView.pid).
+_ping_matches_pid() {
+  local url="$1" pid="$2" ping_pid
   [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 0 )) || return 1
-  kill -0 "$pid" 2>/dev/null || return 1
-  [[ -r "/proc/$pid/cmdline" ]] || return 1
-  local prev="" tok=""
-  while IFS= read -r -d '' tok || [[ -n "$tok" ]]; do
-    if [[ "$prev" == "-m" && "$tok" == "manager" ]]; then
-      return 0
-    fi
-    prev="$tok"
-  done < "/proc/$pid/cmdline"
-  return 1
+  ping_pid=$(curl -fsS --noproxy '*' --max-time 2 "${url}/api/ping" 2>/dev/null \
+    | sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+  [[ -n "$ping_pid" && "$ping_pid" == "$pid" ]]
 }
 
 cmd_start() {
@@ -72,15 +57,16 @@ cmd_start() {
   if [[ -f "$PID_FILE" && -f "$URL_FILE" ]]; then
     existing_pid=$(head -n 1 "$PID_FILE" 2>/dev/null | tr -d '[:space:]')
     saved_url=$(head -n 1 "$URL_FILE" 2>/dev/null | tr -d '\r\n')
-    if [[ -n "$saved_url" ]] && _is_live_manager_pid "$existing_pid" \
-      && curl -fsS --noproxy '*' --max-time 2 "${saved_url}/api/ping" >/dev/null 2>&1; then
+    if [[ -n "$saved_url" ]] && _ping_matches_pid "$saved_url" "$existing_pid"; then
       echo "管理页已就绪（复用运行中实例）：${saved_url}"
-      if [[ -z "${COLAB_MANAGER_NO_OPEN:-}" ]] && command -v xdg-open >/dev/null 2>&1; then
-        xdg-open "$saved_url" >/dev/null 2>&1 &
-      fi
+      open_url "$saved_url"
       return 0
     fi
   fi
+
+  # shellcheck source=scripts/prereqs.sh
+  source "$HERE/scripts/prereqs.sh"
+  ensure_prerequisites "$MGR_CACHE/.start.lock" || exit 1
 
   py=$(resolve_python)
   mkdir -p "$MGR_CACHE"
@@ -144,11 +130,10 @@ cmd_start() {
     exit 1
   fi
 
-  printf '%s\n' "$url" > "${URL_FILE}.tmp" && mv -f "${URL_FILE}.tmp" "$URL_FILE"
+  # Per-process temp name: two starts at once must not move each other's file away.
+  printf '%s\n' "$url" > "${URL_FILE}.tmp.$$" && mv -f "${URL_FILE}.tmp.$$" "$URL_FILE"
   echo "管理页已就绪：${url}"
-  if [[ -z "${COLAB_MANAGER_NO_OPEN:-}" ]] && command -v xdg-open >/dev/null 2>&1; then
-    xdg-open "$url" >/dev/null 2>&1 &
-  fi
+  open_url "$url"
 }
 
 cmd_claude() {

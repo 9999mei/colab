@@ -16,7 +16,7 @@ from manager.oauth import OAuthManager
 from manager.presets import PresetManager
 from manager.ssh_link import MachineSshTarget, SshLink
 from manager.store import JsonStore
-from tests.fixtures.catalog import write_catalog_copy
+from tests.fixtures.catalog import PROJECT_ROOT, write_catalog_copy
 from tests.fixtures.fakes import CommandResult, FakeClock, FakeRunner, make_test_config
 
 
@@ -39,7 +39,7 @@ class TestRelease(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             cfg = make_test_config(base)
-            cat_store = CatalogStore(write_catalog_copy(base / "models.json"))
+            cat_store = CatalogStore(write_catalog_copy(base / "models.json"), PROJECT_ROOT)
             cat_store.reload()
             store = JsonStore(cfg.state_path, dict)
             clock = FakeClock()

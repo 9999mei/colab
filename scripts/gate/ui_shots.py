@@ -22,30 +22,40 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from scripts.gate.colab_python import colab_python  # noqa: E402
+
 FIXTURE_T0_MS = 1795420800000  # Matches scripts/gate/ui_fixtures.py:_T0 (2026-11-23T08:00:00Z)
 DESKTOP_WIDTH = 1280
 MOBILE_WIDTH = 375
-ALL_TABS = ("running", "presets", "accounts", "gateway", "catalog")
 
 
-def _find_colab_python() -> Path | None:
-    colab_bin = shutil.which("colab")
-    if not colab_bin:
-        return None
-    first_line = Path(colab_bin).read_text(encoding="utf-8", errors="replace").splitlines()[0]
-    if not first_line.startswith("#!"):
-        return None
-    parts = first_line[2:].strip().split()
-    exe = Path(parts[0])
-    if exe.name == "env" and len(parts) >= 2:
-        resolved = shutil.which(parts[1])
-        exe = Path(resolved) if resolved else exe
-    return exe if exe.is_file() else None
+
+def page_tabs() -> tuple[str, ...]:
+    """The tab order has one source, the page's own nav (manager/web/index.html `.nav-item[data-tab]`)."""
+    html = (PROJECT_ROOT / "manager" / "web" / "index.html").read_text(encoding="utf-8")
+    tabs = tuple(re.findall(r'<button[^>]*class="nav-item[^"]*"[^>]*data-tab="([a-z]+)"', html))
+    if not tabs:
+        raise RuntimeError("no .nav-item[data-tab] buttons found in manager/web/index.html")
+    return tabs
+
+
+ALL_TABS = page_tabs()
+
+# macOS: Chrome must be started by its bundle executable. Reached through a renamed PATH symlink
+# its helper processes cannot find their rendezvous service and die, and DevTools never answers.
+MACOS_CHROME_BUNDLES = (
+    "Google Chrome.app/Contents/MacOS/Google Chrome",
+    "Chromium.app/Contents/MacOS/Chromium",
+)
+LINUX_CHROME_NAMES = ("google-chrome", "chromium", "chromium-browser")
 
 
 def _ensure_venv_if_needed() -> None:
@@ -54,18 +64,25 @@ def _ensure_venv_if_needed() -> None:
         return
     except ModuleNotFoundError:
         pass
-    venv_py = _find_colab_python()
-    if venv_py is None or Path(sys.executable) == venv_py:
-        raise RuntimeError("pydantic not importable and colab venv Python not found")
+    venv_py = colab_python(PROJECT_ROOT)
+    if Path(sys.executable) == venv_py:
+        raise RuntimeError(f"pydantic not importable in the colab interpreter {venv_py}")
     os.execv(str(venv_py), [str(venv_py), str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
 def _find_chrome() -> str:
-    for name in ("google-chrome", "chromium", "chromium-browser"):
+    if sys.platform == "darwin":
+        roots = (Path("/Applications"), Path.home() / "Applications")
+        candidates = [root / bundle for root in roots for bundle in MACOS_CHROME_BUNDLES]
+        for exe in candidates:
+            if exe.is_file():
+                return str(exe)
+        raise RuntimeError("Chrome/Chromium app bundle not found: " + ", ".join(str(c) for c in candidates))
+    for name in LINUX_CHROME_NAMES:
         found = shutil.which(name)
         if found:
             return found
-    raise RuntimeError("headless Chrome/Chromium binary not found on PATH")
+    raise RuntimeError(f"headless Chrome/Chromium not found on PATH (looked for {', '.join(LINUX_CHROME_NAMES)})")
 
 
 # ---------- Minimal stdlib RFC 6455 client for local Chrome DevTools Protocol ----------
@@ -209,10 +226,11 @@ class _CdpClient:
                 self._sock.settimeout(15.0)
                 return msg.get("params") or {}
 
-    def eval_js(self, expr: str) -> Any:
+    def eval_js(self, expr: str, *, user_gesture: bool = False) -> Any:
+        """user_gesture: evaluate as a user action (a link with target=_blank then opens its new tab)."""
         res = self.call(
             "Runtime.evaluate",
-            {"expression": expr, "returnByValue": True, "awaitPromise": True},
+            {"expression": expr, "returnByValue": True, "awaitPromise": True, "userGesture": user_gesture},
         )
         if "exceptionDetails" in res:
             raise RuntimeError(f"JS exception: {res['exceptionDetails']}")
@@ -297,6 +315,8 @@ class _HeadlessChrome:
         self.work_dir = work_dir
         self.prof_dir = work_dir / "chrome-prof"
         self.tmp_dir = work_dir / "chrome-tmp"
+        self.stderr_log = work_dir.parent / "chrome-stderr.log"
+        self.debug_port: int | None = None
         self.proc: subprocess.Popen[bytes] | None = None
         self.cdp: _CdpClient | None = None
 
@@ -309,25 +329,25 @@ class _HeadlessChrome:
         env = dict(os.environ)
         env["TMPDIR"] = str(self.tmp_dir)
         chrome_bin = _find_chrome()
-        self.proc = subprocess.Popen(
-            [
-                chrome_bin,
-                "--headless=new",
-                "--no-sandbox",
-                "--disable-gpu",
-                "--disable-dev-shm-usage",
-                "--remote-debugging-port=0",
-                f"--user-data-dir={self.prof_dir}",
-                "about:blank",
-            ],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        assert self.proc.stderr is not None
-        ws_browser_url = self._read_ws_url(self.proc.stderr)
-        debug_port = urlsplit(ws_browser_url).port
-        with urlopen(f"http://127.0.0.1:{debug_port}/json", timeout=5) as resp:
+        # Chrome's error output goes to a file: an undrained pipe can fill up and stall Chrome.
+        with self.stderr_log.open("wb") as err_fp:
+            self.proc = subprocess.Popen(
+                [
+                    chrome_bin,
+                    "--headless=new",
+                    "--no-sandbox",
+                    "--disable-gpu",
+                    "--disable-dev-shm-usage",
+                    "--remote-debugging-port=0",
+                    f"--user-data-dir={self.prof_dir}",
+                    "about:blank",
+                ],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=err_fp,
+            )
+        self.debug_port = self._wait_debug_port()
+        with urlopen(f"http://127.0.0.1:{self.debug_port}/json", timeout=5) as resp:
             targets = json.loads(resp.read().decode("utf-8"))
         page_target = next((t for t in targets if t.get("type") == "page"), targets[0])
         self.cdp = _CdpClient(page_target["webSocketDebuggerUrl"])
@@ -335,19 +355,29 @@ class _HeadlessChrome:
         self.cdp.call("Runtime.enable")
         return self.cdp
 
-    def _read_ws_url(self, stream: Any) -> str:
+    def page_targets(self) -> list[dict[str, Any]]:
+        """Every open tab ({id, url, webSocketDebuggerUrl, ...}); a second _CdpClient can attach to one."""
+        with urlopen(f"http://127.0.0.1:{self.debug_port}/json/list", timeout=5) as resp:
+            return [t for t in json.loads(resp.read().decode("utf-8")) if t.get("type") == "page"]
+
+    def close_target(self, target_id: str) -> None:
+        with urlopen(f"http://127.0.0.1:{self.debug_port}/json/close/{target_id}", timeout=5) as resp:
+            resp.read()
+
+    def _wait_debug_port(self) -> int:
+        """Port Chrome writes to <profile>/DevToolsActivePort once DevTools listens."""
+        active = self.prof_dir / "DevToolsActivePort"
         deadline = time.monotonic() + 15.0
-        buf = ""
+        assert self.proc is not None
         while time.monotonic() < deadline:
-            line = stream.readline()
-            if not line:
+            lines = active.read_text(encoding="utf-8").splitlines() if active.is_file() else []
+            if len(lines) >= 2 and lines[0].strip().isdigit():
+                return int(lines[0].strip())
+            if self.proc.poll() is not None:
                 break
-            text = line.decode("utf-8", errors="replace")
-            buf += text
-            m = re.search(r"DevTools listening on (ws://\S+)", text)
-            if m:
-                return m.group(1)
-        raise RuntimeError(f"Chrome failed to start DevTools:\n{buf}")
+            time.sleep(0.05)
+        tail = self.stderr_log.read_text(encoding="utf-8", errors="replace")[-4000:]
+        raise RuntimeError(f"Chrome failed to start DevTools (exit={self.proc.poll()}), stderr {self.stderr_log}:\n{tail}")
 
     def __exit__(self, *_exc: Any) -> None:
         if self.cdp is not None:
@@ -371,18 +401,23 @@ class _HeadlessChrome:
 
 
 class _FixtureServer:
-    """Read-only fake API server serving real manager/web/{index.html,app.js} + state fixtures."""
+    """Read-only fake API server serving the real page assets (manager.server.STATIC_FILES) + state fixtures."""
 
     def __init__(self, web_dir: Path, fixtures: dict[str, dict[str, Any]]) -> None:
+        from scripts.gate.fixture_api import FixtureApi
+
         self.web_dir = web_dir
         self.fixtures = fixtures
         self.current_name = next(iter(fixtures))
+        self.api = FixtureApi(PROJECT_ROOT, lambda: self.fixtures[self.current_name])
         self.state_requests = 0
         self.log_requests = 0
         self._httpd: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     def start(self) -> int:
+        from manager.server import STATIC_FILES  # after _ensure_venv_if_needed (needs pydantic)
+
         parent = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -401,10 +436,15 @@ class _FixtureServer:
 
             def do_GET(self) -> None:
                 p = urlsplit(self.path).path
-                if p == "/":
-                    self._send(200, "text/html; charset=utf-8", (parent.web_dir / "index.html").read_bytes())
-                elif p == "/app.js":
-                    self._send(200, "application/javascript; charset=utf-8", (parent.web_dir / "app.js").read_bytes())
+                if parent.api.handles(p):
+                    parent.api.respond(self)
+                elif p in STATIC_FILES:
+                    filename, ctype = STATIC_FILES[p]
+                    asset = parent.web_dir / filename
+                    if asset.is_file():
+                        self._send(200, ctype, asset.read_bytes())
+                    else:
+                        self._send(404, "text/plain; charset=utf-8", f"missing {filename}".encode("utf-8"))
                 elif p == "/api/state":
                     parent.state_requests += 1
                     data = parent.fixtures[parent.current_name]
@@ -428,7 +468,16 @@ class _FixtureServer:
                 else:
                     self._send(404, "application/json; charset=utf-8", b'{"error":{"code":"not_found","message":"not found"}}')
 
+            def do_PUT(self) -> None:
+                parent.api.respond(self)
+
+            def do_DELETE(self) -> None:
+                parent.api.respond(self)
+
             def do_POST(self) -> None:
+                if parent.api.handles(urlsplit(self.path).path):
+                    parent.api.respond(self)
+                    return
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 body = json.loads(raw.decode("utf-8")) if raw else {}
@@ -455,6 +504,7 @@ class _FixtureServer:
         return int(self._httpd.server_address[1])
 
     def stop(self) -> None:
+        self.api.close()
         if self._httpd is not None:
             self._httpd.shutdown()
             self._httpd.server_close()
@@ -489,7 +539,7 @@ _DOM_HEALTH_JS = """(() => {
       if (diff > 1) clippedTables.push({ view: w.closest("section.view")?.dataset.view || "", diff });
     }
   }
-  return { hiddenLeaks, overflowX, brokenAnchors, visibleViews, clippedTables };
+  return { hiddenLeaks, overflowX, brokenAnchors, visibleViews, clippedTables, innerWidth: window.innerWidth };
 })()"""
 
 _NAV_SHIFT_CHECK_JS = """(() => {
@@ -580,13 +630,30 @@ def _capture_shot(
     records: list[dict[str, Any]],
 ) -> None:
     health = cdp.eval_js(_DOM_HEALTH_JS)
+    if health["innerWidth"] != width:
+        raise AssertionError(f"[{name}] layout viewport is {health['innerWidth']} px, expected a true {width} px")
     shot_path = out_dir / f"shot-{name}.png"
     w, h = cdp.screenshot(shot_path, width)
     _assert_health(name, health, cdp.console_errors, cdp.page_errors)
     records.append({"name": name, "path": str(shot_path), "size": f"{w}x{h}"})
 
 
-def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
+def _check_ended_failure(cdp: _CdpClient, srv: _FixtureServer, base: str, shot: Callable[[str, int], None], width: int) -> None:
+    """An ended machine shows its failure message in its history row (the stored-plan failure)."""
+    srv.current_name = "ended"
+    machine = next(m for m in srv.fixtures["ended"]["machines"] if m["phase"] == "ended" and m.get("failure"))
+    cdp.navigate_and_wait_ready(f"{base}/?fixture=ended&width={width}#tab=running", width)
+    cdp.eval_js('document.querySelector(\'[data-slot="sub-btn-history"]\').click()')
+    text = cdp.wait_until(
+        f'(() => {{ const e = document.querySelector("#m-{machine["id"]} [data-slot=\\"mr-err\\"]"); return e && !e.hidden ? e.textContent : null; }})()',
+        desc=f"[ended] failure message of {machine['id']}",
+    )
+    if text != machine["failure"]["message"]:
+        raise AssertionError(f"[ended] row {machine['id']} should show {machine['failure']['message']!r}, shows {text!r}")
+    shot("ended-failure", width)
+
+
+def run_fixture_shots(cdp: _CdpClient, out_dir: Path, chrome: _HeadlessChrome) -> list[dict[str, Any]]:
     fixtures_dir = PROJECT_ROOT / "tests" / "fixtures" / "states"
     fixture_files = sorted(fixtures_dir.glob("*.json"))
     if not fixture_files:
@@ -662,7 +729,7 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
             elif name == "run":
                 tab_ids = cdp.eval_js('[...document.querySelectorAll(".nav-item[data-tab]")].map((b) => b.dataset.tab)')
                 if tuple(tab_ids) != ALL_TABS:
-                    raise AssertionError(f"[run] expected 5 tabs {ALL_TABS}, got {tab_ids}")
+                    raise AssertionError(f"[run] rendered tabs {tab_ids} differ from the page's nav {ALL_TABS}")
                 run_txt = cdp.eval_js('document.getElementById("running").textContent')
                 for expected in ("日常对话", "生图测试（临时微调）", "剩 13.6/96G", "18% · 12核", "26.5% · 12核"):
                     if expected not in run_txt:
@@ -695,7 +762,7 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
                     raise AssertionError(f"[run] 2s poll disrupted running tab or open drawer: {document_check}")
                 cdp.eval_js('document.querySelector(\'[data-action="close-drawer"]\').click()')
 
-                for tab in ("presets", "accounts", "gateway", "catalog"):
+                for tab in ALL_TABS[1:]:
                     cdp.select_tab(tab)
                     _capture_shot(cdp, out_dir, f"run-{tab}", DESKTOP_WIDTH, records)
 
@@ -869,6 +936,17 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path) -> list[dict[str, Any]]:
                 )
                 if dur_after != dur_before:
                     raise AssertionError(f"[ended] NB-1 regression: duration ticked {dur_before} -> {dur_after}")
+
+        from scripts.gate import ui_shots_catalog, ui_shots_generate
+
+        def shot(name: str, width: int) -> None:
+            _capture_shot(cdp, out_dir, f"{name}-{width}", width, records)
+
+        widths = (DESKTOP_WIDTH, MOBILE_WIDTH)
+        ui_shots_generate.run(cdp, srv, chrome, base, shot, widths)
+        ui_shots_catalog.run(cdp, srv, base, shot, widths)
+        for width in widths:
+            _check_ended_failure(cdp, srv, base, shot, width)
     finally:
         cdp.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": script_id})
         srv.stop()
@@ -914,12 +992,11 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         cache_dir=live_dir / "cache",
         colab_bin=Path("/usr/bin/false"),
         ssh_bin=Path("/usr/bin/ssh"),
-        ss_bin=Path("/usr/sbin/ss"),
-        notify_bin=None,
+        lsof_bin=Path("/usr/sbin/lsof"),
         manager_port=0,
         gateway_port=18000,
     )
-    cat_store = CatalogStore(cfg.catalog_path)
+    cat_store = CatalogStore(cfg.catalog_path, cfg.project_root)
     cat_store.reload()
     store = JsonStore(cfg.state_path)
     oauth = OAuthManager()
@@ -1011,7 +1088,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         routes_fn=deploy.routes,
         catalog_store=cat_store,
         max_body=cfg.gateway_max_body,
-        ss_bin=cfg.ss_bin,
+        lsof_bin=cfg.lsof_bin,
     )
     monitor = Monitor(
         config=cfg,
@@ -1276,7 +1353,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
             })"""
         )
         if tuple(init_check["tabs"]) != ALL_TABS:
-            raise AssertionError(f"live-init: expected 5 tabs {ALL_TABS}, got {init_check['tabs']}")
+            raise AssertionError(f"live-init: rendered tabs {init_check['tabs']} differ from the page's nav {ALL_TABS}")
         if init_check["activeCnt"] != "3" or init_check["histCnt"] != "1" or not init_check["umVis"]:
             raise AssertionError(f"live-init: unexpected initial counts/unmanaged: {init_check}")
         for expected in ("19.5% · 12核", "31% · 12核", "计算后端 eager（慢路径）", "已出图 3 张", "已出视频 2 条"):
@@ -1542,7 +1619,18 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         if app.accounts.get_config(email).threshold != 25.0:
             raise AssertionError("backend threshold did not update to 25.0")
 
-        # 10. URL hash reload persistence + Catalog reload
+        # 10. Catalog round trip: delete a model presets reference, repair those presets (1280 and 375)
+        from scripts.gate import ui_shots_catalog
+
+        live_records: list[dict[str, Any]] = []
+
+        def live_shot(name: str, width: int) -> None:
+            _capture_shot(cdp, out_dir, name, width, live_records)
+
+        ui_shots_catalog.run_live_round_trip(cdp, url, app, live_shot, (DESKTOP_WIDTH, MOBILE_WIDTH), account=email)
+        cdp.navigate_and_wait_ready(f"{url}#tab=accounts", DESKTOP_WIDTH)
+
+        # 11. URL hash reload persistence + Catalog reload
         cdp.reload_and_wait_ready(DESKTOP_WIDTH)
         if cdp.eval_js('document.getElementById("accounts").hidden') or cdp.eval_js("location.hash") != "#tab=accounts":
             raise AssertionError("URL hash #tab=accounts did not persist on reload")
@@ -1558,6 +1646,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
             "shot_unmanaged_502_size": f"{w502}x{h502}",
             "shot_deploy_drawer": str(shot_deploy_drawer),
             "shot_deploy_drawer_size": f"{wdep}x{hdep}",
+            "records": live_records,
             "console_errors": len(cdp.console_errors),
             "page_errors": len(cdp.page_errors),
             "checks": [
@@ -1570,6 +1659,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
                 "presets_6col_create_edit_delete_and_stop_running",
                 "history_subtab_not_serving_and_clear_ended_auto_close_drawer",
                 "cross_tab_todo_jump_and_account_threshold",
+                "catalog_delete_inline_confirm_and_preset_repair_1280_375",
                 "tab_hash_reload_persistence_and_catalog_reload",
             ],
         }
@@ -1583,8 +1673,9 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir = out_dir / "_ui_shots_work"
 
-    with _HeadlessChrome(work_dir) as cdp:
-        fixture_records = run_fixture_shots(cdp, out_dir)
+    chrome = _HeadlessChrome(work_dir)
+    with chrome as cdp:
+        fixture_records = run_fixture_shots(cdp, out_dir, chrome)
         live_summary = run_live_manager_wiring_check(cdp, work_dir, out_dir)
 
     print(f"[ui_shots] rendered {len(fixture_records)} fixture screenshots:")
@@ -1592,6 +1683,8 @@ def main() -> int:
         print(f"  - {rec['name']}: {rec['path']} ({rec['size']})")
     print(f"  - unmanaged-502 (live): {live_summary['shot_unmanaged_502']} ({live_summary['shot_unmanaged_502_size']})")
     print(f"  - live-deploy-drawer (live): {live_summary['shot_deploy_drawer']} ({live_summary['shot_deploy_drawer_size']})")
+    for rec in live_summary["records"]:
+        print(f"  - {rec['name']} (live): {rec['path']} ({rec['size']})")
     print(
         f"[ui_shots] PASS - fixtures={len(fixture_records)} live_checks={len(live_summary['checks'])} "
         f"console_errors={live_summary['console_errors']} page_errors={live_summary['page_errors']} layout_shifts=0"

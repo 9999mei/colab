@@ -25,13 +25,13 @@ from manager.presets import PresetManager
 from manager.ssh_link import MasterMissing, SshLink
 from manager.store import JsonStore
 from manager.vm import VmStatus
-from tests.fixtures.catalog import write_catalog_copy
+from tests.fixtures.catalog import PROJECT_ROOT, write_catalog_copy
 from tests.fixtures.fakes import FakeClock, FakeRunner, make_test_config
 
 
 def _setup(td: Path, *, list_fn=None, unassign_fn=None):
     cfg = make_test_config(td)
-    cat_store = CatalogStore(write_catalog_copy(td / "models.json"))
+    cat_store = CatalogStore(write_catalog_copy(td / "models.json"), PROJECT_ROOT)
     cat_store.reload()
     store = JsonStore(cfg.state_path, dict)
     clock = FakeClock(start=1_700_000_000.0)

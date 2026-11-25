@@ -18,7 +18,7 @@ from manager.contract import (
 from manager.placement import AccountFacts
 from manager.presets import PresetManager, apply_create_in_doc, apply_update_in_doc, same_draft
 from manager.store import JsonStore
-from tests.fixtures.catalog import REAL_CATALOG_PATH
+from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH
 
 
 def _sample_draft(name: str = "日常对话", gpu: str = "G4", models: list[str] | None = None) -> PresetDraft:
@@ -38,7 +38,7 @@ def _sample_draft(name: str = "日常对话", gpu: str = "G4", models: list[str]
 class TestPresets(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.catalog = load_catalog(REAL_CATALOG_PATH)
+        cls.catalog = load_catalog(REAL_CATALOG_PATH, PROJECT_ROOT)
 
     def test_preset_crud_create_get_update_delete(self) -> None:
         with tempfile.TemporaryDirectory() as td:

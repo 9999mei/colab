@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Iterator
 from typing import Any, Callable
 
+from manager import vm
 from manager.contract import ImageTestResult, LlmTestResult, VideoTestResult
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -171,32 +172,6 @@ def _build_light_video_smoke_graph(prefix: str) -> dict[str, Any]:
     }
 
 
-def _extract_job_media_output(job: dict[str, Any]) -> dict[str, str] | None:
-    preview = job.get("preview_output")
-    if isinstance(preview, dict) and isinstance(preview.get("filename"), str):
-        return {
-            "filename": str(preview["filename"]),
-            "subfolder": str(preview.get("subfolder") or ""),
-            "type": str(preview.get("type") or "output"),
-        }
-    outputs = job.get("outputs")
-    if isinstance(outputs, dict):
-        for node_out in outputs.values():
-            if not isinstance(node_out, dict):
-                continue
-            for key in ("images", "videos", "gifs"):
-                items = node_out.get(key)
-                if isinstance(items, list):
-                    for item in items:
-                        if isinstance(item, dict) and isinstance(item.get("filename"), str):
-                            return {
-                                "filename": str(item["filename"]),
-                                "subfolder": str(item.get("subfolder") or ""),
-                                "type": str(item.get("type") or "output"),
-                            }
-    return None
-
-
 def _parse_png_dimensions(data: bytes) -> tuple[int, int]:
     if len(data) < 24 or not data.startswith(_PNG_MAGIC) or data[12:16] != b"IHDR":
         raise ApiTestError(f"上游返回内容不是有效 PNG（{len(data)} B）")
@@ -321,6 +296,7 @@ def _run_comfy_smoke_via_gateway(
     route_prefix: str,
     served_name: str,
     graph: dict[str, Any],
+    smoke_prefix: str,
     label: str,
     gateway_port: int,
     api_key: str,
@@ -336,7 +312,7 @@ def _run_comfy_smoke_via_gateway(
     t_start = clock_fn()
     deadline = t_start + max(1.0, timeout)
 
-    payload = json.dumps({"prompt": graph}).encode("utf-8")
+    payload = json.dumps(vm.smoke_prompt_body(graph, smoke_prefix)).encode("utf-8")
     status, body = _gateway_http_request(
         host,
         gateway_port,
@@ -386,7 +362,7 @@ def _run_comfy_smoke_via_gateway(
             raise ApiTestError(f"{label}自测超时（>{timeout:g}s，job_id={prompt_id}）")
         sleep_fn(0.25)
 
-    out_info = _extract_job_media_output(job_doc or {})
+    out_info = vm.job_media_output(job_doc or {})
     if out_info is None:
         raise ApiTestError(f"{label}自测任务完成但未返回媒体输出")
 
@@ -424,6 +400,7 @@ def test_image_via_gateway(
         route_prefix="/image",
         served_name=served_name,
         graph=_build_light_image_smoke_graph(eff_prefix),
+        smoke_prefix=eff_prefix,
         label="生图",
         gateway_port=gateway_port,
         api_key=api_key,
@@ -458,6 +435,7 @@ def test_video_via_gateway(
         route_prefix="/video",
         served_name=served_name,
         graph=_build_light_video_smoke_graph(eff_prefix),
+        smoke_prefix=eff_prefix,
         label="视频",
         gateway_port=gateway_port,
         api_key=api_key,

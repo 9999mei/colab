@@ -4,16 +4,23 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel
 
 from manager.contract import (
     AccountGpuView,
     AccountView,
+    ActionView,
     AllocatingView,
     AuthStatus,
     BaseUrlsView,
     CatalogErrorView,
     CatalogModelView,
+    CatalogReasonView,
+    CatalogUsageView,
     CatalogView,
+    ComfyUiView,
     DiskFitView,
     EndedView,
     EngineName,
@@ -33,8 +40,8 @@ from manager.contract import (
     MachineView,
     ModelKind,
     PresetDeployActionView,
-    PresetEditActionView,
     PresetMachineView,
+    PresetRefView,
     PresetStatus,
     PresetView,
     ResourcesView,
@@ -51,12 +58,36 @@ from manager.contract import (
     UnmanagedView,
     VramFitView,
 )
+from manager.deploy import unbuildable_plan_message
+from manager.deploy_models import machine_label
+from manager.generate import NO_ENTRY_WORKFLOW, OLD_DEPLOYMENT, WORKFLOW_UPDATED
+from manager.routes import derive_route_state, not_ready_text
+from scripts.gate import api_fixtures
 
 # Deterministic synthetic timestamp (2026-11-23T08:00:00Z) for reproducible fixtures.
 _T0 = 1795420800.0
 _LAN_URL = "http://192.0.2.20:8000"
 _LOCAL_URL = "http://127.0.0.1:8000"
 _KEY_MASKED = "sk-colab-••••••••••••••••3f9a"
+
+
+def _machine_view(**fields: Any) -> MachineView:
+    """A machine view with its label made by the same rule the manager uses."""
+    return MachineView(label=machine_label(fields["index"], fields["gpu"], fields["account"]), **fields)
+
+
+_SAMPLE_LISTENER_PORT = 51234
+
+
+def _instance_view(*, listener_port: int = _SAMPLE_LISTENER_PORT, **fields: Any) -> InstanceView:
+    """An instance view; a ready image/video instance is offered for 生成 and has its native interface
+    open on its own listener port, otherwise both carry the not-ready reason."""
+    if fields.get("kind") in (ModelKind.image, ModelKind.video) and "generate" not in fields:
+        ready = fields.get("state") == InstanceState.ready
+        reason = None if ready else not_ready_text(RouteState.deploying)
+        fields["generate"] = ActionView(allowed=ready, reason=reason)
+        fields["comfy_ui"] = ComfyUiView(port=listener_port if ready else None, allowed=ready, reason=reason)
+    return InstanceView(**fields)
 
 
 def _base_urls() -> BaseUrlsView:
@@ -67,9 +98,49 @@ def _base_urls() -> BaseUrlsView:
     )
 
 
-def _sample_catalog(error: CatalogErrorView | None = None) -> CatalogView:
+# Sample usage: the running preset p1 machine 1 uses both its models (labels as the gateway tab shows them);
+# the undeployed preset p-refuse also references the official model, which no machine uses, so that one can
+# be deleted after the inline confirmation.
+_P1 = PresetRefView(id="p1", name="日常对话")
+_P_REFUSE = PresetRefView(id="p-refuse", name="超限演示")
+_SAMPLE_USAGE: dict[str, tuple[list[str], list[PresetRefView]]] = {
+    "qwen3.8-27b-uc-1m": (["机器 1 · G4 · ac***"], [_P1, _P_REFUSE]),
+    "qwen3.8-27b-official-1m": ([], [_P_REFUSE]),
+    "qwen3-8b-fp8": (["机器 1 · G4 · ac***"], [_P1, _P_REFUSE]),
+}
+_CATALOG_UNAVAILABLE = "models.json 读取失败，请修复后重新加载"
+
+
+def _sample_model(
+    model_id: str, name: str, kind: ModelKind, engine: EngineName, served_name: str,
+    vram_gib: float, disk_gib: float, note: str, *, catalog_error: bool, in_use: bool,
+) -> CatalogModelView:
+    machines, presets = _SAMPLE_USAGE.get(model_id, ([], [])) if in_use else ([], [])
+    reason = _CATALOG_UNAVAILABLE if catalog_error else (
+        f"未结束的机器正在使用：{'、'.join(machines)}，先停止后再修改" if machines else None
+    )
+    return CatalogModelView(
+        id=model_id, name=name, kind=kind, engine=engine, served_name=served_name,
+        route_prefix=ROUTE_PREFIX[kind], vram_gib=vram_gib, disk_gib=disk_gib, note=note,
+        usage=CatalogUsageView(machines=machines, presets=presets),
+        edit=ActionView(allowed=reason is None, reason=reason),
+        delete=ActionView(allowed=reason is None, reason=reason),
+    )
+
+
+def _sample_catalog(error: CatalogErrorView | None = None, *, in_use: bool = True) -> CatalogView:
+    rows = [
+        ("qwen3.8-27b-uc-1m", "Qwen3.8-27B 无审查版", ModelKind.llm, EngineName.vllm, "qwen3.8-27b", 65, 31, "1M 上下文"),
+        ("qwen3.8-27b-official-1m", "Qwen3.8-27B 官方版", ModelKind.llm, EngineName.vllm, "qwen3.8-27b-official", 65, 31, "1M 上下文"),
+        ("qwen3-8b-fp8", "Qwen3-8B FP8", ModelKind.llm, EngineName.vllm, "qwen3-8b", 18, 10, "官方 FP8 小模型"),
+        ("qwen-image-2.1-uc", "Qwen-Image 2.1 无审查完整版", ModelKind.image, EngineName.comfyui, "qwen-image-2.1", 60, 66,
+         "多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大"),
+        ("minimax-h3", "MiniMax H3 视频", ModelKind.video, EngineName.comfyui, "minimax-h3", 80, 75,
+         "T2V / I2V / 首尾帧 / 参考生视频 · 带 2× 潜空间放大与音轨"),
+    ]
     return CatalogView(
         path="models.json",
+        fingerprint="3f2a" + "0" * 60,
         error=error,
         gpus=[
             GpuView(id="G4", vram_gib=96, disk_gib=235, disk_estimated=True),
@@ -78,63 +149,7 @@ def _sample_catalog(error: CatalogErrorView | None = None) -> CatalogView:
             GpuView(id="T4", vram_gib=15, disk_gib=78, disk_estimated=True),
             GpuView(id="H100", vram_gib=80, disk_gib=166, disk_estimated=True),
         ],
-        models=[
-            CatalogModelView(
-                id="qwen3.8-27b-uc-1m",
-                name="Qwen3.8-27B 无审查版",
-                kind=ModelKind.llm,
-                engine=EngineName.vllm,
-                served_name="qwen3.8-27b",
-                route_prefix=ROUTE_PREFIX[ModelKind.llm],
-                vram_gib=65,
-                disk_gib=31,
-                note="1M 上下文",
-            ),
-            CatalogModelView(
-                id="qwen3.8-27b-official-1m",
-                name="Qwen3.8-27B 官方版",
-                kind=ModelKind.llm,
-                engine=EngineName.vllm,
-                served_name="qwen3.8-27b-official",
-                route_prefix=ROUTE_PREFIX[ModelKind.llm],
-                vram_gib=65,
-                disk_gib=31,
-                note="1M 上下文",
-            ),
-            CatalogModelView(
-                id="qwen3-8b-fp8",
-                name="Qwen3-8B FP8",
-                kind=ModelKind.llm,
-                engine=EngineName.vllm,
-                served_name="qwen3-8b",
-                route_prefix=ROUTE_PREFIX[ModelKind.llm],
-                vram_gib=18,
-                disk_gib=10,
-                note="官方 FP8 小模型",
-            ),
-            CatalogModelView(
-                id="qwen-image-2.1-uc",
-                name="Qwen-Image 2.1 无审查完整版",
-                kind=ModelKind.image,
-                engine=EngineName.comfyui,
-                served_name="qwen-image-2.1",
-                route_prefix=ROUTE_PREFIX[ModelKind.image],
-                vram_gib=60,
-                disk_gib=66,
-                note="多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大",
-            ),
-            CatalogModelView(
-                id="minimax-h3",
-                name="MiniMax H3 视频",
-                kind=ModelKind.video,
-                engine=EngineName.comfyui,
-                served_name="minimax-h3",
-                route_prefix=ROUTE_PREFIX[ModelKind.video],
-                vram_gib=80,
-                disk_gib=75,
-                note="T2V / I2V / 首尾帧 / 参考生视频 · 带 2× 潜空间放大与音轨",
-            ),
-        ],
+        models=[_sample_model(*row, catalog_error=error is not None, in_use=in_use) for row in rows],
         max_machines_per_account=2,
     )
 
@@ -244,7 +259,7 @@ def _preset_running(status: PresetStatus = PresetStatus.running) -> PresetView:
             reason="所有机器都在运行中" if busy else None,
             starts=[] if busy else [0],
         ),
-        edit=PresetEditActionView(
+        edit=ActionView(
             allowed=not busy,
             reason="有未结束的机器，先停止" if busy else None,
         ),
@@ -299,7 +314,7 @@ def _preset_refused() -> PresetView:
         ],
         fit=fit,
         deploy=PresetDeployActionView(allowed=False, reason=r_vram.message, starts=[]),
-        edit=PresetEditActionView(allowed=True),
+        edit=ActionView(allowed=True),
     )
 
 
@@ -355,7 +370,7 @@ def _running_machine(
         else (InstanceState.stopped if phase in {MachinePhase.releasing, MachinePhase.release_failed, MachinePhase.ended} else InstanceState.ready)
     )
     eff_ended_at = (_T0 - 5.0) if (phase == MachinePhase.ended and ended_at is None) else ended_at
-    return MachineView(
+    return _machine_view(
         id=machine_id,
         preset_id=preset_id,
         preset_name=preset_name,
@@ -366,14 +381,14 @@ def _running_machine(
         phase=phase,
         alert=alert,
         instances=[
-            InstanceView(
+            _instance_view(
                 entry_id="qwen3.8-27b-uc-1m",
                 name="Qwen3.8-27B 无审查版",
                 kind=ModelKind.llm,
                 served_name="qwen3.8-27b",
                 state=inst_state,
             ),
-            InstanceView(
+            _instance_view(
                 entry_id="qwen3-8b-fp8",
                 name="Qwen3-8B FP8",
                 kind=ModelKind.llm,
@@ -413,7 +428,7 @@ def build_all_fixtures() -> dict[str, StateView]:
 
     # 1. empty
     fixtures["empty"] = StateView(
-        catalog=cat,
+        catalog=_sample_catalog(in_use=False),
         accounts=[],
         presets=[],
         machines=[],
@@ -432,7 +447,7 @@ def build_all_fixtures() -> dict[str, StateView]:
         accounts=_sample_accounts(a1_rate=0.0, a2_machines=0, a2_rate=0.0),
         presets=[_preset_running(PresetStatus.allocating)],
         machines=[
-            MachineView(
+            _machine_view(
                 id="p1-m1",
                 preset_id="p1",
                 preset_name="日常对话",
@@ -460,7 +475,7 @@ def build_all_fixtures() -> dict[str, StateView]:
         accounts=_sample_accounts(a2_machines=0, a2_rate=0.0),
         presets=[_preset_running(PresetStatus.deploying)],
         machines=[
-            MachineView(
+            _machine_view(
                 id="p1-m1",
                 preset_id="p1",
                 preset_name="日常对话",
@@ -494,14 +509,14 @@ def build_all_fixtures() -> dict[str, StateView]:
                     ),
                 ],
                 instances=[
-                    InstanceView(
+                    _instance_view(
                         entry_id="qwen3.8-27b-uc-1m",
                         name="Qwen3.8-27B 无审查版",
                         kind=ModelKind.llm,
                         served_name="qwen3.8-27b",
                         state=InstanceState.pending,
                     ),
-                    InstanceView(
+                    _instance_view(
                         entry_id="qwen3-8b-fp8",
                         name="Qwen3-8B FP8",
                         kind=ModelKind.llm,
@@ -524,7 +539,7 @@ def build_all_fixtures() -> dict[str, StateView]:
     )
 
     # 4. run (includes a preset-bound machine + an ad-hoc tweaked deployment with preset_id=None)
-    adhoc_img_machine = MachineView(
+    adhoc_img_machine = _machine_view(
         id="adhoc-m1-9f2a",
         preset_id=None,
         preset_name="生图测试（临时微调）",
@@ -534,7 +549,7 @@ def build_all_fixtures() -> dict[str, StateView]:
         session_name="cm-adhoc-m1-9f2a1024",
         phase=MachinePhase.running,
         instances=[
-            InstanceView(
+            _instance_view(
                 entry_id="qwen-image-2.1-uc",
                 name="Qwen-Image 2.1 无审查完整版",
                 kind=ModelKind.image,
@@ -693,7 +708,16 @@ def build_all_fixtures() -> dict[str, StateView]:
     # 9. catalog error (keeps last good catalog)
     cat_err = _sample_catalog(
         error=CatalogErrorView(
-            message="条目 qwen3-8b-fp8 缺少 disk_gib", line=23, entry="qwen3-8b-fp8"
+            reasons=[
+                CatalogReasonView(
+                    message="条目 qwen3-8b-fp8 缺少正数 disk_gib", line=23, entry="qwen3-8b-fp8"
+                ),
+                CatalogReasonView(
+                    message="条目 qwen3-8b-fp8 的 revision 必须为 40 位小写十六进制提交哈希",
+                    line=23,
+                    entry="qwen3-8b-fp8",
+                ),
+            ]
         )
     )
     fixtures["catalog"] = StateView(
@@ -747,7 +771,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 ended=EndedView(reason="idle"),
                 ended_at=_T0 - 5.0,
             ),
-            MachineView(
+            _machine_view(
                 id="adhoc-m1-nodata",
                 preset_id=None,
                 preset_name="临时微调 · L4",
@@ -757,7 +781,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 session_name="cm-adhoc-m1-nodata01",
                 phase=MachinePhase.ended,
                 instances=[
-                    InstanceView(
+                    _instance_view(
                         entry_id="qwen3-8b-fp8",
                         name="Qwen3-8B FP8",
                         kind=ModelKind.llm,
@@ -773,6 +797,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 spend=SpendView(value=0.18, includes_others=False, final=True),
                 ended=EndedView(reason="user_stop"),
             ),
+            _ended_old_plan_machine(),
         ],
         gateway=_gateway([_route("qwen3.8-27b", RouteState.not_running, None, None)]),
     )
@@ -783,7 +808,7 @@ def build_all_fixtures() -> dict[str, StateView]:
         accounts=_sample_accounts(a2_machines=0, a2_rate=0.0),
         presets=[_preset_running(PresetStatus.partial)],
         machines=[
-            MachineView(
+            _machine_view(
                 id="p1-m1",
                 preset_id="p1",
                 preset_name="日常对话",
@@ -798,7 +823,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                     auto_release_at=_T0 + 25.0,
                 ),
             ),
-            MachineView(
+            _machine_view(
                 id="p1-m2",
                 preset_id="p1",
                 preset_name="日常对话",
@@ -813,7 +838,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                     auto_release_at=_T0 + 1800.0,
                 ),
             ),
-            MachineView(
+            _machine_view(
                 id="p2-m1",
                 preset_id="p2",
                 preset_name="备用",
@@ -919,14 +944,14 @@ def build_all_fixtures() -> dict[str, StateView]:
             ],
         ),
         deploy=PresetDeployActionView(allowed=False, reason="所有机器都在运行中", starts=[]),
-        edit=PresetEditActionView(allowed=False, reason="有未结束的机器，先停止"),
+        edit=ActionView(allowed=False, reason="有未结束的机器，先停止"),
     )
     fixtures["image_deploy"] = StateView(
         catalog=cat,
         accounts=_sample_accounts(a1_machines=1, a2_machines=0),
         presets=[img_preset_deploy],
         machines=[
-            MachineView(
+            _machine_view(
                 id="p-img-m1",
                 preset_id="p-img",
                 preset_name="生图与 4K 放大",
@@ -961,7 +986,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                     ),
                 ],
                 instances=[
-                    InstanceView(
+                    _instance_view(
                         entry_id="qwen-image-2.1-uc",
                         name="Qwen-Image 2.1 无审查完整版",
                         kind=ModelKind.image,
@@ -1030,14 +1055,14 @@ def build_all_fixtures() -> dict[str, StateView]:
             ],
         ),
         deploy=PresetDeployActionView(allowed=False, reason="预设中所有机器均在运行", starts=[]),
-        edit=PresetEditActionView(allowed=False, reason="运行中预设不可编辑"),
+        edit=ActionView(allowed=False, reason="运行中预设不可编辑"),
     )
     fixtures["image_run"] = StateView(
         catalog=cat,
         accounts=_sample_accounts(a1_machines=2, a2_machines=1),
         presets=[img_preset_run, vid_preset_run],
         machines=[
-            MachineView(
+            _machine_view(
                 id="p-img-m1",
                 preset_id="p-img",
                 preset_name="生图与 4K 放大",
@@ -1070,7 +1095,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                     ),
                 ],
                 instances=[
-                    InstanceView(
+                    _instance_view(
                         entry_id="qwen-image-2.1-uc",
                         name="Qwen-Image 2.1 无审查完整版",
                         kind=ModelKind.image,
@@ -1096,7 +1121,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 data_at=_T0 - 3.0,
                 spend=SpendView(value=5.82, includes_others=False, final=False),
             ),
-            MachineView(
+            _machine_view(
                 id="p-vid-m1",
                 preset_id="p-vid",
                 preset_name="MiniMax H3 视频生成",
@@ -1124,7 +1149,8 @@ def build_all_fixtures() -> dict[str, StateView]:
                     ),
                 ],
                 instances=[
-                    InstanceView(
+                    _instance_view(
+                        listener_port=_SAMPLE_LISTENER_PORT + 2,
                         entry_id="minimax-h3",
                         name="MiniMax H3 视频",
                         kind=ModelKind.video,
@@ -1150,7 +1176,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 data_at=_T0 - 2.0,
                 spend=SpendView(value=4.35, includes_others=False, final=False),
             ),
-            MachineView(
+            _machine_view(
                 id="p-img-m2",
                 preset_id="p-img",
                 preset_name="生图与 4K 放大",
@@ -1160,7 +1186,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 session_name="cm-p-img-m2-img002",
                 phase=MachinePhase.ended,
                 instances=[
-                    InstanceView(
+                    _instance_view(
                         entry_id="qwen-image-2.1-uc",
                         name="Qwen-Image 2.1 无审查完整版",
                         kind=ModelKind.image,
@@ -1199,7 +1225,75 @@ def build_all_fixtures() -> dict[str, StateView]:
         todo=[],
     )
 
+    fixtures.update(_generate_states(fixtures["image_run"]))
     return fixtures
+
+
+# The failure recorded when a stored plan names a bundled custom node that no longer exists; the cause is
+# vm.collect_comfy_bundle_files' error, with the path shown relative here (the manager shows it absolute).
+OLD_PLAN_FAILURE = unbuildable_plan_message(FileNotFoundError("custom_node 源码目录不存在：comfy_assets/custom_nodes/h3_router"))
+
+
+def _ended_old_plan_machine() -> MachineView:
+    """Released through the stop path right after the stored plan could not be bundled (nothing uploaded)."""
+    return _machine_view(
+        id="p-vid-old-m1",
+        preset_id=None,
+        preset_name="旧计划 · G4",
+        index=0,
+        account="acct2@example.test",
+        gpu="G4",
+        session_name="cm-p-vid-old-m1-old001",
+        phase=MachinePhase.ended,
+        instances=[
+            _instance_view(
+                entry_id="minimax-h3", name="MiniMax H3 视频", kind=ModelKind.video,
+                served_name="minimax-h3", state=InstanceState.stopped,
+            )
+        ],
+        resources=None,
+        idle=None,
+        started_at=_T0 - 400.0,
+        data_at=None,
+        ended_at=_T0 - 380.0,
+        spend=SpendView(value=0.02, includes_others=False, final=True),
+        ended=EndedView(reason="deterministic_failure"),
+        failure=FailureView(message=OLD_PLAN_FAILURE, deterministic=True),
+    )
+
+
+def _generate_states(image_run: StateView) -> dict[str, StateView]:
+    """生成: the image_run machines with queues (gen_ready), with the three not-offered reasons on
+    forwardable instances (gen_reasons), and with the image instance no longer forwardable (gen_lost,
+    the state a running job loses its model in); a not-ready instance is image_deploy."""
+    ready = image_run.model_copy(deep=True)
+    image, video = ready.machines[0].instances[0], ready.machines[1].instances[0]
+    image.running, image.pending = 1, 2
+    video.running, video.pending = 0, 0
+
+    reasons = image_run.model_copy(deep=True)
+    for machine, reason in zip(reasons.machines[:2], (OLD_DEPLOYMENT, WORKFLOW_UPDATED)):
+        machine.instances[0].generate = ActionView(allowed=False, reason=reason)
+        machine.instances[0].running, machine.instances[0].pending = 0, 0
+    third = reasons.machines[0].model_copy(deep=True)
+    third.id, third.index, third.preset_id, third.preset_name = "adhoc-img-m1", 1, None, "临时生图"
+    third.label = machine_label(third.index, third.gpu, third.account)
+    third.session_name = "cm-adhoc-img-m1-img002"
+    inst = third.instances[0]
+    inst.entry_id, inst.name, inst.served_name = "custom-image", "自定义图像模型", "custom-image"
+    inst.generate = ActionView(allowed=False, reason=NO_ENTRY_WORKFLOW)
+    inst.comfy_ui = ComfyUiView(port=_SAMPLE_LISTENER_PORT + 1, allowed=True)
+    reasons.machines.insert(2, third)
+
+    # gen_lost: gen_ready after the image machine's forward dropped (still listed, no longer offered).
+    lost = ready.model_copy(deep=True)
+    machine = lost.machines[0]
+    machine.alert = MachineAlertView(kind=MachineAlert.forward_reconnecting, message="SSH 主连接断开，正在核实会话并重连转发")
+    gone = not_ready_text(derive_route_state(machine.phase, machine.alert.kind, machine.instances[0].state, True))
+    machine.instances[0].generate = ActionView(allowed=False, reason=gone)
+    # its listener stays and answers 503 until the forward is back (ComfyUiListeners.view keeps the port)
+    machine.instances[0].comfy_ui = ComfyUiView(port=_SAMPLE_LISTENER_PORT, allowed=False, reason=gone)
+    return {"gen_ready": ready, "gen_reasons": reasons, "gen_lost": lost}
 
 
 def render_fixture(state: StateView) -> str:
@@ -1208,40 +1302,50 @@ def render_fixture(state: StateView) -> str:
     return json.dumps(validated.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n"
 
 
+def _render_payload(payload: Any) -> str:
+    doc = payload.model_dump(mode="json") if isinstance(payload, BaseModel) else payload
+    return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+
+
+def _fixture_sets(project_root: Path) -> list[tuple[str, dict[str, str]]]:
+    """(folder under tests/fixtures, file stem -> exact text) for every fixture the gate verifies."""
+    return [
+        ("states", {name: render_fixture(state) for name, state in build_all_fixtures().items()}),
+        ("catalog", {name: _render_payload(p) for name, p in api_fixtures.build_catalog_fixtures(project_root).items()}),
+        ("generate", {name: _render_payload(p) for name, p in api_fixtures.build_generate_fixtures(project_root, _T0).items()}),
+    ]
+
+
 def write_fixtures(project_root: Path) -> list[Path]:
-    out_dir = project_root / "tests" / "fixtures" / "states"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    fixtures = build_all_fixtures()
     written: list[Path] = []
-    expected_names = {f"{name}.json" for name in fixtures}
-    for existing in sorted(out_dir.glob("*.json")):
-        if existing.name not in expected_names:
-            existing.unlink()
-    for name, state in sorted(fixtures.items()):
-        path = out_dir / f"{name}.json"
-        path.write_text(render_fixture(state), encoding="utf-8")
-        written.append(path)
+    for folder, texts in _fixture_sets(project_root):
+        out_dir = project_root / "tests" / "fixtures" / folder
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for existing in sorted(out_dir.glob("*.json")):
+            if existing.stem not in texts:
+                existing.unlink()
+        for name, text in sorted(texts.items()):
+            path = out_dir / f"{name}.json"
+            path.write_text(text, encoding="utf-8")
+            written.append(path)
     return written
 
 
-def verify_fixtures(project_root: Path) -> list[str]:
-    out_dir = project_root / "tests" / "fixtures" / "states"
-    if not out_dir.is_dir():
-        return [f"missing fixtures directory: {out_dir}"]
-    fixtures = build_all_fixtures()
+def verify_fixtures(project_root: Path) -> tuple[list[str], dict[str, int]]:
+    """Drift and file-set errors, and how many fixtures each folder holds."""
     errors: list[str] = []
-    expected_names = {f"{name}.json" for name in fixtures}
-    actual_names = {p.name for p in out_dir.glob("*.json")}
-    for extra in sorted(actual_names - expected_names):
-        errors.append(f"unexpected fixture file: {extra}")
-    for missing in sorted(expected_names - actual_names):
-        errors.append(f"missing fixture file: {missing}")
-    for name, state in sorted(fixtures.items()):
-        path = out_dir / f"{name}.json"
-        if not path.is_file():
+    counts: dict[str, int] = {}
+    for folder, texts in _fixture_sets(project_root):
+        counts[folder] = len(texts)
+        out_dir = project_root / "tests" / "fixtures" / folder
+        if not out_dir.is_dir():
+            errors.append(f"missing fixtures directory: {out_dir}")
             continue
-        expected_text = render_fixture(state)
-        actual_text = path.read_text(encoding="utf-8")
-        if actual_text != expected_text:
-            errors.append(f"fixture drift in tests/fixtures/states/{name}.json (run scripts/gate.py --write-fixtures)")
-    return errors
+        actual = {p.stem for p in out_dir.glob("*.json")}
+        errors += [f"unexpected fixture file: tests/fixtures/{folder}/{n}.json" for n in sorted(actual - set(texts))]
+        errors += [f"missing fixture file: tests/fixtures/{folder}/{n}.json" for n in sorted(set(texts) - actual)]
+        for name, text in sorted(texts.items()):
+            path = out_dir / f"{name}.json"
+            if path.is_file() and path.read_text(encoding="utf-8") != text:
+                errors.append(f"fixture drift in tests/fixtures/{folder}/{name}.json (run scripts/gate.py --write-fixtures)")
+    return errors, counts

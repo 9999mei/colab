@@ -7,6 +7,7 @@ import unittest
 from manager.catalog import CatalogLoadError, EngineSpec, ModelEntry, load_catalog
 from manager.contract import (
     AuthStatus,
+    CatalogReasonView,
     EngineName,
     FitReasonCode,
     ModelKind,
@@ -21,7 +22,7 @@ from manager.placement import (
     instance_plan,
     vram_shares,
 )
-from tests.fixtures.catalog import REAL_CATALOG_PATH
+from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH
 
 
 def _ok_account(email: str = "acct1@example.test", **overrides) -> AccountFacts:
@@ -44,7 +45,7 @@ def _draft(machines: list[PresetMachineDraft]) -> PresetDraft:
 class TestPlacement(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.catalog = load_catalog(REAL_CATALOG_PATH)
+        cls.catalog = load_catalog(REAL_CATALOG_PATH, PROJECT_ROOT)
 
     def test_fit_ok_and_engine_disk_counted_once(self) -> None:
         draft = _draft(
@@ -77,7 +78,7 @@ class TestPlacement(unittest.TestCase):
         draft = _draft(
             [PresetMachineDraft(account="acct1@example.test", gpu="G4", models=["qwen3-8b-fp8"])]
         )
-        err = CatalogLoadError("语法错", line=3)
+        err = CatalogLoadError([CatalogReasonView(message="语法错", line=3)])
         res_none = fit(
             draft,
             catalog=None,
@@ -545,6 +546,7 @@ class TestPlacement(unittest.TestCase):
             models=models,
             models_by_served=by_served,
             model_order=self.catalog.model_order + (huge_comfy.id, tiny_vllm.id),
+            runtimes=self.catalog.runtimes,
         )
         draft = _draft(
             [PresetMachineDraft(account="acct1@example.test", gpu="G4", models=[huge_comfy.id, tiny_vllm.id])]

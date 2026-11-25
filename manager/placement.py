@@ -164,7 +164,7 @@ def fit(
     """Evaluate whether a preset (or a subset of its machines) can be deployed."""
     global_reasons: list[FitReason] = []
     if catalog_error is not None or catalog is None:
-        msg = catalog_error.message if catalog_error else "模型目录未加载"
+        msg = catalog_error.summary if catalog_error else "模型目录未加载"
         global_reasons.append(
             FitReason(code=FitReasonCode.catalog_error, message=f"模型目录出错：{msg}")
         )

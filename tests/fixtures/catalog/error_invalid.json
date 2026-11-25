@@ -1,0 +1,17 @@
+{
+  "error": {
+    "code": "catalog_invalid",
+    "message": "目录条目有 1 个问题，未保存",
+    "details": {
+      "reasons": [
+        {
+          "message": "条目 new-image 的第 1 个权重文件无法解析：HTTP 429 Too Many Requests（HuggingFace 限流，稍后重试）",
+          "entry": "new-image",
+          "line": null,
+          "file_index": 0,
+          "retryable": true
+        }
+      ]
+    }
+  }
+}

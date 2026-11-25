@@ -27,8 +27,6 @@ from agent.engines.comfy_assets import (
     argv_has_flag_value,
     check_started_assets_match,
     compute_custom_nodes_digest,
-    extract_first_media_output,
-    is_smoke_job,
     parse_compute_backend,
     prepare_smoke_graph,
     read_proc_cmdline,
@@ -51,6 +49,9 @@ from agent.protocol import (
     comfy_output_dir,
     comfy_temp_dir,
     comfy_user_dir,
+    is_smoke_job,
+    job_media_output,
+    smoke_prompt_body,
 )
 
 _CUDA_CHECK_SCRIPT = (
@@ -605,7 +606,12 @@ class ComfyEngine(Engine):
         self._sync_workflows_or_fail(inst, dirs["user"], lambda _m: None)
         expected_digest = self._custom_nodes_digest_or_fail(inst)
 
-        extra_args = list(inst.entry.get("engine_args", {}).get("comfyui", {}).get("extra_args", []))
+        engine_args = inst.entry.get("engine_args", {})
+        extra_args = list(engine_args.get("comfyui", {}).get("extra_args", []))
+        # Only a model that sets a limit passes one; otherwise ComfyUI keeps its own default.
+        upload_limit = (
+            ["--max-upload-size", str(engine_args["max_upload_mb"])] if "max_upload_mb" in engine_args else []
+        )
         cmd = [
             str(self.venv_python),
             str(self.comfy_dir / "main.py"),
@@ -624,6 +630,7 @@ class ComfyEngine(Engine):
             "--temp-directory",
             str(dirs["temp"]),
             "--disable-auto-launch",
+            *upload_limit,
             *extra_args,
         ]
         self._log_paths[inst.entry_id] = Path(log_path)
@@ -705,7 +712,7 @@ class ComfyEngine(Engine):
         try:
             res = self._fetch_json(
                 f"{base_url}/prompt",
-                data=json.dumps({"prompt": graph}).encode("utf-8"),
+                data=json.dumps(smoke_prompt_body(graph, prefix)).encode("utf-8"),
                 timeout=30.0,
             )
         except Exception as exc:  # noqa: BLE001
@@ -736,7 +743,7 @@ class ComfyEngine(Engine):
                 progress_fn(f"冒烟推理中（{jstatus or 'running'}）")
             self._sleep_fn(1.0)
 
-        out_info = extract_first_media_output(job_data or {})
+        out_info = job_media_output(job_data or {})
         if out_info is None:
             raise DeterministicFailure("ComfyUI 冒烟任务完成但未产生媒体输出")
 

@@ -14,13 +14,17 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from pydantic import BaseModel, ValidationError
 
-from manager import procs
+from manager import procs, proxy
 from manager.app import ManagerApp
 from manager.contract import (
     AccountAddRequest,
     AccountThresholdRequest,
     ApiError,
+    CatalogCheckRequest,
+    CatalogDeleteRequest,
+    CatalogSaveRequest,
     DeployRequest,
+    GenerateSubmitRequest,
     ErrorCode,
     ErrorDetail,
     ErrorResponse,
@@ -31,7 +35,8 @@ from manager.contract import (
     PresetDraft,
     UnmanagedReleaseRequest,
 )
-from manager.gateway import ThreadingHTTPServer, bind_tcp_server
+from manager.gateway import DROP_HEADERS, WS_DROP_HEADERS, ThreadingHTTPServer, bind_tcp_server
+from manager.proxy import ProxyRequest, UpstreamUnreachableError
 
 _MAX_MGMT_BODY = 1024 * 1024
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -40,14 +45,17 @@ RouteHandler = Callable[
     [ManagerApp, dict[str, str], dict[str, list[str]], dict[str, Any]],
     tuple[int, Any],
 ]
+# A stream route answers on the handler itself (raw upload, ranged media, WebSocket frames).
+StreamHandler = Callable[[ManagerApp, dict[str, str], http.server.BaseHTTPRequestHandler], None]
 
 
 @dataclass(frozen=True)
 class RouteSpec:
     method: str
     pattern: re.Pattern[str]
-    handler: RouteHandler
+    handler: RouteHandler | StreamHandler
     name: str
+    stream: bool = False
 
 
 def _parse_model(cls: type[BaseModel], payload: dict[str, Any]) -> Any:
@@ -202,7 +210,104 @@ def _h_reload_catalog(
     return 200, app.reload_catalog()
 
 
-# Single authoritative management API route table (22 endpoints).
+def _h_catalog_options(app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], _b: dict[str, Any]):
+    return 200, app.catalog.options()
+
+
+def _h_catalog_model(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], _b: dict[str, Any]):
+    return 200, app.catalog.model_detail(p["id"])
+
+
+def _h_catalog_check(app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]):
+    req = _parse_model(CatalogCheckRequest, b)
+    return 200, app.catalog.check(req.draft, req.editing_id)
+
+
+def _h_catalog_create(app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]):
+    req = _parse_model(CatalogSaveRequest, b)
+    return 201, app.catalog.create(req.draft, req.fingerprint)
+
+
+def _h_catalog_update(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]):
+    req = _parse_model(CatalogSaveRequest, b)
+    return 200, app.catalog.update(p["id"], req.draft, req.fingerprint)
+
+
+def _h_catalog_delete(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]):
+    req = _parse_model(CatalogDeleteRequest, b)
+    return 200, app.catalog.delete(p["id"], req.fingerprint)
+
+
+def _h_generate_schema(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], _b: dict[str, Any]):
+    return 200, app.generate.schema(p["m"], p["e"])
+
+
+def _h_generate_submit(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]):
+    req = _parse_model(GenerateSubmitRequest, b)
+    return 200, app.generate.submit(p["m"], p["e"], req.client_id, req.params)
+
+
+def _h_generate_jobs(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], _b: dict[str, Any]):
+    return 200, app.generate.jobs(p["m"], p["e"])
+
+
+def _require_origin(handler: http.server.BaseHTTPRequestHandler) -> None:
+    """The manager's Host/Origin rule already ran; these streams also need the Origin to be present."""
+    if not (handler.headers.get("Origin") or "").strip():
+        raise ApiError(ErrorCode.forbidden_origin, "此接口只接受来自管理页的请求（缺少 Origin）")
+
+
+def _instance_request(handler: http.server.BaseHTTPRequestHandler, target_path: str) -> ProxyRequest:
+    te = (handler.headers.get("Transfer-Encoding") or "").lower()
+    cl_raw = handler.headers.get("Content-Length")
+    return ProxyRequest(
+        method=handler.command.upper(),
+        target_path=target_path,
+        headers=list(handler.headers.items()),  # Host and Origin unchanged: ComfyUI checks they agree
+        body_stream=handler.rfile,
+        content_length=int(cl_raw) if cl_raw and cl_raw.strip().isdigit() else None,
+        chunked_request="chunked" in te,
+    )
+
+
+def _with_query(handler: http.server.BaseHTTPRequestHandler, path: str) -> str:
+    query = urlsplit(handler.path).query
+    return f"{path}?{query}" if query else path
+
+
+def _forward_http(sock: Path, handler: http.server.BaseHTTPRequestHandler, target_path: str) -> None:
+    try:
+        proxy.forward(sock, _instance_request(handler, target_path), handler, drop_headers=DROP_HEADERS)
+    except UpstreamUnreachableError as exc:
+        raise ApiError(ErrorCode.upstream, f"实例不可达：{exc}") from exc
+
+
+def _s_generate_upload(app: ManagerApp, p: dict[str, str], handler: http.server.BaseHTTPRequestHandler) -> None:
+    _require_origin(handler)
+    _forward_http(app.generate.stream_socket(p["m"], p["e"], offered=True), handler, "/upload/image")
+
+
+def _s_generate_media(app: ManagerApp, p: dict[str, str], handler: http.server.BaseHTTPRequestHandler) -> None:
+    site = (handler.headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if site and site not in ("same-origin", "none"):
+        raise ApiError(ErrorCode.forbidden_origin, f"拒绝跨站读取实例输出（Sec-Fetch-Site: {site}）")
+    _forward_http(app.generate.stream_socket(p["m"], p["e"], offered=False), handler, _with_query(handler, "/view"))
+
+
+def _s_generate_ws(app: ManagerApp, p: dict[str, str], handler: http.server.BaseHTTPRequestHandler) -> None:
+    _require_origin(handler)
+    if (handler.headers.get("Upgrade") or "").strip().lower() != "websocket":
+        raise ApiError(ErrorCode.invalid_request, "此接口只接受 WebSocket 升级请求")
+    sock = app.generate.stream_socket(p["m"], p["e"], offered=False)
+    try:
+        proxy.forward_websocket(sock, _instance_request(handler, _with_query(handler, "/ws")), handler, drop_headers=WS_DROP_HEADERS)
+    except UpstreamUnreachableError as exc:
+        raise ApiError(ErrorCode.upstream, f"实例不可达：{exc}") from exc
+
+
+_GENERATE = r"^/api/generate/(?P<m>[^/]+)/(?P<e>[^/]+)"
+
+# Single authoritative management API route table.
 ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", re.compile(r"^/api/ping$"), _h_ping, "ping"),
     RouteSpec("GET", re.compile(r"^/api/state$"), _h_state, "state"),
@@ -226,11 +331,40 @@ ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", re.compile(r"^/api/gateway/key$"), _h_regen_gateway_key, "gateway_key_regen"),
     RouteSpec("POST", re.compile(r"^/api/gateway/test$"), _h_test_gateway, "gateway_test"),
     RouteSpec("POST", re.compile(r"^/api/catalog/reload$"), _h_reload_catalog, "catalog_reload"),
+    RouteSpec("GET", re.compile(r"^/api/catalog/options$"), _h_catalog_options, "catalog_options"),
+    RouteSpec("GET", re.compile(r"^/api/catalog/models/(?P<id>[^/]+)$"), _h_catalog_model, "catalog_model"),
+    RouteSpec("POST", re.compile(r"^/api/catalog/check$"), _h_catalog_check, "catalog_check"),
+    RouteSpec("POST", re.compile(r"^/api/catalog/models$"), _h_catalog_create, "catalog_create"),
+    RouteSpec("PUT", re.compile(r"^/api/catalog/models/(?P<id>[^/]+)$"), _h_catalog_update, "catalog_update"),
+    RouteSpec("DELETE", re.compile(r"^/api/catalog/models/(?P<id>[^/]+)$"), _h_catalog_delete, "catalog_delete"),
+    RouteSpec("GET", re.compile(_GENERATE + r"/schema$"), _h_generate_schema, "generate_schema"),
+    RouteSpec("POST", re.compile(_GENERATE + r"/jobs$"), _h_generate_submit, "generate_submit"),
+    RouteSpec("GET", re.compile(_GENERATE + r"/jobs$"), _h_generate_jobs, "generate_jobs"),
+    RouteSpec("POST", re.compile(_GENERATE + r"/upload$"), _s_generate_upload, "generate_upload", stream=True),
+    RouteSpec("GET", re.compile(_GENERATE + r"/media$"), _s_generate_media, "generate_media", stream=True),
+    RouteSpec("GET", re.compile(_GENERATE + r"/ws$"), _s_generate_ws, "generate_ws", stream=True),
 )
 
+_JS = "application/javascript; charset=utf-8"
+_CSS = "text/css; charset=utf-8"
+
+# Explicit allowlist of page assets under manager/web (path -> file relative to web dir, content type).
 STATIC_FILES: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
-    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/app.js": ("app.js", _JS),
+    "/api.js": ("api.js", _JS),
+    "/generate.js": ("generate.js", _JS),
+    "/catalog_edit.js": ("catalog_edit.js", _JS),
+    "/ui/schema_form.js": ("ui/schema_form.js", _JS),
+    "/ui/gen_result.js": ("ui/gen_result.js", _JS),
+    "/ui/gen_models.js": ("ui/gen_models.js", _JS),
+    "/ui/dom.js": ("ui/dom.js", _JS),
+    "/ui/catalog_common.js": ("ui/catalog_common.js", _JS),
+    "/ui/catalog_cells.js": ("ui/catalog_cells.js", _JS),
+    "/ui/catalog_detail.js": ("ui/catalog_detail.js", _JS),
+    "/ui/catalog_form.js": ("ui/catalog_form.js", _JS),
+    "/generate.css": ("generate.css", _CSS),
+    "/catalog.css": ("catalog.css", _CSS),
 }
 
 
@@ -283,6 +417,17 @@ def build_manager_handler(
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
+
+        def handle_one_request(self) -> None:
+            # A browser resets keep-alive connections it no longer needs while the server waits for the
+            # next request line: not an error. A reset in the middle of a request is reported as any other.
+            self.raw_requestline = b""
+            try:
+                super().handle_one_request()
+            except ConnectionResetError:
+                if self.raw_requestline:
+                    raise
+                self.close_connection = True
 
         def _send_bytes(
             self, status: int, content_type: str, raw: bytes | None = None
@@ -350,9 +495,6 @@ def build_manager_handler(
                     self._send_bytes(200, ctype, fpath.read_bytes())
                     return
 
-                if method in _WRITE_METHODS:
-                    _check_json_content_type(self.headers)
-
                 matched_spec: RouteSpec | None = None
                 params: dict[str, str] = {}
                 for spec in ROUTES:
@@ -365,7 +507,14 @@ def build_manager_handler(
                         break
 
                 if matched_spec is None:
+                    if method in _WRITE_METHODS:
+                        _check_json_content_type(self.headers)
                     raise ApiError(ErrorCode.not_found, f"未知接口：{method} {path}")
+                if matched_spec.stream:
+                    matched_spec.handler(app, params, self)  # type: ignore[call-arg]
+                    return
+                if method in _WRITE_METHODS:
+                    _check_json_content_type(self.headers)
 
                 body = self._read_json_body() if method in _WRITE_METHODS else {}
                 status, result = matched_spec.handler(app, params, query, body)
@@ -403,7 +552,7 @@ class ManagerServer:
         host: str = "127.0.0.1",
         port: int | None = None,
         web_dir: Path | None = None,
-        port_holder_fn: Callable[..., procs.PortHolder | None] = procs.port_holder,
+        port_holder_fn: Callable[..., procs.PortHolder] = procs.port_holder,
     ) -> None:
         self.app = app
         self.host = host
@@ -423,7 +572,7 @@ class ManagerServer:
             self.host,
             self.port,
             self._handler_cls,
-            ss_bin=self.app.config.ss_bin,
+            lsof_bin=self.app.config.lsof_bin,
             port_holder_fn=self._port_holder_fn,
         )
         self._thread = threading.Thread(

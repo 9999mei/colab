@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import secrets
 import threading
 import time
@@ -15,6 +14,7 @@ from google.auth.transport.requests import AuthorizedSession
 from google_auth_oauthlib.flow import InstalledAppFlow
 
 from manager import colab_lib
+from manager.atomic_file import write_atomic
 from manager.contract import ApiError, ErrorCode
 
 FLOW_TTL_S = 900.0
@@ -39,21 +39,7 @@ def normalize_adc_credentials(payload: str | dict[str, Any]) -> dict[str, Any]:
 
 def write_credentials_atomic(path: Path, payload: str | dict[str, Any]) -> None:
     """Normalize as ADC authorized_user and write atomically with owner-only 0600 permissions."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    normalized = normalize_adc_credentials(payload)
-    text = json.dumps(normalized, indent=2) + "\n"
-    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fp:
-            fp.write(text)
-            fp.flush()
-            os.fsync(fp.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+    write_atomic(path, json.dumps(normalize_adc_credentials(payload), indent=2) + "\n", mode=0o600)
 
 
 def _default_flow_factory() -> Any:

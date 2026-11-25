@@ -1,7 +1,7 @@
 """TEST-ONLY ComfyUI custom node pack for Phase 3 local CPU workflow routing verification.
 
 Loaded ONLY into an isolated throwaway `--base-directory` under `.pp/tmp/p3-video-cpu/`
-alongside the real `h3_router`. Wraps heavy model/sampling/VAE-decode nodes so the real
+alongside the real `colab_routers`. Wraps heavy model/sampling/VAE-decode nodes so the real
 unified `h3_auto_api.json` executes on a CPU machine without 68.6 GiB weights, while keeping:
   - REAL `H3AutoRouter` (real PIL / PyAV / torch media decoding & routing)
   - REAL `ComfySwitchNode` (real ComfyUI lazy branch pruning)

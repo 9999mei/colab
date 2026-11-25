@@ -18,14 +18,13 @@ from pathlib import Path
 from typing import Any
 
 from agent import protocol
-from manager.catalog_comfy import validate_comfy_graph_loaders
+from manager.catalog_comfy import resolve_asset_path, validate_comfy_graph_loaders
 from manager.contract import ALLOWED_IDLE_MINUTES
 from manager.ssh_link import MachineSshTarget, SshLink
 
 _SAFE_LOG_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SAFE_SMOKE_PREFIX_RE = re.compile(r"^consolesmoke_[0-9a-f]{8,}$")
-_COMFY_ASSETS_DIRNAME = "comfy_assets"
-_COMFY_MANIFEST_ARCNAME = "comfy_assets/.manifest.json"
+COMFY_MANIFEST_ARCNAME = "comfy_assets/.manifest.json"
 
 _REMOTE_CLEANUP_SMOKE_SCRIPT = "\n".join(
     [
@@ -45,6 +44,11 @@ _REMOTE_CLEANUP_SMOKE_SCRIPT = "\n".join(
 
 comfy_user_dir = protocol.comfy_user_dir
 comfy_output_dir = protocol.comfy_output_dir
+# The one ComfyUI job rule (agent/protocol.py), re-exported so the manager reaches agent code only here.
+SMOKE_PREFIXES = protocol.SMOKE_PREFIXES
+is_smoke_job = protocol.is_smoke_job
+job_media_output = protocol.job_media_output
+smoke_prompt_body = protocol.smoke_prompt_body
 
 _REMOTE_READ_LOG_SCRIPT = "\n".join(
     [
@@ -229,22 +233,6 @@ def build_bundle_tar(
     return buf.getvalue()
 
 
-def _resolve_comfy_asset_path(project_root: Path, rel_source: str, expected_prefix: str) -> Path:
-    if (
-        not isinstance(rel_source, str)
-        or not rel_source.startswith(expected_prefix)
-        or rel_source.startswith("/")
-        or "\\" in rel_source
-        or "://" in rel_source
-    ):
-        raise ValueError(f"非法 ComfyUI 资产路径：{rel_source!r}（必须位于 {expected_prefix} 下）")
-    assets_root = (project_root / _COMFY_ASSETS_DIRNAME).resolve()
-    resolved = (project_root / rel_source).resolve()
-    if not resolved.is_relative_to(assets_root):
-        raise ValueError(f"ComfyUI 资产路径逃逸 {_COMFY_ASSETS_DIRNAME} 目录：{rel_source!r}")
-    return resolved
-
-
 def collect_comfy_bundle_files(
     project_root: Path,
     plan: Mapping[str, Any],
@@ -283,7 +271,7 @@ def collect_comfy_bundle_files(
             name = str(cn.get("name") or "")
             if not _SAFE_LOG_NAME_RE.match(name) or name in (".", ".."):
                 raise ValueError(f"非法 custom_node 名称：{name!r}")
-            src_dir = _resolve_comfy_asset_path(
+            src_dir = resolve_asset_path(
                 project_root, str(cn.get("source") or ""), "comfy_assets/custom_nodes/"
             )
             if not src_dir.is_dir():
@@ -312,7 +300,7 @@ def collect_comfy_bundle_files(
             name = str(wf.get("name") or "")
             if not _SAFE_LOG_NAME_RE.match(name) or name in (".", "..") or not name.endswith(".json"):
                 raise ValueError(f"非法 workflow 文件名：{name!r}")
-            src_file = _resolve_comfy_asset_path(
+            src_file = resolve_asset_path(
                 project_root, str(wf.get("source") or ""), "comfy_assets/workflows/"
             )
             if not src_file.is_file():
@@ -324,12 +312,9 @@ def collect_comfy_bundle_files(
                 raise ValueError(f"workflow {name} 不是有效 JSON：{exc}") from exc
             if not isinstance(wf_doc, dict):
                 raise ValueError(f"workflow {name} 顶层必须是 JSON 对象")
-            validate_comfy_graph_loaders(
-                wf_doc,
-                declared_targets,
-                context=f"workflow:{name}",
-                entry_id=entry_id or None,
-            )
+            problems = validate_comfy_graph_loaders(wf_doc, declared_targets, context=f"workflow:{name}")
+            if problems:
+                raise ValueError(f"实例 {entry_id} " + "；".join(problems))
             extra[f"comfy_assets/workflows/{name}"] = raw
             manifest_workflows[name] = hashlib.sha256(raw).hexdigest()
 
@@ -339,7 +324,7 @@ def collect_comfy_bundle_files(
             "custom_nodes": manifest_nodes,
             "workflows": manifest_workflows,
         }
-        extra[_COMFY_MANIFEST_ARCNAME] = (
+        extra[COMFY_MANIFEST_ARCNAME] = (
             json.dumps(manifest_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         ).encode("utf-8")
     return extra

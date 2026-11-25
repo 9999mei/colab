@@ -1,0 +1,23 @@
+{
+  "ok": true,
+  "reasons": [],
+  "files": [
+    {
+      "index": 0,
+      "revision": "ffffffffffffffffffffffffffffffffffffffff",
+      "bytes": 2000000032,
+      "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "target": "diffusion_models/new_image_bf16.safetensors"
+    },
+    {
+      "index": 1,
+      "revision": "ffffffffffffffffffffffffffffffffffffffff",
+      "bytes": 2000000039,
+      "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "target": "vae/qwen_image_2.1_vae_bf16.safetensors"
+    }
+  ],
+  "vllm_revision": null,
+  "total_bytes": 4000000071,
+  "fingerprint": "6bfa29817e73c2a0482805b3a77c4746921482ad7c2a1a4e6b937bbd41afcf23"
+}

@@ -1,10 +1,24 @@
 {
   "catalog": {
     "path": "models.json",
+    "fingerprint": "3f2a000000000000000000000000000000000000000000000000000000000000",
     "error": {
-      "message": "条目 qwen3-8b-fp8 缺少 disk_gib",
-      "line": 23,
-      "entry": "qwen3-8b-fp8"
+      "reasons": [
+        {
+          "message": "条目 qwen3-8b-fp8 缺少正数 disk_gib",
+          "entry": "qwen3-8b-fp8",
+          "line": 23,
+          "file_index": null,
+          "retryable": false
+        },
+        {
+          "message": "条目 qwen3-8b-fp8 的 revision 必须为 40 位小写十六进制提交哈希",
+          "entry": "qwen3-8b-fp8",
+          "line": 23,
+          "file_index": null,
+          "retryable": false
+        }
+      ]
     },
     "gpus": [
       {
@@ -48,7 +62,30 @@
         "route_prefix": "/v1",
         "vram_gib": 65.0,
         "disk_gib": 31.0,
-        "note": "1M 上下文"
+        "note": "1M 上下文",
+        "usage": {
+          "machines": [
+            "机器 1 · G4 · ac***"
+          ],
+          "presets": [
+            {
+              "id": "p1",
+              "name": "日常对话"
+            },
+            {
+              "id": "p-refuse",
+              "name": "超限演示"
+            }
+          ]
+        },
+        "edit": {
+          "allowed": false,
+          "reason": "models.json 读取失败，请修复后重新加载"
+        },
+        "delete": {
+          "allowed": false,
+          "reason": "models.json 读取失败，请修复后重新加载"
+        }
       },
       {
         "id": "qwen3.8-27b-official-1m",
@@ -59,7 +96,24 @@
         "route_prefix": "/v1",
         "vram_gib": 65.0,
         "disk_gib": 31.0,
-        "note": "1M 上下文"
+        "note": "1M 上下文",
+        "usage": {
+          "machines": [],
+          "presets": [
+            {
+              "id": "p-refuse",
+              "name": "超限演示"
+            }
+          ]
+        },
+        "edit": {
+          "allowed": false,
+          "reason": "models.json 读取失败，请修复后重新加载"
+        },
+        "delete": {
+          "allowed": false,
+          "reason": "models.json 读取失败，请修复后重新加载"
+        }
       },
       {
         "id": "qwen3-8b-fp8",
@@ -70,7 +124,30 @@
         "route_prefix": "/v1",
         "vram_gib": 18.0,
         "disk_gib": 10.0,
-        "note": "官方 FP8 小模型"
+        "note": "官方 FP8 小模型",
+        "usage": {
+          "machines": [
+            "机器 1 · G4 · ac***"
+          ],
+          "presets": [
+            {
+              "id": "p1",
+              "name": "日常对话"
+            },
+            {
+              "id": "p-refuse",
+              "name": "超限演示"
+            }
+          ]
+        },
+        "edit": {
+          "allowed": false,
+          "reason": "models.json 读取失败，请修复后重新加载"
+        },
+        "delete": {
+          "allowed": false,
+          "reason": "models.json 读取失败，请修复后重新加载"
+        }
       },
       {
         "id": "qwen-image-2.1-uc",
@@ -81,7 +158,19 @@
         "route_prefix": "/image",
         "vram_gib": 60.0,
         "disk_gib": 66.0,
-        "note": "多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大"
+        "note": "多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大",
+        "usage": {
+          "machines": [],
+          "presets": []
+        },
+        "edit": {
+          "allowed": false,
+          "reason": "models.json 读取失败，请修复后重新加载"
+        },
+        "delete": {
+          "allowed": false,
+          "reason": "models.json 读取失败，请修复后重新加载"
+        }
       },
       {
         "id": "minimax-h3",
@@ -92,7 +181,19 @@
         "route_prefix": "/video",
         "vram_gib": 80.0,
         "disk_gib": 75.0,
-        "note": "T2V / I2V / 首尾帧 / 参考生视频 · 带 2× 潜空间放大与音轨"
+        "note": "T2V / I2V / 首尾帧 / 参考生视频 · 带 2× 潜空间放大与音轨",
+        "usage": {
+          "machines": [],
+          "presets": []
+        },
+        "edit": {
+          "allowed": false,
+          "reason": "models.json 读取失败，请修复后重新加载"
+        },
+        "delete": {
+          "allowed": false,
+          "reason": "models.json 读取失败，请修复后重新加载"
+        }
       }
     ],
     "max_machines_per_account": 2
@@ -232,6 +333,7 @@
   "machines": [
     {
       "id": "p1-m1",
+      "label": "机器 1 · G4 · ac***",
       "preset_id": "p1",
       "preset_name": "日常对话",
       "index": 0,
@@ -252,7 +354,11 @@
           "progress": null,
           "error": null,
           "compute_backend": null,
-          "images_done": null
+          "images_done": null,
+          "running": null,
+          "pending": null,
+          "generate": null,
+          "comfy_ui": null
         },
         {
           "entry_id": "qwen3-8b-fp8",
@@ -263,7 +369,11 @@
           "progress": null,
           "error": null,
           "compute_backend": null,
-          "images_done": null
+          "images_done": null,
+          "running": null,
+          "pending": null,
+          "generate": null,
+          "comfy_ui": null
         }
       ],
       "resources": {

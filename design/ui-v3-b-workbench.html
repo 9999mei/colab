@@ -1,0 +1,1648 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>方案 B · 详情抽屉 + 双栏生成工作台 — Colab GPU 管理器 UI v3</title>
+<style>
+  /* ==================== 基础样式：逐字复制自 manager/web/index.html:8-475（主题变量与现有组件） ==================== */
+  :root {
+    --c-bg: #f6f8fa;
+    --c-surface: #ffffff;
+    --c-surface-2: #f1f4f8;
+    --c-row-hover: #f8fafd;
+    --c-row-sel: #eff5ff;
+    --c-pick-sel: #f5f9ff;
+    --c-border: #dde3ea;
+    --c-border-strong: #c5ced9;
+    --c-bar-track: #e5eaf0;
+
+    --c-text: #18202a;
+    --c-text-2: #475467;
+    --c-muted: #6c7785;
+    --c-disabled: #9aa4b2;
+    --c-on-primary: #ffffff;
+
+    --c-primary: #2563eb;
+    --c-primary-hover: #1d4ed8;
+    --c-primary-weak: #eaf1ff;
+    --c-primary-border: #bfd4fe;
+    --c-primary-soft-hover: #dbe8ff;
+    --c-primary-soft-border: #93b8fd;
+
+    --c-ok: #15803d;
+    --c-ok-weak: #e6f5eb;
+    --c-ok-border: #b7e3c5;
+    --c-ok-surface: #f4fbf6;
+
+    --c-warn: #b45309;
+    --c-warn-weak: #fef3dc;
+    --c-warn-border: #f3d098;
+    --c-warn-ink: #7c3a06;
+
+    --c-danger: #c62828;
+    --c-danger-weak: #fdecec;
+    --c-danger-border: #f3b8b8;
+    --c-danger-surface: #fef5f5;
+
+    --c-backdrop: rgba(15, 23, 42, 0.38);
+
+    --c-term-bg: #131922;
+    --c-term-bar: #1a2230;
+    --c-term-border: #2a3446;
+    --c-term-border-hover: #475569;
+    --c-term-pill-bg: #263348;
+    --c-term-pill-border: #3b4f6e;
+    --c-term-hover: rgba(255, 255, 255, 0.06);
+    --c-term-text: #e2e8f0;
+    --c-term-bright: #ffffff;
+    --c-term-muted: #8b9ab0;
+    --c-term-local: #94a3b8;
+    --c-term-agent: #7dd3fc;
+    --c-term-engine: #6ee7b7;
+    --c-term-gateway: #fcd34d;
+
+    --font-sans: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", "Noto Sans Mono CJK SC", ui-monospace, "Cascadia Mono", monospace;
+
+    --fs-2xs: 11px;
+    --fs-xs: 12px;
+    --fs-sm: 13px;
+    --fs-md: 14px;
+    --fs-lg: 16px;
+    --fs-xl: 20px;
+
+    --sp-1: 4px;
+    --sp-2: 8px;
+    --sp-3: 12px;
+    --sp-4: 16px;
+    --sp-5: 24px;
+    --sp-6: 32px;
+
+    --radius: 8px;
+    --radius-sm: 6px;
+    --radius-xs: 4px;
+    --radius-pill: 999px;
+
+    --shadow-seg: 0 1px 2px rgba(15, 23, 42, 0.06);
+    --shadow-overlay: 0 16px 40px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.08);
+
+    --nav-width: 196px;
+    --drawer-width: 412px;
+    --main-width: 1240px;
+    --bar-height: 4px;
+    --res-bar-height: 3px;
+    --dim: 0.5;
+    --t-fast: 140ms ease-out;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--c-bg); color: var(--c-text); font: var(--fs-md)/1.5 var(--font-sans); -webkit-font-smoothing: antialiased; }
+  code, pre { font-family: var(--font-mono); font-size: var(--fs-sm); }
+  .num { font-variant-numeric: tabular-nums; }
+  .muted { color: var(--c-muted); }
+  .stale { opacity: var(--dim); }
+  h1 { margin: 0; font-size: var(--fs-xl); font-weight: 600; line-height: 1.3; letter-spacing: -0.01em; }
+  h2 { margin: 0; font-size: var(--fs-lg); font-weight: 600; line-height: 1.35; }
+  h3 { margin: 0; font-size: var(--fs-md); font-weight: 600; line-height: 1.4; }
+  :focus-visible { outline: 2px solid var(--c-primary); outline-offset: 2px; }
+
+  /* 外壳：左固定 5 TAB 导航 + 右主工作区 */
+  .shell { display: grid; grid-template-columns: var(--nav-width) minmax(0, 1fr); min-height: 100vh; }
+  .nav { background: var(--c-surface); border-right: 1px solid var(--c-border); display: flex; flex-direction: column; }
+  .nav-inner { position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; padding: var(--sp-4) var(--sp-3); overflow-y: auto; }
+  .brand { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-1) var(--sp-2) var(--sp-4); font-weight: 600; font-size: var(--fs-md); white-space: nowrap; color: var(--c-text); }
+  .brand-mark { width: 24px; height: 24px; border-radius: var(--radius-sm); background: var(--c-primary); color: var(--c-on-primary); display: grid; place-items: center; flex-shrink: 0; }
+  .nav-list { display: flex; flex-direction: column; gap: var(--sp-1); }
+  .nav-item {
+    display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); width: 100%;
+    padding: var(--sp-2) var(--sp-3); border: 0; border-radius: var(--radius-sm); background: transparent;
+    color: var(--c-text-2); font: inherit; font-size: var(--fs-md); text-align: left; cursor: pointer;
+    white-space: nowrap; transition: background var(--t-fast), color var(--t-fast);
+  }
+  .nav-item:hover { background: var(--c-surface-2); color: var(--c-text); }
+  .nav-item.is-active { background: var(--c-primary-weak); color: var(--c-primary); text-shadow: 0.25px 0 0 currentColor; }
+  .nav-item-label { display: inline-flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+  .nav-item svg { width: 16px; height: 16px; flex-shrink: 0; opacity: 0.85; }
+  .nav-item.is-active svg { opacity: 1; }
+  .nav-badge { padding: 1px 6px; border-radius: var(--radius-pill); font-size: var(--fs-2xs); font-weight: 500; background: var(--c-surface-2); color: var(--c-muted); text-shadow: none; }
+  .nav-badge.tag-ok { background: var(--c-ok-weak); color: var(--c-ok); }
+  .nav-badge.tag-warn { background: var(--c-warn-weak); color: var(--c-warn); }
+  .nav-badge.tag-danger { background: var(--c-danger-weak); color: var(--c-danger); }
+  .nav-badge.tag-info { background: var(--c-primary-weak); color: var(--c-primary); }
+  .nav-foot { margin-top: auto; padding: var(--sp-4) var(--sp-2) 0; border-top: 1px solid var(--c-border); font-size: var(--fs-xs); color: var(--c-muted); line-height: 1.55; }
+  .nav-foot code { font-size: var(--fs-2xs); color: var(--c-text-2); background: var(--c-surface-2); padding: 1px 5px; border-radius: var(--radius-xs); overflow-wrap: anywhere; }
+
+  /* 右侧主区与运行中左右分栏 */
+  .main-wrap { min-width: 0; display: flex; flex-direction: column; min-height: 100vh; }
+  .conn-banner { margin: var(--sp-3) var(--sp-5) 0; }
+  .view { min-width: 0; flex: 1; display: flex; flex-direction: column; }
+  .running-stage { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; min-height: 100vh; }
+  .running-stage.has-drawer { grid-template-columns: minmax(0, 1fr) var(--drawer-width); }
+  .stage-main, .page-pad { min-width: 0; padding: var(--sp-5) var(--sp-5) var(--sp-6); max-width: var(--main-width); width: 100%; }
+  .running-stage.has-drawer .stage-main { padding: var(--sp-5) var(--sp-4) var(--sp-6); max-width: none; }
+
+  /* 页头与汇总条 */
+  .page-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-4); flex-wrap: wrap; margin-bottom: var(--sp-4); }
+  .page-head-left { display: flex; align-items: baseline; gap: var(--sp-3); flex-wrap: wrap; min-width: 0; }
+  .page-head-meta { font-size: var(--fs-sm); display: inline-flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+  .summary-strip {
+    display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-4); align-items: baseline;
+    font-size: var(--fs-sm); color: var(--c-text-2); margin-bottom: var(--sp-4);
+    padding: var(--sp-2) var(--sp-3); background: var(--c-surface); border: 1px solid var(--c-border); border-radius: var(--radius);
+  }
+  .summary-strip strong { color: var(--c-text); font-weight: 600; }
+  .summary-sep { color: var(--c-border-strong); }
+  .summary-warn { color: var(--c-warn); font-weight: 600; }
+
+  /* 按钮体系：一屏唯一实心主按钮 */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 7px 14px;
+    border: 1px solid var(--c-border-strong); border-radius: var(--radius-sm); background: var(--c-surface);
+    color: var(--c-text); font: inherit; font-size: var(--fs-sm); font-weight: 500; line-height: 1.25;
+    text-decoration: none; cursor: pointer; white-space: nowrap; transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
+  }
+  .btn:hover:not(:disabled) { background: var(--c-surface-2); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary { border-color: var(--c-primary); background: var(--c-primary); color: var(--c-on-primary); }
+  .btn-primary:hover:not(:disabled) { background: var(--c-primary-hover); border-color: var(--c-primary-hover); }
+  .btn-soft-primary { border-color: var(--c-primary-border); background: var(--c-primary-weak); color: var(--c-primary); }
+  .btn-soft-primary:hover:not(:disabled) { background: var(--c-primary-soft-hover); border-color: var(--c-primary-soft-border); }
+  .btn-danger-ghost { border-color: transparent; background: transparent; color: var(--c-danger); padding: 5px 8px; }
+  .btn-danger-ghost:hover:not(:disabled) { background: var(--c-danger-weak); }
+  .btn-ghost { border-color: transparent; background: transparent; color: var(--c-text-2); padding: 5px 8px; }
+  .btn-ghost:hover:not(:disabled) { background: var(--c-surface-2); color: var(--c-text); }
+  .btn-link { border-color: transparent; background: transparent; color: var(--c-primary); padding-left: var(--sp-1); padding-right: var(--sp-1); }
+  .btn-link:hover:not(:disabled) { background: var(--c-primary-weak); }
+  .btn-sm { padding: 4px 9px; font-size: var(--fs-xs); }
+  .btn-log-active { border-color: var(--c-primary); background: var(--c-primary-weak); color: var(--c-primary); }
+  .btn svg { width: 14px; height: 14px; flex-shrink: 0; }
+
+  /* 标签与状态徽章（颜色 + 圆点/文字双编码） */
+  .tag {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: var(--radius-pill);
+    font-size: var(--fs-xs); font-weight: 500; line-height: 1.4; white-space: nowrap;
+    background: var(--c-surface-2); color: var(--c-text-2);
+  }
+  .tag-ok { background: var(--c-ok-weak); color: var(--c-ok); }
+  .tag-info { background: var(--c-primary-weak); color: var(--c-primary); }
+  .tag-warn { background: var(--c-warn-weak); color: var(--c-warn); }
+  .tag-danger { background: var(--c-danger-weak); color: var(--c-danger); }
+  .tag-muted { background: var(--c-surface-2); color: var(--c-muted); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+
+  /* 提示条、告警、待处理与未受管理机器 */
+  .alert { margin: 0 0 var(--sp-3); padding: var(--sp-2) var(--sp-3); border: 1px solid var(--c-warn-border); border-radius: var(--radius-sm); background: var(--c-warn-weak); color: var(--c-warn-ink); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+  .alert-danger { border-color: var(--c-danger-border); background: var(--c-danger-weak); color: var(--c-danger); }
+  .alert-muted { border-color: var(--c-border); background: var(--c-surface-2); color: var(--c-text-2); }
+  .fail-line { margin: var(--sp-1) 0 0; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); background: var(--c-danger-weak); color: var(--c-danger); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+  .note { margin: var(--sp-1) 0 0; font-size: var(--fs-xs); color: var(--c-muted); overflow-wrap: anywhere; }
+  .hint { margin: var(--sp-1) 0 0; font-size: var(--fs-xs); color: var(--c-warn); overflow-wrap: anywhere; }
+
+  .notice-stack { display: flex; flex-direction: column; gap: var(--sp-2); margin-bottom: var(--sp-4); }
+  .notice-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap;
+    padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); font-size: var(--fs-sm);
+    border: 1px solid var(--c-border); background: var(--c-surface);
+  }
+  .notice-bar.is-warn { border-color: var(--c-warn-border); background: var(--c-warn-weak); color: var(--c-warn-ink); }
+  .notice-bar.is-danger { border-color: var(--c-danger-border); background: var(--c-danger-weak); color: var(--c-danger); }
+  .notice-items { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-3); align-items: center; min-width: 0; }
+  .todo-list { margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-3); align-items: baseline; }
+  .todo-list li { overflow-wrap: anywhere; }
+  .todo-list a { color: inherit; text-underline-offset: 2px; }
+  .todo-list a:hover { color: var(--c-primary); }
+
+  .unmanaged-box { border: 1px solid var(--c-warn-border); border-radius: var(--radius-sm); background: var(--c-surface); padding: var(--sp-2) var(--sp-3); }
+  .unmanaged-list { display: flex; flex-direction: column; gap: var(--sp-2); }
+  .unmanaged-row { padding-bottom: var(--sp-2); border-bottom: 1px solid var(--c-border); }
+  .unmanaged-row:last-child { padding-bottom: 0; border-bottom: 0; }
+  .unmanaged-main { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; font-size: var(--fs-sm); }
+  .unmanaged-info { display: inline-flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+
+  /* 面板、空态与三步引导 */
+  .panel { background: var(--c-surface); border: 1px solid var(--c-border); border-radius: var(--radius); overflow: hidden; }
+  .panel-pad { padding: var(--sp-4) var(--sp-5); }
+  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; padding: var(--sp-3) var(--sp-4); border-bottom: 1px solid var(--c-border); }
+  .section-gap { margin-top: var(--sp-5); }
+  .empty-box { padding: var(--sp-6) var(--sp-4); text-align: center; color: var(--c-muted); font-size: var(--fs-sm); }
+  .empty-box p { margin: 0 0 var(--sp-2); }
+  .empty-box p:last-child { margin-bottom: 0; }
+
+  .start { counter-reset: s; margin: var(--sp-3) 0 0; padding: 0; list-style: none; }
+  .start li { display: flex; gap: var(--sp-3); align-items: center; flex-wrap: wrap; padding: var(--sp-3) 0; border-bottom: 1px solid var(--c-border); }
+  .start li:last-child { border-bottom: 0; padding-bottom: 0; }
+  .start li::before {
+    counter-increment: s; content: counter(s); flex-shrink: 0; width: 24px; height: 24px;
+    display: grid; place-items: center; border-radius: 50%; background: var(--c-primary-weak);
+    color: var(--c-primary); font-weight: 600; font-size: var(--fs-xs);
+  }
+  .start li.is-done::before { content: "✓"; background: var(--c-ok-weak); color: var(--c-ok); }
+  .start li > span { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+
+  /* 活跃 | 历史已结束次级切换条 */
+  .subbar { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; margin-bottom: var(--sp-3); min-height: 34px; }
+  .subbar-right { display: inline-flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+  .seg { display: inline-flex; padding: 3px; border-radius: var(--radius-sm); background: var(--c-surface-2); border: 1px solid var(--c-border); }
+  .seg-btn {
+    border: 0; background: transparent; color: var(--c-text-2); font: inherit; font-size: var(--fs-sm);
+    padding: 4px 12px; border-radius: var(--radius-xs); cursor: pointer; white-space: nowrap;
+    transition: background var(--t-fast), color var(--t-fast);
+  }
+  .seg-btn:hover { color: var(--c-text); }
+  .seg-btn.is-active { background: var(--c-surface); color: var(--c-text); text-shadow: 0.2px 0 0 currentColor; box-shadow: var(--shadow-seg); }
+  .inline-err { margin: 0; padding: 3px 8px; }
+
+  /* 通用表格与运行中 5 列精炼排版 */
+  .tbl-wrap { overflow-x: auto; max-width: 100%; }
+  .tbl { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); text-align: left; }
+  .tbl th { padding: 10px var(--sp-3); font-size: var(--fs-xs); font-weight: 600; color: var(--c-muted); background: var(--c-surface-2); border-bottom: 1px solid var(--c-border); white-space: nowrap; }
+  .tbl td { padding: 12px var(--sp-3); border-bottom: 1px solid var(--c-border); vertical-align: top; }
+  .tbl tbody tr:last-child td { border-bottom: 0; }
+  .tbl-hover tbody tr { cursor: pointer; transition: background var(--t-fast); }
+  .tbl-hover tbody tr:hover { background: var(--c-row-hover); }
+  .tbl-hover tbody tr.is-selected { background: var(--c-row-sel); box-shadow: inset 3px 0 0 var(--c-primary); }
+  .tbl .col-act { text-align: right; white-space: nowrap; width: 1%; }
+  .tbl .col-num { text-align: right; white-space: nowrap; }
+  .tbl .group-title { background: var(--c-surface-2); font-size: var(--fs-xs); font-weight: 600; color: var(--c-muted); padding: 7px var(--sp-3); }
+
+  .dev-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-weight: 600; color: var(--c-text); line-height: 1.35; }
+  .gpu-chip { display: inline-block; padding: 0 6px; border: 1px solid var(--c-border-strong); border-radius: var(--radius-xs); font-size: var(--fs-2xs); font-weight: 500; color: var(--c-text-2); background: var(--c-surface-2); white-space: nowrap; }
+  .model-lines { margin-top: var(--sp-1); display: flex; flex-direction: column; gap: 2px; }
+  .model-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: var(--fs-xs); color: var(--c-text-2); }
+  .model-line code { font-size: var(--fs-2xs); color: var(--c-text); }
+  .mini-pill { padding: 0 5px; border-radius: var(--radius-xs); font-size: var(--fs-2xs); background: var(--c-surface-2); color: var(--c-muted); white-space: nowrap; }
+  .mini-pill.tag-ok { background: var(--c-ok-weak); color: var(--c-ok); }
+  .mini-pill.tag-info { background: var(--c-primary-weak); color: var(--c-primary); }
+  .mini-pill.tag-warn { background: var(--c-warn-weak); color: var(--c-warn); }
+  .mini-pill.tag-danger { background: var(--c-danger-weak); color: var(--c-danger); }
+  .compact-acct { display: none; margin-top: var(--sp-1); font-size: var(--fs-xs); color: var(--c-muted); }
+
+  .status-cell { min-width: 136px; }
+  .status-tags { display: flex; flex-wrap: wrap; gap: var(--sp-1); align-items: center; }
+  .status-sub { margin-top: var(--sp-1); font-size: var(--fs-xs); color: var(--c-muted); line-height: 1.4; overflow-wrap: anywhere; }
+  .status-err { margin-top: var(--sp-1); font-size: var(--fs-xs); color: var(--c-danger); line-height: 1.4; overflow-wrap: anywhere; }
+  .inline-prog { margin-top: 5px; height: var(--bar-height); width: 120px; max-width: 100%; border-radius: var(--radius-pill); background: var(--c-bar-track); overflow: hidden; }
+  .inline-prog > i { display: block; height: 100%; width: var(--v, 0%); max-width: 100%; background: var(--c-primary); border-radius: var(--radius-pill); }
+
+  .acct-cell { min-width: 124px; white-space: nowrap; }
+  .acct-sub { margin-top: 3px; font-size: var(--fs-xs); color: var(--c-muted); }
+  .acct-sub.is-warn { color: var(--c-warn); }
+  .acct-sub.is-danger { color: var(--c-danger); }
+
+  /* 2x2 剩余资源四件套（显存 / 内存 / 磁盘 / CPU） */
+  .res-grid { display: grid; grid-template-columns: repeat(2, minmax(96px, 1fr)); gap: 6px var(--sp-3); min-width: 212px; }
+  .res-item { min-width: 0; }
+  .res-top { display: flex; justify-content: space-between; align-items: baseline; gap: var(--sp-1); font-size: var(--fs-2xs); line-height: 1.3; white-space: nowrap; }
+  .res-k { color: var(--c-muted); }
+  .res-v { color: var(--c-text); font-weight: 500; font-variant-numeric: tabular-nums; }
+  .res-v.is-high { color: var(--c-warn); }
+  .res-v.is-over { color: var(--c-danger); }
+  .res-bar { margin-top: 3px; height: var(--res-bar-height); border-radius: var(--radius-pill); background: var(--c-bar-track); overflow: hidden; }
+  .res-bar > i { display: block; height: 100%; width: var(--v, 0%); max-width: 100%; background: var(--c-primary); border-radius: var(--radius-pill); }
+  .res-bar.is-high > i { background: var(--c-warn); }
+  .res-bar.is-over > i { background: var(--c-danger); }
+  .res-empty { font-size: var(--fs-xs); color: var(--c-muted); padding-top: var(--sp-1); }
+
+  .act-stack { display: inline-flex; align-items: center; justify-content: flex-end; gap: var(--sp-1); flex-wrap: nowrap; }
+  .idle-sel { height: 26px; padding: 0 var(--sp-1); border: 1px solid var(--c-border); border-radius: var(--radius-sm); background: var(--c-surface); color: var(--c-text-2); font: inherit; font-size: var(--fs-2xs); cursor: pointer; }
+
+  /* 抽屉展开且中等宽屏时，左表自动收紧不截断、零横向滚动 */
+  @media (max-width: 1480px) {
+    .running-stage.has-drawer { --drawer-width: 400px; }
+    .running-stage.has-drawer .col-acct { display: none; }
+    .running-stage.has-drawer .compact-acct { display: block; }
+    .running-stage.has-drawer .status-cell { min-width: 96px; }
+    .running-stage.has-drawer .mini-pill { white-space: normal; overflow-wrap: anywhere; }
+    .running-stage.has-drawer .res-grid { grid-template-columns: repeat(2, minmax(72px, 1fr)); min-width: 148px; gap: 4px 6px; }
+    .running-stage.has-drawer .row-idle-sel { display: none; }
+    .running-stage.has-drawer .tbl td, .running-stage.has-drawer .tbl th { padding: 10px 6px; }
+  }
+
+  /* 右侧滑出详情与实时日志抽屉 */
+  .drawer { display: flex; flex-direction: column; position: sticky; top: 0; height: 100vh; background: var(--c-surface); border-left: 1px solid var(--c-border-strong); min-width: 0; overflow: hidden; }
+  .drawer-head { padding: var(--sp-3) var(--sp-4); border-bottom: 1px solid var(--c-border); display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-2); flex-shrink: 0; }
+  .drawer-head-main { min-width: 0; flex: 1; }
+  .drawer-title { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+  .drawer-title h2 { overflow-wrap: anywhere; }
+  .drawer-sub { margin-top: 3px; font-size: var(--fs-xs); color: var(--c-muted); overflow-wrap: anywhere; }
+  .drawer-meta { padding: var(--sp-3) var(--sp-4); border-bottom: 1px solid var(--c-border); background: var(--c-bg); display: flex; flex-direction: column; gap: var(--sp-2); max-height: 44vh; overflow-y: auto; flex-shrink: 0; }
+  .drawer-block > p { margin: 0; font-size: var(--fs-xs); overflow-wrap: anywhere; }
+  .drawer-steps { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--sp-1); font-size: var(--fs-xs); }
+  .drawer-steps li { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-2); }
+  .drawer-steps .done { color: var(--c-ok); }
+  .drawer-steps .cur { color: var(--c-text); font-weight: 600; }
+  .drawer-steps .pending { color: var(--c-muted); }
+  .drawer-steps .failed { color: var(--c-danger); font-weight: 600; }
+  .drawer-steps .progress { color: var(--c-muted); font-weight: normal; white-space: nowrap; }
+  .drawer-insts { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--sp-1); font-size: var(--fs-xs); }
+  .drawer-inst-item { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; padding-top: var(--sp-1); border-top: 1px solid var(--c-border); }
+  .drawer-inst-item:first-child { padding-top: 0; border-top: 0; }
+  .drawer-inst-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+  .drawer-inst-meta { display: flex; flex-wrap: wrap; gap: var(--sp-1); align-items: center; }
+  .drawer-ctrl-row { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; font-size: var(--fs-xs); color: var(--c-text-2); padding-top: var(--sp-1); }
+  .drawer-ctrl-actions { display: inline-flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; }
+
+  /* 深石板实时日志终端：短日志顶部起排，超长日志底部吸附 */
+  .term-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--c-term-bg); color: var(--c-term-text); }
+  .term-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); background: var(--c-term-bar); border-bottom: 1px solid var(--c-term-border); flex-wrap: wrap; flex-shrink: 0; }
+  .filter-pills { display: inline-flex; gap: 3px; flex-wrap: wrap; }
+  .fpill { border: 1px solid transparent; background: transparent; color: var(--c-term-muted); font: inherit; font-size: var(--fs-2xs); padding: 2px 7px; border-radius: var(--radius-xs); cursor: pointer; }
+  .fpill:hover { color: var(--c-term-text); background: var(--c-term-hover); }
+  .fpill.is-active { background: var(--c-term-pill-bg); color: var(--c-term-bright); border-color: var(--c-term-pill-border); }
+  .term-actions { display: inline-flex; align-items: center; gap: 6px; }
+  .term-btn { border: 1px solid var(--c-term-border); background: transparent; color: var(--c-term-muted); font: inherit; font-size: var(--fs-2xs); padding: 2px 8px; border-radius: var(--radius-xs); cursor: pointer; }
+  .term-btn:hover { color: var(--c-term-bright); border-color: var(--c-term-border-hover); }
+  .term-note { padding: var(--sp-1) var(--sp-3); font-size: var(--fs-xs); color: var(--c-term-muted); border-bottom: 1px solid var(--c-term-border); flex-shrink: 0; }
+  .term-error { margin: var(--sp-2) var(--sp-3) 0; flex-shrink: 0; }
+  .term-body { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column-reverse; }
+  .term-pre { margin: 0 0 auto; padding: var(--sp-3); font: var(--fs-xs)/1.6 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .log-line { display: block; }
+  .lt { color: var(--c-term-muted); margin-right: 6px; }
+  .ls-local { color: var(--c-term-local); margin-right: 6px; }
+  .ls-agent { color: var(--c-term-agent); margin-right: 6px; }
+  .ls-engine { color: var(--c-term-engine); margin-right: 6px; }
+  .ls-gateway { color: var(--c-term-gateway); margin-right: 6px; }
+
+  /* 预设 / 账号 / 网关 / 模型目录共用表单与控件 */
+  .preset-row td:first-child { min-width: 132px; }
+  .preset-row .status-sub { white-space: nowrap; }
+  .preset-fit-cell .tag { white-space: normal; line-height: 1.4; border-radius: var(--radius-sm); padding: 2px 8px; }
+  .preset-models-wrap { display: flex; gap: var(--sp-1); flex-wrap: wrap; }
+  .preset-gpu-cell { white-space: nowrap; }
+  .tbl-accounts td { vertical-align: middle; }
+  .tbl-accounts .gpus { flex-wrap: nowrap; }
+  .acct-email-cell { white-space: nowrap; font-weight: 500; }
+  .acct-threshold { display: inline-flex; gap: var(--sp-1); align-items: center; white-space: nowrap; }
+  .acct-actions { display: inline-flex; gap: var(--sp-1); align-items: center; }
+  .gpus { display: inline-flex; flex-wrap: wrap; gap: var(--sp-1); }
+  .gpu { padding: 0 6px; border: 1px solid var(--c-border); border-radius: var(--radius-xs); font-size: var(--fs-2xs); white-space: nowrap; }
+  .gpu.is-no { color: var(--c-disabled); text-decoration: line-through; }
+
+  .inline-input { width: 4.5em; font: inherit; padding: 2px var(--sp-1); border: 1px solid var(--c-border-strong); border-radius: var(--radius-xs); background: var(--c-surface); color: var(--c-text); }
+  select { font: inherit; padding: 2px var(--sp-1); border: 1px solid var(--c-border-strong); border-radius: var(--radius-xs); background: var(--c-surface); color: var(--c-text); }
+  .input, .select { width: 100%; padding: 7px 10px; border: 1px solid var(--c-border-strong); border-radius: var(--radius-sm); background: var(--c-surface); color: var(--c-text); font: inherit; font-size: var(--fs-sm); }
+  textarea { display: block; width: 100%; margin-top: var(--sp-1); padding: var(--sp-2); font: var(--fs-sm) var(--font-mono); border: 1px solid var(--c-border-strong); border-radius: var(--radius-sm); background: var(--c-surface); color: var(--c-text); }
+
+  .copyline { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; margin-top: var(--sp-1); }
+  .copyline code { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; padding: var(--sp-1) var(--sp-2); border-radius: var(--radius-xs); background: var(--c-surface-2); }
+  .steps { margin: var(--sp-3) 0 0; padding-left: var(--sp-5); font-size: var(--fs-sm); }
+  .steps li { margin-bottom: var(--sp-3); }
+  .field { margin-bottom: var(--sp-4); }
+  .field:last-child { margin-bottom: 0; }
+  .field-gap { margin-top: var(--sp-4); }
+  .label { display: block; margin-bottom: var(--sp-1); font-size: var(--fs-sm); font-weight: 600; color: var(--c-text); }
+  .label .muted { font-weight: normal; font-size: var(--fs-xs); }
+  .actions { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; margin-top: var(--sp-2); }
+  .actions-center { justify-content: center; }
+  details.add summary { cursor: pointer; color: var(--c-primary); font-weight: 500; font-size: var(--fs-sm); }
+
+  /* 统一多机弹窗（部署模式 / 预设编辑模式共用） */
+  .modal-backdrop { position: fixed; inset: 0; background: var(--c-backdrop); display: flex; align-items: center; justify-content: center; padding: var(--sp-4); z-index: 60; }
+  .modal { width: 100%; max-width: 680px; max-height: 90vh; background: var(--c-surface); border: 1px solid var(--c-border); border-radius: var(--radius); box-shadow: var(--shadow-overlay); display: flex; flex-direction: column; overflow: hidden; }
+  .modal-head { padding: var(--sp-4) var(--sp-5); border-bottom: 1px solid var(--c-border); display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-shrink: 0; }
+  .modal-body { padding: var(--sp-4) var(--sp-5); overflow-y: auto; display: flex; flex-direction: column; gap: var(--sp-4); }
+  .modal-foot { padding: var(--sp-3) var(--sp-5); border-top: 1px solid var(--c-border); background: var(--c-bg); display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; flex-shrink: 0; }
+  .modal-foot-actions { display: inline-flex; gap: var(--sp-2); align-items: center; margin-left: auto; }
+  .field-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); }
+  .field-row.is-single { grid-template-columns: minmax(0, 1fr); }
+  .flabel { display: block; font-size: var(--fs-xs); font-weight: 600; color: var(--c-text-2); margin-bottom: 5px; }
+  .flabel .muted { font-weight: normal; }
+
+  .dm-machines { display: flex; flex-direction: column; gap: var(--sp-3); }
+  .machine-edit { padding: var(--sp-3); border: 1px solid var(--c-border); border-radius: var(--radius-sm); background: var(--c-surface); display: flex; flex-direction: column; gap: var(--sp-3); }
+  .machine-edit.is-refused { border-color: var(--c-danger); }
+  .machine-edit-head { display: flex; gap: var(--sp-3); align-items: center; flex-wrap: wrap; }
+  .machine-edit-head h3 { margin-right: auto; }
+  .em-account { display: inline-flex; gap: var(--sp-1); align-items: center; font-size: var(--fs-xs); color: var(--c-text-2); }
+  .em-running-hint { margin: 0; padding: var(--sp-1) var(--sp-2); border-radius: var(--radius-xs); background: var(--c-primary-weak); color: var(--c-primary); font-size: var(--fs-xs); }
+
+  .choices { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+  .choice { display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px; border: 1px solid var(--c-border-strong); border-radius: var(--radius-sm); font-size: var(--fs-sm); cursor: pointer; background: var(--c-surface); }
+  .choice:has(input:checked) { border-color: var(--c-primary); background: var(--c-primary-weak); color: var(--c-primary); }
+  .choice.is-disabled { opacity: 0.45; cursor: not-allowed; background: var(--c-surface-2); }
+
+  .model-group { margin-bottom: var(--sp-2); }
+  .model-group:last-child { margin-bottom: 0; }
+  .model-group-title { margin-bottom: var(--sp-1); font-size: var(--fs-xs); color: var(--c-muted); font-weight: 500; }
+  .model-pick-list { display: flex; flex-direction: column; gap: 6px; }
+  .model-pick { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-3); padding: 6px 10px; border: 1px solid var(--c-border); border-radius: var(--radius-sm); cursor: pointer; font-size: var(--fs-sm); }
+  .model-pick:has(input:checked) { border-color: var(--c-primary); background: var(--c-pick-sel); }
+  .model-pick-left { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; flex: 1; overflow-wrap: anywhere; }
+  .model-pick-need { font-size: var(--fs-xs); color: var(--c-muted); white-space: nowrap; }
+
+  .fit-meters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); }
+  .fit-box { padding: var(--sp-3); border-radius: var(--radius-sm); border: 1px solid var(--c-border); background: var(--c-bg); min-height: 54px; }
+  .fit-box.is-ok { border-color: var(--c-ok-border); background: var(--c-ok-surface); }
+  .fit-box.is-no { border-color: var(--c-danger-border); background: var(--c-danger-surface); }
+  .fit-verdict { font-size: var(--fs-xs); font-weight: 500; color: var(--c-text-2); overflow-wrap: anywhere; }
+  .fit-verdict.is-ok { color: var(--c-ok); }
+  .fit-verdict.is-no { color: var(--c-danger); }
+  .fit-reasons { margin: var(--sp-1) 0 0; padding-left: 18px; font-size: var(--fs-xs); color: var(--c-danger); }
+  .verdict { margin: 0; font-size: var(--fs-xs); overflow-wrap: anywhere; }
+  .verdict-ok { color: var(--c-ok); }
+  .verdict-no { color: var(--c-danger); }
+
+  .check-inline { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-sm); cursor: pointer; }
+  .check-inline.is-disabled { opacity: 0.55; cursor: not-allowed; }
+  .check-sub { display: block; font-size: var(--fs-xs); color: var(--c-muted); margin-left: 20px; }
+  .check-sub.is-warn { color: var(--c-warn); }
+
+  /* 移动端与窄屏响应式适配（375px 零横向溢出） */
+  @media (max-width: 960px) {
+    .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+    .nav { border-right: 0; border-bottom: 1px solid var(--c-border); }
+    .nav-inner { position: static; height: auto; padding: var(--sp-3); overflow: visible; }
+    .brand { padding: 0 0 var(--sp-2); }
+    .nav-list { flex-direction: row; flex-wrap: wrap; gap: var(--sp-1); }
+    .nav-item { width: auto; flex: 0 0 auto; padding: var(--sp-1) var(--sp-2); font-size: var(--fs-sm); }
+    .nav-foot { margin-top: var(--sp-2); padding: var(--sp-2) 0 0; }
+    .stage-main, .running-stage.has-drawer .stage-main, .page-pad { padding: var(--sp-4) var(--sp-3); max-width: 100%; }
+    .conn-banner { margin: var(--sp-2) var(--sp-3) 0; }
+    .running-stage.has-drawer { grid-template-columns: minmax(0, 1fr); }
+    .drawer { position: fixed; right: 0; top: 0; width: min(100vw, var(--drawer-width)); z-index: 45; box-shadow: var(--shadow-overlay); }
+    .field-row, .fit-meters { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 640px) {
+    .panel-pad { padding: var(--sp-3); }
+    .modal-head, .modal-body, .modal-foot { padding-left: var(--sp-4); padding-right: var(--sp-4); }
+    .model-pick { flex-wrap: wrap; }
+  }
+  @media (pointer: coarse) {
+    .btn { min-height: 44px; padding-top: var(--sp-2); padding-bottom: var(--sp-2); }
+    .btn-sm { min-height: 36px; padding-top: var(--sp-1); padding-bottom: var(--sp-1); }
+    .nav-item { min-height: 40px; }
+  }
+
+  /* ==================== v3 新增（只用上方主题变量，不引入新颜色 / 字体 / 间距） ==================== */
+
+  /* 样板状态切换条（仅样板使用，不进产品） */
+  .demo-bar { display: flex; align-items: center; gap: var(--sp-2) var(--sp-3); flex-wrap: wrap; margin: var(--sp-3) var(--sp-5) 0; padding: var(--sp-2) var(--sp-3); border: 1px dashed var(--c-border-strong); border-radius: var(--radius); background: var(--c-surface); font-size: var(--fs-xs); color: var(--c-text-2); }
+  .demo-bar .seg { flex-wrap: wrap; }
+  .spec-note { margin-top: var(--sp-5); padding: var(--sp-3) var(--sp-4); border: 1px dashed var(--c-border-strong); border-radius: var(--radius); background: var(--c-surface); font-size: var(--fs-xs); color: var(--c-text-2); }
+  .spec-note summary { cursor: pointer; font-weight: 600; color: var(--c-text); }
+  .spec-note ul { margin: var(--sp-2) 0 0; padding-left: var(--sp-4); line-height: 1.65; }
+
+  /* 通用小件 */
+  .head-actions { display: inline-flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+  .kv-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--sp-1) var(--sp-4); margin: 0; font-size: var(--fs-sm); }
+  .kv-grid dt { color: var(--c-muted); }
+  .kv-grid dd { margin: 0; overflow-wrap: anywhere; }
+  .ext-reason { font-size: var(--fs-xs); color: var(--c-muted); }
+  .textarea-prose { font-family: var(--font-sans); }
+  .fit-reasons { overflow-wrap: anywhere; }
+  .sec-title { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; }
+
+  /* 模型目录：使用情况列与行内确认 */
+  .usage-cell { min-width: calc(var(--sp-6) * 4); }
+  .confirm-row td { background: var(--c-warn-weak); }
+  .confirm-box { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2) var(--sp-3); flex-wrap: wrap; font-size: var(--fs-sm); color: var(--c-warn-ink); }
+
+  /* 模型表单：分节、权重文件行 */
+  .form-sec { display: flex; flex-direction: column; gap: var(--sp-3); padding-top: var(--sp-4); border-top: 1px solid var(--c-border); }
+  .form-sec:first-child { padding-top: 0; border-top: 0; }
+  .file-list { display: flex; flex-direction: column; gap: var(--sp-2); }
+  .file-row { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3); border: 1px solid var(--c-border); border-radius: var(--radius-sm); background: var(--c-surface); }
+  .file-row.is-failed { border-color: var(--c-danger-border); background: var(--c-danger-surface); }
+  .file-row-head { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+  .file-row-head .input { flex: 1 1 calc(var(--sp-6) * 4); width: auto; min-width: 0; }
+  .file-row-head .select { flex: 0 1 calc(var(--sp-6) * 6); width: auto; min-width: 0; }
+  .file-meta { font-size: var(--fs-xs); color: var(--c-text-2); overflow-wrap: anywhere; }
+  .env-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: var(--sp-2); align-items: center; }
+  .modal-tbl th, .modal-tbl td { padding: var(--sp-2); }
+  .wrap-code { overflow-wrap: anywhere; word-break: break-all; }
+  .code-nowrap { white-space: nowrap; }
+  .todo-list.is-center { justify-content: center; }
+  .json-pre { margin-top: var(--sp-2); border-radius: var(--radius-sm); background: var(--c-surface-2); color: var(--c-text); }
+  .foot-note { font-size: var(--fs-xs); color: var(--c-muted); }
+
+  /* 生成页 */
+  .gen-pick { display: flex; flex-direction: column; gap: var(--sp-2); }
+  .inst-line { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2) var(--sp-3); flex-wrap: wrap; font-size: var(--fs-xs); color: var(--c-text-2); }
+  .inst-meta { display: inline-flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; min-width: 0; }
+  .ext-entry { display: inline-flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+  .gen-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(calc(var(--sp-6) * 6), 1fr)); gap: var(--sp-4); }
+  .gen-field { min-width: 0; }
+  .gen-field.is-wide { grid-column: 1 / -1; }
+  .gen-adv { margin-top: var(--sp-4); }
+  .gen-adv > .gen-grid { margin-top: var(--sp-3); }
+  .gen-submit { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; margin-top: var(--sp-4); padding-top: var(--sp-4); border-top: 1px solid var(--c-border); }
+
+  .media-slots { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: flex-start; }
+  .media-thumb { position: relative; width: calc(var(--sp-6) * 2 + var(--sp-2)); border: 1px solid var(--c-border); border-radius: var(--radius-sm); overflow: hidden; background: var(--c-surface-2); }
+  .media-thumb svg { display: block; width: 100%; aspect-ratio: 1; }
+  .media-name { display: block; padding: 2px var(--sp-1); font-size: var(--fs-2xs); color: var(--c-text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .thumb-x { position: absolute; top: var(--sp-1); right: var(--sp-1); width: calc(var(--sp-4) + var(--sp-1)); height: calc(var(--sp-4) + var(--sp-1)); display: grid; place-items: center; padding: 0; border: 0; border-radius: var(--radius-pill); background: var(--c-surface); color: var(--c-text-2); font-size: var(--fs-2xs); cursor: pointer; box-shadow: var(--shadow-seg); }
+  .media-add { display: grid; place-items: center; width: calc(var(--sp-6) * 2 + var(--sp-2)); aspect-ratio: 1; padding: var(--sp-1); border: 1px dashed var(--c-border-strong); border-radius: var(--radius-sm); color: var(--c-muted); font-size: var(--fs-xs); text-align: center; cursor: pointer; background: var(--c-surface); }
+  .media-add:hover { border-color: var(--c-primary); color: var(--c-primary); }
+  .media-add.is-disabled { opacity: 0.45; cursor: not-allowed; }
+  .media-add.is-chip { width: auto; aspect-ratio: auto; padding: var(--sp-1) var(--sp-3); }
+  .media-chip { display: inline-flex; align-items: center; gap: var(--sp-2); padding: 2px 2px 2px var(--sp-2); border: 1px solid var(--c-border); border-radius: var(--radius-sm); font-size: var(--fs-xs); background: var(--c-surface); max-width: 100%; overflow-wrap: anywhere; }
+
+  .result-frame { position: relative; display: block; width: 100%; max-width: calc(var(--sp-6) * 24); aspect-ratio: 16 / 9; border: 1px solid var(--c-border); border-radius: var(--radius-sm); overflow: hidden; background: var(--c-surface-2); }
+  .result-frame > svg { display: block; width: 100%; height: 100%; }
+  .result-empty { display: grid; place-items: center; padding: var(--sp-6) var(--sp-4); text-align: center; color: var(--c-muted); font-size: var(--fs-sm); border: 1px dashed var(--c-border-strong); border-radius: var(--radius-sm); background: var(--c-bg); }
+  .result-meta { margin-top: var(--sp-2); font-size: var(--fs-xs); color: var(--c-text-2); }
+  .job-head { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; margin-bottom: var(--sp-3); font-size: var(--fs-sm); }
+  .inline-prog.is-wide { width: 100%; margin: var(--sp-2) 0 var(--sp-3); }
+
+  .player { background: var(--c-term-bg); border-color: var(--c-term-border); color: var(--c-term-text); }
+  .player > svg { opacity: 0.85; }
+  .player-play { position: absolute; inset: 0; margin: auto; width: calc(var(--sp-6) + var(--sp-4)); height: calc(var(--sp-6) + var(--sp-4)); display: grid; place-items: center; border: 2px solid var(--c-term-bright); border-radius: 50%; background: var(--c-term-hover); color: var(--c-term-bright); }
+  .player-play svg { width: var(--sp-4); height: var(--sp-4); }
+  .player-bar { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-1) var(--sp-3); background: var(--c-term-bar); font: var(--fs-2xs) var(--font-mono); color: var(--c-term-text); }
+  .player-track { flex: 1; height: var(--res-bar-height); border-radius: var(--radius-pill); background: var(--c-term-border); overflow: hidden; }
+  .player-track > i { display: block; height: 100%; width: var(--v, 0%); background: var(--c-term-bright); }
+
+  .recent-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(calc(var(--sp-6) * 5), 1fr)); gap: var(--sp-3); }
+  .recent-item { display: block; padding: 0; border: 1px solid var(--c-border); border-radius: var(--radius-sm); overflow: hidden; background: var(--c-surface); text-align: left; font: inherit; color: inherit; cursor: pointer; }
+  .recent-item:hover { border-color: var(--c-border-strong); }
+  .recent-item.is-selected { border-color: var(--c-primary); }
+  .recent-item .result-frame { max-width: none; border: 0; border-radius: 0; aspect-ratio: 4 / 3; }
+  .recent-cap { display: block; padding: var(--sp-1) var(--sp-2); font-size: var(--fs-2xs); color: var(--c-text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dur-badge { position: absolute; right: var(--sp-1); bottom: var(--sp-1); padding: 0 var(--sp-1); border-radius: var(--radius-xs); background: var(--c-term-bar); color: var(--c-term-bright); font: var(--fs-2xs) var(--font-mono); }
+
+  .placeholder-view { padding: var(--sp-6) var(--sp-4); }
+
+  @media (max-width: 960px) {
+    .demo-bar { margin: var(--sp-2) var(--sp-3) 0; }
+  }
+  @media (max-width: 640px) {
+    .confirm-box { position: sticky; left: 0; max-width: calc(100vw - var(--sp-6) - var(--sp-4)); }
+    .env-row { grid-template-columns: minmax(0, 1fr) auto; }
+    .env-row .input:nth-child(2) { grid-column: 1 / 2; }
+  }
+
+
+  /* ==================== 方案 B 专属 ==================== */
+  .gen-split { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: var(--sp-4); align-items: start; }
+  .gen-aside { position: sticky; top: var(--sp-4); }
+  .gen-aside .result-frame { max-width: none; }
+  .gen-aside .recent-grid { grid-template-columns: repeat(auto-fill, minmax(calc(var(--sp-6) * 4), 1fr)); }
+  .inst-pick-side { display: inline-flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; justify-content: flex-end; font-size: var(--fs-xs); color: var(--c-text-2); }
+  .model-pick.is-off { background: var(--c-surface-2); }
+  .model-pick .status-sub { display: block; }
+
+  .drawer-inst-side { display: inline-flex; flex-direction: column; align-items: flex-end; gap: var(--sp-1); }
+  .drawer-body { flex: 1; min-height: 0; overflow-y: auto; padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-4); }
+  .running-stage.has-drawer .col-wide { display: none; }
+  .tbl-hover tbody tr.group-row { cursor: default; }
+  .tbl-hover tbody tr.group-row:hover { background: transparent; }
+
+  @media (max-width: 960px) {
+    .gen-split { grid-template-columns: minmax(0, 1fr); }
+    .gen-aside { position: static; }
+  }
+
+  /* 置于末尾，确保 [hidden] 覆盖单类 display */
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+
+<div class="shell" id="app">
+  <nav class="nav" aria-label="页面导航">
+    <div class="nav-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/></svg>
+        </span>
+        <span>Colab GPU 管理器</span>
+      </div>
+      <div class="nav-list" role="tablist" aria-label="功能页签">
+        <button type="button" class="nav-item" role="tab" data-tab="running">
+          <span class="nav-item-label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="2" y="4" width="20" height="6" rx="2"/><rect x="2" y="14" width="20" height="6" rx="2"/><circle cx="6" cy="7" r="1"/><circle cx="6" cy="17" r="1"/></svg>运行中</span>
+          <span class="nav-badge num tag-ok">2</span>
+        </button>
+        <button type="button" class="nav-item" role="tab" data-tab="generate">
+          <span class="nav-item-label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m3 17 5-5 4 4 3-3 6 6"/></svg>生成</span>
+          <span class="nav-badge num" data-slot="nav-badge-generate">2</span>
+        </button>
+        <button type="button" class="nav-item" role="tab" data-tab="presets">
+          <span class="nav-item-label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>预设</span>
+          <span class="nav-badge num">2</span>
+        </button>
+        <button type="button" class="nav-item" role="tab" data-tab="accounts">
+          <span class="nav-item-label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.6-3.5 4.4-5 8-5s6.4 1.5 8 5"/></svg>账号</span>
+          <span class="nav-badge num">2</span>
+        </button>
+        <button type="button" class="nav-item" role="tab" data-tab="gateway">
+          <span class="nav-item-label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.5 11.2 16.5 7M7.5 12.8 16.5 17"/></svg>网关</span>
+          <span class="nav-badge num tag-ok">2/3</span>
+        </button>
+        <button type="button" class="nav-item" role="tab" data-tab="catalog">
+          <span class="nav-item-label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5z"/><path d="M4 18.5A2.5 2.5 0 0 1 6.5 16H20"/></svg>模型目录</span>
+          <span class="nav-badge num">5</span>
+        </button>
+      </div>
+      <div class="nav-foot">
+        <div>网关 <code>192.0.2.20:8000</code></div>
+        <div>局域网带 Key 访问 · 仅本机连 Google</div>
+      </div>
+    </div>
+  </nav>
+
+  <main class="main-wrap">
+    <div class="demo-bar" aria-label="样板状态切换">
+      <strong>样板状态</strong>
+      <div class="seg" role="tablist" data-slot="demo-seg"></div>
+    </div>
+
+    <!-- ==================== 运行中 TAB（只在抽屉实例清单加「打开 ComfyUI」） ==================== -->
+    <section class="view" id="running" data-view="running" hidden>
+      <div class="running-stage has-drawer">
+        <div class="stage-main">
+          <div class="page-head">
+            <div class="page-head-left"><h1>运行中</h1></div>
+            <button type="button" class="btn btn-primary"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>部署设备</button>
+          </div>
+          <div class="summary-strip num">
+            <span>运行 <strong>2</strong> 台</span><span class="summary-sep">|</span>
+            <span>账号合计 <strong>17.42</strong> / 小时</span><span class="summary-sep">|</span>
+            <span>网关 <strong data-slot="sum-routes">2 / 3</strong> 路由可用</span><span class="summary-sep">|</span>
+            <span>待处理 <strong>0</strong> 项</span>
+          </div>
+          <div class="panel">
+            <div class="tbl-wrap">
+              <table class="tbl tbl-hover">
+                <thead><tr><th>设备与模型</th><th>状态与时长</th><th class="col-acct">账号</th><th>剩余资源（显存 / 内存 / 磁盘 / CPU）</th><th class="col-act">操作</th></tr></thead>
+                <tbody data-slot="machines-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <details class="spec-note">
+            <summary>样板交付说明 · 运行中（方案 B）</summary>
+            <ul>
+              <li>表格不变；只在右侧抽屉的实例清单里，给每个图像 / 视频实例加「打开 ComfyUI」（新标签）。语言实例没有这个入口。</li>
+              <li>实例未就绪（下载中 / 启动中 / 冒烟测试中）、机器转发重连或失联、会话结束时按钮禁用，下方写原因；原因文字由后端给出。</li>
+              <li>沿用 <code>tpl-drawer-instance</code>，在右侧状态标签下方加一个按钮位。</li>
+            </ul>
+          </details>
+        </div>
+        <aside class="drawer" aria-label="机器详情与实时日志" data-slot="run-drawer"></aside>
+      </div>
+    </section>
+
+    <!-- ==================== 新 TAB：生成（双栏工作台） ==================== -->
+    <section class="view" id="generate" data-view="generate" hidden>
+      <div class="page-pad">
+        <div class="page-head">
+          <div class="page-head-left">
+            <h1>生成</h1>
+            <span class="muted page-head-meta">用运行中的图像 / 视频模型直接出图、出视频</span>
+          </div>
+        </div>
+        <div data-slot="gen-root"></div>
+
+        <details class="spec-note">
+          <summary>样板交付说明 · 生成页（方案 B）</summary>
+          <ul>
+            <li><strong>数据</strong>：同方案 A（实例列表含执行中 / 排队数与 ComfyUI 入口；参数表；任务进度；结果；最近结果）。</li>
+            <li><strong>布局</strong>：宽屏左右两栏——左栏选模型 + 参数，右栏结果 + 最近结果并随滚动固定在视口内，提交后不用往下翻；960px 以下上下堆叠。</li>
+            <li><strong>选模型</strong>：用部署弹窗的 <code>.model-pick</code> 单选行，一行一个实例，直接看到状态、排队与已出数量；不可用的实例也列出来（灰底），选中后表单禁用。</li>
+            <li><strong>打开 ComfyUI</strong>：在「模型」面板标题右侧，跟随当前选中实例；另外在运行中抽屉与网关路由行也有同一入口。</li>
+            <li><strong>沿用</strong>：<code>.model-pick</code>、<code>.panel</code>、<code>.choices</code>、<code>.check-inline</code>、<code>.inline-prog</code>、<code>.drawer-steps</code>、<code>.fail-line</code>、<code>.notice-bar</code>、<code>details.add</code>。新增：双栏外壳、参数表渲染器、媒体上传块、结果区、最近结果网格。</li>
+          </ul>
+        </details>
+      </div>
+    </section>
+
+    <!-- ==================== 网关 TAB ==================== -->
+    <section class="view" id="gateway" data-view="gateway" hidden>
+      <div class="page-pad">
+        <div class="page-head"><h1>网关</h1></div>
+        <div class="panel panel-pad">
+          <div class="field">
+            <div class="label">地址 <span class="muted">（一个端口；局域网设备用第一个，本机两个都行）</span></div>
+            <div class="copyline"><code>http://192.0.2.20:8000</code><button type="button" class="btn btn-sm">复制</button></div>
+            <div class="copyline"><code>http://127.0.0.1:8000</code><button type="button" class="btn btn-sm">复制</button></div>
+          </div>
+          <div class="field">
+            <div class="label">API Key <span class="muted">（每个请求带 <code>Authorization: Bearer &lt;Key&gt;</code> 或 <code>x-api-key: &lt;Key&gt;</code>）</span></div>
+            <div class="copyline"><code>sk-colab-••••••••••••••••3f9a</code><button type="button" class="btn btn-sm">显示</button><button type="button" class="btn btn-sm">复制</button><button type="button" class="btn btn-sm">重新生成</button></div>
+            <p class="note">重新生成后旧 Key 立即失效，已配置的应用要换成新 Key。</p>
+          </div>
+          <div class="field">
+            <div class="label">Base URL</div>
+            <div class="tbl-wrap">
+              <table class="tbl"><tbody>
+                <tr><td>语言（OpenAI 兼容）</td><td><code>http://192.0.2.20:8000/v1</code></td><td class="col-act"><button type="button" class="btn btn-sm">复制</button></td></tr>
+                <tr><td>图像</td><td><code>http://192.0.2.20:8000/image</code></td><td class="col-act"><button type="button" class="btn btn-sm">复制</button></td></tr>
+                <tr><td>视频</td><td><code>http://192.0.2.20:8000/video</code></td><td class="col-act"><button type="button" class="btn btn-sm">复制</button></td></tr>
+              </tbody></table>
+            </div>
+            <!-- 替换 index.html:878 -->
+            <p class="note">生图与视频接口 <code>/image/&lt;模型名&gt;/*</code>、<code>/video/&lt;模型名&gt;/*</code> 与 WebSocket <code>/image/&lt;模型名&gt;/ws</code>、<code>/video/&lt;模型名&gt;/ws</code> 面向带 API Key 的客户端（请求头带 <code>Authorization: Bearer &lt;Key&gt;</code> 或 <code>x-api-key: &lt;Key&gt;</code>）。原生 ComfyUI 界面用下表的「打开 ComfyUI」（也可在「生成」页或运行中抽屉里打开）：只在这台电脑上打开、不需要 Key；局域网设备不能通过网关地址打开该界面。</p>
+          </div>
+        </div>
+        <div class="panel section-gap">
+          <div class="panel-head"><h2>路由</h2></div>
+          <div class="tbl-wrap">
+            <table class="tbl">
+              <thead><tr><th>路径</th><th>模型名</th><th>当前指向</th><th>状态</th><th class="col-act"></th></tr></thead>
+              <tbody data-slot="gw-routes"></tbody>
+            </table>
+          </div>
+          <div class="panel-pad">
+            <p class="note">没有部署时调用方收到 503：<code>{"error":{"code":"not_deployed","message":"/v1 &lt;模型名&gt; 没有运行中的机器"}}</code>（示意）</p>
+          </div>
+        </div>
+        <details class="spec-note">
+          <summary>样板交付说明 · 网关页（方案 B）</summary>
+          <ul>
+            <li>改 <code>index.html:878</code> 的说明文字。</li>
+            <li>路由行在「测试」旁加「打开 ComfyUI」（只对 <code>/image</code>、<code>/video</code> 路由）；路由不可转发时禁用，状态列已写明原因（沿用 <code>ROUTE_STATE_META</code> 文案）。</li>
+            <li>数据：路由行需要后端给出该路由的 ComfyUI 入口地址与是否可用（不由前端拼接）。</li>
+          </ul>
+        </details>
+      </div>
+    </section>
+
+    <!-- ==================== 模型目录 TAB（行点击滑出详情抽屉） ==================== -->
+    <section class="view" id="catalog" data-view="catalog" hidden>
+      <div class="running-stage" data-slot="cat-stage">
+        <div class="stage-main">
+          <div class="page-head">
+            <h1>模型目录</h1>
+            <div class="head-actions">
+              <button type="button" class="btn btn-sm" title="手动改过 models.json 后用">重新读取</button>
+              <button type="button" class="btn btn-primary" data-action="new-model">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                新增模型
+              </button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head"><h2>显卡</h2><span class="muted">单账号并发上限 2 台</span></div>
+            <div class="tbl-wrap">
+              <table class="tbl">
+                <thead><tr><th>GPU</th><th class="col-num">显存</th><th class="col-num">磁盘</th></tr></thead>
+                <tbody>
+                  <tr><td>G4</td><td class="col-num num">96 GB</td><td class="col-num num">235 GB <span class="tag tag-muted">估算</span></td></tr>
+                  <tr><td>A100</td><td class="col-num num">40 GB</td><td class="col-num num">235 GB</td></tr>
+                  <tr><td>L4</td><td class="col-num num">22 GB</td><td class="col-num num">166 GB <span class="tag tag-muted">估算</span></td></tr>
+                  <tr><td>T4</td><td class="col-num num">15 GB</td><td class="col-num num">78 GB <span class="tag tag-muted">估算</span></td></tr>
+                  <tr><td>H100</td><td class="col-num num">80 GB</td><td class="col-num num">166 GB <span class="tag tag-muted">估算</span></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel section-gap">
+            <div class="panel-head">
+              <h2>模型</h2>
+              <span class="muted">点一行看组成；保存时由后端校验并写入 <code>models.json</code></span>
+            </div>
+            <div class="tbl-wrap">
+              <table class="tbl tbl-hover">
+                <thead><tr><th>模型</th><th class="col-wide">引擎</th><th>API 模型名</th><th class="col-num">显存</th><th class="col-num col-wide">磁盘</th><th class="col-wide">使用情况</th><th class="col-act">操作</th></tr></thead>
+                <tbody data-slot="catalog-models"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <details class="spec-note">
+            <summary>样板交付说明 · 模型目录（方案 B）</summary>
+            <ul>
+              <li><strong>数据</strong>：同方案 A（模型列表 + 使用情况 + 编辑 / 删除 allowed / reason；完整条目；共享运行时；内置节点与工作流；目标目录；文件解析结果；后端校验结果与警告）。</li>
+              <li><strong>详情</strong>：点行从右侧滑出详情抽屉（复用运行中页的 <code>.running-stage.has-drawer</code> + <code>.drawer</code>），列出运行时、权重、节点、工作流、冒烟测试与使用情况；抽屉打开时表格收起引擎 / 磁盘 / 使用情况三列（同运行中页的收紧规则）。</li>
+              <li><strong>删除</strong>放在抽屉里：使用情况就在旁边，被预设引用时就地确认；运行中时禁用并写明原因。<strong>新增 / 编辑</strong>用现有 <code>.modal</code>，表单同方案 A。</li>
+              <li><strong>沿用</strong>：<code>.running-stage</code>、<code>.drawer</code>、<code>.drawer-head</code>、<code>.drawer-ctrl-row</code>、<code>.tbl-hover</code> 选中行、<code>.modal</code>、<code>.fit-box</code>、<code>.alert</code>。</li>
+            </ul>
+          </details>
+        </div>
+        <aside class="drawer" aria-label="模型详情" data-slot="cat-drawer" hidden></aside>
+      </div>
+    </section>
+
+    <!-- ==================== 本方案未改动的 TAB ==================== -->
+    <section class="view" id="placeholder" data-view="placeholder" hidden>
+      <div class="page-pad">
+        <div class="panel empty-box placeholder-view">
+          <p><strong data-slot="ph-title"></strong></p>
+          <p>方案 B 不改这一页，沿用现有界面（参考 <code>.pp/tmp/shots/image_run-*-1280.png</code>）。</p>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- ==================== 模型弹窗（新增 / 编辑，沿用 .modal） ==================== -->
+<div class="modal-backdrop" data-slot="model-modal" role="dialog" aria-modal="true" aria-labelledby="mm-title" hidden>
+  <form class="modal" onsubmit="return false">
+    <div class="modal-head">
+      <h2 id="mm-title" data-slot="mm-title">—</h2>
+      <button type="button" class="btn btn-ghost btn-sm" data-action="close-modal" aria-label="关闭弹窗">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="modal-body" data-slot="mm-body"></div>
+    <div class="modal-foot" data-slot="mm-foot"></div>
+  </form>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const gb = (bytes) => `${(bytes / 2 ** 30).toFixed(2)} GB`;
+
+  /* ---------- 文案表：与 manager/web/app.js 一致 ---------- */
+  const KIND = { llm: "语言", image: "图像", video: "视频" };
+  const ENGINE = { vllm: "vLLM", comfyui: "ComfyUI" };
+  const INST_META = {
+    downloading: { text: "下载中", cls: "tag-info" },
+    starting: { text: "启动中", cls: "tag-info" },
+    ready: { text: "运行中", cls: "tag-ok" },
+    stopped: { text: "已停止", cls: "tag-muted" },
+  };
+  const doneText = (inst) => (inst.kind === "video" ? `已出视频 ${inst.done} 条` : `已出图 ${inst.done} 张`);
+
+  /* ---------- 假图：只用主题变量着色 ---------- */
+  function art(v) {
+    const f = (name) => `style="fill:var(${name})"`;
+    const scenes = [
+      `<rect width="160" height="90" ${f("--c-primary-weak")}/><circle cx="122" cy="24" r="10" ${f("--c-warn-border")}/><path d="M0 70 38 34l26 22 22-18 40 32H0z" ${f("--c-primary-border")}/><path d="M50 90 92 46l30 22 38-20v42z" ${f("--c-primary-soft-border")}/><rect y="78" width="160" height="12" ${f("--c-ok-border")}/>`,
+      `<rect width="160" height="90" ${f("--c-warn-weak")}/><circle cx="40" cy="40" r="14" ${f("--c-warn-border")}/><path d="M0 62c30-10 60-10 90 0s50 6 70 0v28H0z" ${f("--c-border-strong")}/><rect y="74" width="160" height="16" ${f("--c-primary-border")}/>`,
+      `<rect width="160" height="90" ${f("--c-surface-2")}/><circle cx="80" cy="34" r="14" ${f("--c-border-strong")}/><path d="M50 90c2-22 14-32 30-32s28 10 30 32z" ${f("--c-primary-border")}/><rect x="10" y="10" width="22" height="70" ${f("--c-primary-weak")}/><rect x="128" y="10" width="22" height="70" ${f("--c-primary-weak")}/>`,
+      `<rect width="160" height="90" ${f("--c-primary-weak")}/><path d="M40 90V44h10v-8h8v8h12v-8h8v8h12v-8h8v8h10v46z" ${f("--c-border-strong")}/><rect x="74" y="62" width="12" height="28" ${f("--c-text-2")}/><path d="M96 24v12M96 24l12 4-12 4" ${f("--c-danger-border")} stroke="var(--c-danger-border)"/><rect y="84" width="160" height="6" ${f("--c-ok-border")}/>`,
+    ];
+    return `<svg viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice" aria-hidden="true">${scenes[v % scenes.length]}</svg>`;
+  }
+  const playIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>`;
+  const extIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>`;
+
+  /* ==================== 假数据 ==================== */
+
+  // 运行中实例：形状来自 tests/fixtures/states/image_run.json 的 machines[].instances[] + 计划新增字段（排队数、ComfyUI 入口）
+  const INST = {
+    img: { served: "qwen-image-2.1", name: "Qwen-Image 2.1 无审查完整版", kind: "image", machine: "机器 1 · G4 · a1***", state: "ready", running: 0, pending: 0, done: 4, workflow: null, entry: null },
+    vid: { served: "minimax-h3", name: "MiniMax H3 视频", kind: "video", machine: "机器 1 · G4 · a2***", state: "ready", running: 0, pending: 0, done: 2, workflow: "h3_auto_api.json", entry: "H3AutoRouter" },
+  };
+
+  // 参数表：视频取自 comfy_assets/custom_nodes/h3_router/__init__.py:82 起的 INPUT_TYPES；中文标签 / 说明与 advanced / media / max_items 为计划新增
+  const SCHEMA = {
+    video: [
+      { name: "prompt", label: "提示词", type: "string", multiline: true, def: "", tip: "可以用 <Picture 1> 指代第 1 张图" },
+      { name: "mode", label: "模式", type: "enum", def: "auto", options: [["auto", "自动"], ["t2v", "文生视频"], ["i2v", "图生视频"], ["flf2v", "首尾帧"], ["r2v", "参考生视频"]], tip: "自动：有参考或 ≥3 张图 → 参考生视频；2 张 → 首尾帧；1 张 → 图生视频；没有图 → 文生视频" },
+      { name: "images", label: "图片", type: "media", media: "image", max: 9, tip: "图生视频：首帧；首尾帧：首帧 + 尾帧；参考生视频：最多 9 张参考图" },
+      { name: "seconds", label: "时长（秒）", type: "float", def: 0, min: 0, maxv: 15, step: 0.5, tip: "0 = 自动（有控制视频按它的长度，否则 5 秒），取整到 5–15 秒" },
+      { name: "aspect_ratio", label: "画幅", type: "enum", def: "auto", options: [["auto", "自动"], ["16:9", "16:9"], ["9:16", "9:16"], ["1:1", "1:1"], ["4:3", "4:3"], ["3:4", "3:4"], ["21:9", "21:9"]], tip: "自动：按首帧或控制视频比例，否则 16:9" },
+      { name: "ref_videos", label: "参考视频", type: "media", media: "video", max: 3, adv: true, tip: "参考生视频：最多 3 段，同时使用它们的音轨" },
+      { name: "ref_audios", label: "参考音频", type: "media", media: "audio", max: 3, adv: true, tip: "参考生视频：最多 3 段音频" },
+      { name: "control_video", label: "控制视频", type: "media", media: "video", max: 1, adv: true, tip: "可选的结构 / 运动视频，例如白模渲染" },
+      { name: "control_type", label: "控制方式", type: "enum", def: "depth", adv: true, options: [["depth", "深度"], ["gray", "灰度"], ["canny", "边缘"], ["raw", "原样"]], tip: "深度：对控制视频跑 Depth Anything 3；原样：已预先算好的控制通道" },
+      { name: "megapixels", label: "画面像素（百万）", type: "float", def: 1.04, min: 0.25, maxv: 1.04, step: 0.01, adv: true, tip: "1.04 = 原生 768p；调低出草稿更快" },
+      { name: "upscale", label: "放大倍数", type: "float", def: 1, min: 1, maxv: 2, step: 0.25, adv: true, tip: "1 = 关闭；大于 1 先小尺寸生成再 3D 潜空间放大并保留音轨（16:9 下 2× 为 1920×1088）" },
+      { name: "turbo", label: "Turbo 8 步", type: "bool", def: true, adv: true, tip: "LightX2V 8 步 768p Turbo LoRA；关闭则用完整 20 步" },
+      { name: "sparse_attn", label: "稀疏注意力", type: "bool", def: true, adv: true, tip: "ComfyUI 原生 BlockSparseAttention（sol-attn）" },
+      { name: "fast_decode", label: "快速解码", type: "bool", def: true, adv: true, tip: "只在最终解码用 Sol-H3-VAE" },
+      { name: "steps", label: "步数", type: "int", def: 0, min: 0, maxv: 100, adv: true, tip: "0 = 按分支与 Turbo 自动" },
+      { name: "shift", label: "Shift", type: "float", def: 0, min: 0, maxv: 100, step: 0.1, adv: true, tip: "视频 sigma shift，0 = 自动" },
+      { name: "seed", label: "种子", type: "int", def: -1, min: -1, maxv: "2^53", adv: true, tip: "-1 = 每次随机" },
+    ],
+    // 图像：Qwen-Image 2.1 计划参数（最终列表随计划给出）
+    image: [
+      { name: "prompt", label: "提示词", type: "string", multiline: true, def: "", tip: "" },
+      { name: "mode", label: "模式", type: "enum", def: "auto", options: [["auto", "自动"], ["t2i", "文生图"], ["edit", "参考图编辑"]], tip: "自动：有参考图 → 参考图编辑，否则文生图" },
+      { name: "images", label: "参考图", type: "media", media: "image", max: 10, tip: "参考图编辑：最多 10 张" },
+      { name: "aspect_ratio", label: "画幅", type: "enum", def: "16:9", options: [["1:1", "1:1"], ["16:9", "16:9"], ["9:16", "9:16"], ["4:3", "4:3"], ["3:4", "3:4"], ["3:2", "3:2"], ["2:3", "2:3"]], tip: "原生 2K" },
+      { name: "upscale_4k", label: "4K 放大", type: "bool", def: false, tip: "生成后用 SeedVR2 放大到 4K" },
+      { name: "enhance", label: "提示词增强", type: "bool", def: true, tip: "先由内置模型改写提示词" },
+      { name: "steps", label: "步数", type: "int", def: 0, min: 0, maxv: 100, adv: true, tip: "0 = 自动" },
+      { name: "seed", label: "种子", type: "int", def: -1, min: -1, maxv: "2^53", adv: true, tip: "-1 = 每次随机" },
+    ],
+  };
+
+  const STAGES = {
+    video: ["上传素材", "编码提示词", "采样（第一遍）", "潜空间放大", "精修 3 步", "解码视频与音轨", "封装 MP4"],
+    image: ["上传参考图", "提示词增强", "编码提示词", "采样", "解码", "4K 放大", "保存 PNG"],
+  };
+
+  const RECENT = {
+    image: [
+      { art: 0, cap: "雨后江南古镇，青石板倒映灯笼", at: "13:41" },
+      { art: 1, cap: "黄昏海边灯塔，胶片颗粒", at: "13:22" },
+      { art: 2, cap: "侧光人像，浅景深", at: "12:58" },
+      { art: 3, cap: "童话城堡，清晨薄雾", at: "12:31" },
+    ],
+    video: [
+      { art: 3, cap: "骑士走过城堡庭院，旗帜飘动", at: "13:50", dur: "0:05" },
+      { art: 0, cap: "无人机掠过雪山湖面", at: "12:47", dur: "0:08" },
+    ],
+  };
+
+  const VID_VALUES = { prompt: "a knight walks through a castle courtyard at dawn, banners waving in the wind", mode: "auto", images: [{ name: "knight.png", art: 2 }], seconds: 5, aspect_ratio: "16:9", upscale: 2 };
+  const IMG_VALUES = { prompt: "雨后的江南古镇，青石板路倒映着红灯笼，电影感，35mm 胶片", mode: "auto", images: [], aspect_ratio: "16:9", upscale_4k: true, enhance: true };
+
+  const GEN = {
+    none: { list: [{ ...INST.vid, state: "downloading", progress: "31.2/68.6 GiB", comfyReason: "部署中（下载权重），就绪后可用" }], sel: null },
+    idle: { list: [INST.img, INST.vid], sel: "qwen-image-2.1", values: IMG_VALUES, job: null },
+    queued: { list: [INST.img, { ...INST.vid, running: 1, pending: 1 }], sel: "minimax-h3", values: VID_VALUES, job: { st: "queued", ahead: 1, at: "14:02:11" } },
+    running: { list: [INST.img, { ...INST.vid, running: 1 }], sel: "minimax-h3", values: VID_VALUES, job: { st: "running", stage: 2, step: 5, steps: 8, pct: 46, elapsed: "1 分 12 秒", at: "14:02:11" } },
+    "done-image": { list: [{ ...INST.img, done: 5 }, INST.vid], sel: "qwen-image-2.1", values: IMG_VALUES, job: { st: "done", kind: "image", art: 0, meta: "3840 × 2160 PNG · 11.2 MB · 用时 1 分 06 秒 · 种子 1849203071" } },
+    "done-video": { list: [INST.img, { ...INST.vid, done: 3 }], sel: "minimax-h3", values: VID_VALUES, job: { st: "done", kind: "video", art: 3, meta: "1920 × 1088 MP4 · 5.0 秒 · 含音轨 · 12.8 MB · 用时 3 分 41 秒 · 种子 7730215" } },
+    failed: { list: [INST.img, INST.vid], sel: "minimax-h3", values: { ...VID_VALUES, mode: "flf2v" }, job: { st: "failed", error: "H3AutoRouter：mode flf2v needs 2 images (first frame, last frame)", at: "14:06:40" } },
+    lost: { list: [INST.img, { ...INST.vid, state: "stopped", lostReason: "会话已结束（余额低于阈值自动释放）", comfyReason: "机器已结束" }], sel: "minimax-h3", values: VID_VALUES, job: { st: "lost", at: "14:02:11" } },
+  };
+
+  /* ---------- 模型目录假数据（字段对齐 models.json / CatalogModelView） ---------- */
+  const H3_FILES = [
+    ["text_encoder", "Comfy-Org/MiniMax-H3", "4b53a35", "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", 15687142551],
+    ["video_vae", "Comfy-Org/MiniMax-H3", "4b53a35", "vae/minimax_h3_video_vae_int8_convrot.safetensors", 2811065184],
+    ["sol_vae", "Comfy-Org/MiniMax-H3", "4b53a35", "vae/minimax_h3_sol_vae_int8_convrot.safetensors", 1988306504],
+    ["audio_vae", "Comfy-Org/MiniMax-H3", "4b53a35", "vae/minimax_h3_audio_vae_fp32.safetensors", 605254808],
+    ["unet_fl2va", "Comfy-Org/MiniMax-H3", "4b53a35", "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors", 20970379616],
+    ["unet_ref2va", "Comfy-Org/MiniMax-H3", "4b53a35", "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors", 20970379616],
+    ["controlnet", "Comfy-Org/MiniMax-H3", "4b53a35", "model_patches/minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors", 4531220608],
+    ["lora_fl2va", "lightx2v/Minimax-h3-Turbo", "ff0edf4", "loras/minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors", 2115772012],
+    ["lora_ref2va", "lightx2v/Minimax-h3-Turbo", "ff0edf4", "loras/minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors", 1956193000],
+    ["depth", "Comfy-Org/Depth-Anything-3", "8265be0", "geometry_estimation/depth_anything_3_mono_large.safetensors", 1336748056],
+    ["upscaler", "LBH-123-AI/Minimax_h3_latent_Upscaler", "85a0187", "latent_upscale_models/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors", 690592992],
+  ];
+  const RUNTIME = { id: "comfy-cu130-py314", ref: "da8bd08", python: "3.14", torch: "torch 2.14.1 · torchvision 0.29.1 · torchaudio 2.11.0（cu130）", extra: "gguf 0.19.0 · huggingface_hub[hf_xet]", usedBy: 2 };
+  const TARGET_DIRS = ["diffusion_models/", "text_encoders/", "vae/", "loras/", "model_patches/", "geometry_estimation/", "latent_upscale_models/", "gguf_src/"];
+  const RUN_REASON = (m) => `${m} 正在运行此模型，先停止再改`;
+
+  const MODELS = [
+    { id: "qwen3.8-27b-uc-1m", name: "Qwen3.8-27B 无审查版", kind: "llm", engine: "vllm", served: "qwen3.8-27b", vram: 65, disk: 31, note: "1M 上下文", running: [], presets: ["日常对话"] },
+    { id: "qwen3.8-27b-official-1m", name: "Qwen3.8-27B 官方版", kind: "llm", engine: "vllm", served: "qwen3.8-27b-official", vram: 65, disk: 31, note: "1M 上下文", running: [], presets: [] },
+    { id: "qwen3-8b-fp8", name: "Qwen3-8B FP8", kind: "llm", engine: "vllm", served: "qwen3-8b", vram: 18, disk: 10, note: "官方 FP8 小模型", running: [], presets: ["日常对话", "轻量代码助手"] },
+    { id: "qwen-image-2.1-uc", name: "Qwen-Image 2.1 无审查完整版", kind: "image", engine: "comfyui", served: "qwen-image-2.1", vram: 60, disk: 66, note: "多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大", running: ["机器 1 · G4 · a1***"], presets: ["生图与 4K 放大"] },
+    { id: "minimax-h3", name: "MiniMax H3 视频", kind: "video", engine: "comfyui", served: "minimax-h3", vram: 80, disk: 75, note: "T2V / I2V / 首尾帧 / 参考生视频 · 带 2× 潜空间放大与音轨", running: ["机器 1 · G4 · a2***"], presets: ["MiniMax H3 视频生成"] },
+  ];
+
+
+  /* ==================== 状态与切换 ==================== */
+
+  const SCEN = {
+    running: [["drawer-ready", "抽屉 · 视频机就绪"], ["drawer-deploying", "抽屉 · 图像机部署中"]],
+    generate: [["none", "无可用模型"], ["idle", "空闲表单"], ["queued", "排队中"], ["running", "生成中"], ["done-image", "完成 · 图片"], ["done-video", "完成 · 视频"], ["failed", "失败"], ["lost", "中途不可用"]],
+    catalog: [["list", "列表"], ["detail", "详情抽屉"], ["delete-warn", "删除 · 被预设引用"], ["new", "新增 ComfyUI 模型"], ["edit-vllm", "编辑 vLLM 模型"], ["save-refused", "保存被拒"]],
+    gateway: [["default", "路由 · 可用"], ["deploying", "路由 · 图像部署中"]],
+  };
+  const KNOWN = ["running", "generate", "catalog", "gateway"];
+  const ui = { tab: "generate", s: { running: "drawer-ready", generate: "idle", catalog: "list", gateway: "default" } };
+
+  function readHash() {
+    const [tab, s] = location.hash.replace(/^#/, "").split("/");
+    if (tab) ui.tab = tab;
+    if (tab && s && SCEN[tab]) ui.s[tab] = s;
+  }
+  function writeHash() {
+    const s = SCEN[ui.tab] ? `/${ui.s[ui.tab]}` : "";
+    history.replaceState(null, "", `#${ui.tab}${s}`);
+  }
+
+  function renderShell() {
+    document.querySelectorAll(".nav-item").forEach((b) => {
+      const on = b.dataset.tab === ui.tab;
+      b.classList.toggle("is-active", on);
+      b.setAttribute("aria-selected", String(on));
+    });
+    document.querySelectorAll("[data-view]").forEach((v) => {
+      v.hidden = KNOWN.includes(ui.tab) ? v.dataset.view !== ui.tab : v.dataset.view !== "placeholder";
+    });
+    if (!KNOWN.includes(ui.tab)) {
+      $('[data-slot="ph-title"]').textContent = { presets: "预设", accounts: "账号" }[ui.tab] || ui.tab;
+    }
+    const seg = $('[data-slot="demo-seg"]');
+    const list = SCEN[ui.tab] || [];
+    seg.parentElement.hidden = list.length === 0;
+    seg.innerHTML = list.map(([k, t]) => `<button type="button" class="seg-btn ${ui.s[ui.tab] === k ? "is-active" : ""}" data-scen="${k}">${esc(t)}</button>`).join("");
+    const ready = (GEN[ui.s.generate].list || []).filter((i) => i.state === "ready").length;
+    const badge = $('[data-slot="nav-badge-generate"]');
+    badge.textContent = String(ready);
+    badge.className = ready ? "nav-badge num tag-ok" : "nav-badge num";
+  }
+
+  /* ==================== 生成页（与方案 A 共用参数表渲染） ==================== */
+
+  function comfyEntry(inst) {
+    if (inst.state === "ready" && !inst.comfyReason) {
+      return `<a class="btn btn-sm" href="#comfyui-${esc(inst.served)}" target="_blank" rel="noopener noreferrer">打开 ComfyUI ${extIcon}</a>`;
+    }
+    const reason = inst.comfyReason || "就绪后可用";
+    return `<span class="ext-entry"><button type="button" class="btn btn-sm" disabled title="${esc(reason)}">打开 ComfyUI</button><span class="ext-reason">${esc(reason)}</span></span>`;
+  }
+
+  function instLine(inst) {
+    const m = INST_META[inst.state] || { text: inst.state, cls: "tag-muted" };
+    const st = inst.progress ? `${m.text} ${inst.progress}` : m.text;
+    const q = inst.state === "ready" ? `<span class="num">执行 ${inst.running} · 排队 ${inst.pending}</span><span class="summary-sep">|</span>` : "";
+    return `<div class="inst-line">
+      <span class="inst-meta"><span class="tag ${m.cls}"><i class="dot"></i>${esc(st)}</span>${q}<span>${esc(doneText(inst))}</span><span class="summary-sep">|</span><span>${esc(inst.machine)}</span></span>
+      ${comfyEntry(inst)}
+    </div>`;
+  }
+
+  function optLabel(inst) {
+    const m = INST_META[inst.state] || { text: inst.state };
+    return `${inst.name} · ${inst.served} · ${inst.machine}${inst.state === "ready" ? "" : `（${m.text}）`}`;
+  }
+
+  function fieldHtml(p, val, dis) {
+    const id = `f-${p.name}`;
+    const d = dis ? "disabled" : "";
+    const tip = p.tip ? `<p class="note">${esc(p.tip)}</p>` : "";
+    if (p.type === "string") {
+      return `<div class="gen-field is-wide"><label class="flabel" for="${id}">${esc(p.label)}</label><textarea class="textarea-prose" id="${id}" rows="3" placeholder="描述你想要的画面" ${d}>${esc(val)}</textarea>${tip}</div>`;
+    }
+    if (p.type === "enum" && p.options.length <= 5) {
+      const opts = p.options.map(([v, t]) => `<label class="choice ${dis ? "is-disabled" : ""}"><input type="radio" name="${id}" value="${esc(v)}" ${v === val ? "checked" : ""} ${d}> ${esc(t)}</label>`).join("");
+      return `<div class="gen-field is-wide"><div class="flabel">${esc(p.label)}</div><div class="choices">${opts}</div>${tip}</div>`;
+    }
+    if (p.type === "enum") {
+      const opts = p.options.map(([v, t]) => `<option value="${esc(v)}" ${v === val ? "selected" : ""}>${esc(t)}</option>`).join("");
+      return `<div class="gen-field"><label class="flabel" for="${id}">${esc(p.label)}</label><select class="select" id="${id}" ${d}>${opts}</select>${tip}</div>`;
+    }
+    if (p.type === "int" || p.type === "float") {
+      const range = `<span class="muted">（${p.min}–${p.maxv}${p.step ? `，步长 ${p.step}` : ""}）</span>`;
+      return `<div class="gen-field"><label class="flabel" for="${id}">${esc(p.label)} ${range}</label><input class="input num" type="number" id="${id}" value="${esc(val)}" ${p.step ? `step="${p.step}"` : ""} ${d}>${tip}</div>`;
+    }
+    if (p.type === "bool") {
+      return `<div class="gen-field"><label class="check-inline ${dis ? "is-disabled" : ""}"><input type="checkbox" ${val ? "checked" : ""} ${d}> ${esc(p.label)}</label>${p.tip ? `<span class="check-sub">${esc(p.tip)}</span>` : ""}</div>`;
+    }
+    // media
+    const items = val || [];
+    const noun = { image: "图片", video: "视频", audio: "音频" }[p.media];
+    const accept = { image: "image/*", video: "video/*", audio: "audio/*" }[p.media];
+    const head = `<div class="flabel">${esc(p.label)} <span class="muted num">${items.length} / ${p.max}</span></div>`;
+    const add = items.length < p.max
+      ? `<label class="media-add ${p.media === "image" ? "" : "is-chip"} ${dis ? "is-disabled" : ""}"><input type="file" accept="${accept}" ${p.max > 1 ? "multiple" : ""} hidden ${d}>+ 添加${noun}</label>`
+      : "";
+    const body = p.media === "image"
+      ? items.map((it) => `<div class="media-thumb">${art(it.art)}<button type="button" class="thumb-x" aria-label="移除 ${esc(it.name)}" ${d}>×</button><span class="media-name">${esc(it.name)}</span></div>`).join("")
+      : items.map((it) => `<span class="media-chip">${esc(it.name)} <span class="muted">${esc(it.meta)}</span><button type="button" class="btn btn-ghost btn-sm" aria-label="移除 ${esc(it.name)}" ${d}>×</button></span>`).join("");
+    return `<div class="gen-field is-wide">${head}<div class="media-slots">${body}${add}</div>${tip}</div>`;
+  }
+
+  function formHtml(inst, values, dis) {
+    const schema = SCHEMA[inst.kind];
+    const v = (p) => (values && p.name in values ? values[p.name] : p.def);
+    const basic = schema.filter((p) => !p.adv).map((p) => fieldHtml(p, v(p), dis)).join("");
+    const advList = schema.filter((p) => p.adv);
+    const adv = advList.length
+      ? `<details class="add gen-adv"><summary>高级参数（${advList.length} 项）</summary><div class="gen-grid">${advList.map((p) => fieldHtml(p, v(p), dis)).join("")}</div></details>`
+      : "";
+    return `<div class="gen-grid">${basic}</div>${adv}`;
+  }
+
+  function stagesHtml(kind, cur, job) {
+    return `<ol class="drawer-steps">${STAGES[kind].map((label, i) => {
+      const cls = i < cur ? "done" : i === cur ? "cur" : "pending";
+      const prog = i < cur ? "完成" : i === cur ? `第 ${job.step}/${job.steps} 步` : "";
+      return `<li class="${cls}"><span>${i + 1}. ${esc(label)}</span>${prog ? `<span class="progress num">${prog}</span>` : ""}</li>`;
+    }).join("")}</ol>`;
+  }
+
+  function resultHtml(inst, job) {
+    if (!job) {
+      return `<div class="result-empty">填好参数后点「生成」，进度和结果显示在这里。</div>`;
+    }
+    if (job.st === "queued") {
+      return `<div class="job-head"><span class="tag tag-info"><i class="dot"></i>排队中</span><span>前面还有 <strong class="num">${job.ahead}</strong> 个任务在执行</span></div>
+        <p class="note">提交于 ${job.at} · 同一模型的任务按提交顺序执行，网关调用方的任务也在同一队列里。</p>`;
+    }
+    if (job.st === "running") {
+      const label = STAGES[inst.kind][job.stage];
+      return `<div class="job-head"><span class="tag tag-info"><i class="dot"></i>生成中</span><strong>${esc(label)}</strong><span class="muted num">第 ${job.step}/${job.steps} 步 · 阶段 ${job.stage + 1}/${STAGES[inst.kind].length} · 已用 ${job.elapsed}</span></div>
+        <div class="inline-prog is-wide" style="--v:${job.pct}%"><i></i></div>
+        ${stagesHtml(inst.kind, job.stage, job)}`;
+    }
+    if (job.st === "done" && job.kind === "image") {
+      return `<div class="job-head"><span class="tag tag-ok"><i class="dot"></i>完成</span><span class="muted">14:03:17</span></div>
+        <div class="result-frame">${art(job.art)}</div>
+        <p class="result-meta num">${esc(job.meta)}</p>
+        <div class="actions"><button type="button" class="btn btn-sm">下载 PNG</button><a class="btn btn-sm btn-link" href="#view" target="_blank" rel="noopener noreferrer">新标签打开</a></div>`;
+    }
+    if (job.st === "done" && job.kind === "video") {
+      return `<div class="job-head"><span class="tag tag-ok"><i class="dot"></i>完成</span><span class="muted">14:05:52</span></div>
+        <div class="result-frame player" role="img" aria-label="视频播放器（样板示意，实际为原生 video 控件）">${art(job.art)}<span class="player-play">${playIcon}</span><span class="player-bar"><span>0:00</span><span class="player-track" style="--v:0%"><i></i></span><span>0:05</span><span>音量</span></span></div>
+        <p class="result-meta num">${esc(job.meta)}</p>
+        <div class="actions"><button type="button" class="btn btn-sm">下载 MP4</button><a class="btn btn-sm btn-link" href="#view" target="_blank" rel="noopener noreferrer">新标签打开</a></div>`;
+    }
+    if (job.st === "failed") {
+      return `<div class="job-head"><span class="tag tag-danger"><i class="dot"></i>失败</span><span class="muted">${job.at}</span></div>
+        <p class="fail-line">${esc(job.error)}</p>
+        <p class="note">参数已保留，改好后直接再点「生成」。</p>`;
+    }
+    return `<div class="job-head"><span class="tag tag-danger"><i class="dot"></i>已中断</span><span class="muted">提交于 ${job.at}</span></div>
+      <p class="fail-line">任务进行中模型变为不可用：${esc(inst.machine)} ${esc(inst.lostReason)}。这次任务没有结果。</p>
+      <div class="actions"><button type="button" class="btn btn-sm btn-link">去运行中查看</button></div>`;
+  }
+
+  function recentHtml(inst) {
+    const items = RECENT[inst.kind];
+    return `<div class="recent-grid">${items.map((it) => `<button type="button" class="recent-item">
+        <span class="result-frame ${inst.kind === "video" ? "player" : ""}">${art(it.art)}${it.dur ? `<span class="dur-badge">${it.dur}</span>` : ""}</span>
+        <span class="recent-cap">${esc(it.cap)}</span><span class="recent-cap muted">${it.at}</span>
+      </button>`).join("")}</div>`;
+  }
+
+
+  function instPick(inst, sel) {
+    const m = INST_META[inst.state] || { text: inst.state, cls: "tag-muted" };
+    const st = inst.progress ? `${m.text} ${inst.progress}` : m.text;
+    const q = inst.state === "ready" ? `<span class="num">执行 ${inst.running} · 排队 ${inst.pending}</span>` : "";
+    return `<label class="model-pick ${inst.state === "ready" ? "" : "is-off"}">
+      <span class="model-pick-left"><input type="radio" name="gen-inst" ${inst.served === sel ? "checked" : ""}>
+        <span><strong>${esc(inst.name)}</strong> <code>${esc(inst.served)}</code><span class="status-sub">${esc(inst.machine)} · ${esc(doneText(inst))}</span></span></span>
+      <span class="inst-pick-side"><span class="tag ${m.cls}"><i class="dot"></i>${esc(st)}</span>${q}</span>
+    </label>`;
+  }
+
+  function renderGenerate() {
+    const sc = GEN[ui.s.generate];
+    const root = $('[data-slot="gen-root"]');
+    if (!sc.sel) {
+      const dep = sc.list.map((i) => `<li>${esc(i.name)} <code>${esc(i.served)}</code> · ${esc(i.machine)} · <span class="tag tag-info">部署中</span> 下载权重 ${esc(i.progress)}</li>`).join("");
+      root.innerHTML = `<div class="panel empty-box">
+          <p><strong>没有可用的图像 / 视频模型。</strong></p>
+          <p>部署一台带图像或视频模型的机器（例如预设「生图与 4K 放大」），就绪后在这里直接生成。</p>
+          ${dep ? `<ul class="todo-list is-center">${dep}</ul>` : ""}
+          <div class="actions actions-center"><button type="button" class="btn btn-primary btn-sm">部署设备</button><button type="button" class="btn btn-sm">去预设</button></div>
+        </div>`;
+      return;
+    }
+    const inst = sc.list.find((i) => i.served === sc.sel);
+    const unavailable = inst.state !== "ready";
+    const busy = sc.job && (sc.job.st === "queued" || sc.job.st === "running");
+    const notice = sc.job && sc.job.st === "lost"
+      ? `<div class="notice-stack"><div class="notice-bar is-danger"><span><strong>${esc(inst.name)} 已不可用：</strong>${esc(inst.machine)} ${esc(inst.lostReason)}。正在生成的任务已中断。</span><span class="head-actions"><button type="button" class="btn btn-sm btn-link">去运行中查看</button><button type="button" class="btn btn-sm">部署设备</button></span></div></div>`
+      : "";
+    root.innerHTML = `${notice}
+      <div class="gen-split">
+        <div>
+          <div class="panel">
+            <div class="panel-head"><h2>模型</h2>${comfyEntry(inst)}</div>
+            <div class="panel-pad"><div class="model-pick-list">${sc.list.map((i) => instPick(i, sc.sel)).join("")}</div></div>
+          </div>
+          <div class="panel section-gap">
+            <div class="panel-head"><h2>参数</h2><span class="muted">${inst.workflow ? `<code>${esc(inst.workflow)}</code> · 入口 <code>${esc(inst.entry)}</code>` : "Qwen-Image 工作流随计划确定"}</span></div>
+            <div class="panel-pad">
+              ${formHtml(inst, sc.values, unavailable)}
+              <div class="gen-submit">
+                <button type="button" class="btn btn-primary" ${unavailable ? "disabled" : ""}>生成</button>
+                <span class="note">${unavailable ? "模型不可用，不能提交" : busy ? "可以继续提交，新任务排在队尾" : "结果显示在右侧"}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="gen-aside">
+          <div class="panel">
+            <div class="panel-head"><h2>结果</h2></div>
+            <div class="panel-pad">${resultHtml(inst, sc.job)}</div>
+          </div>
+          <div class="panel section-gap">
+            <div class="panel-head"><h2>最近结果</h2><span class="muted">不含网关自测图</span></div>
+            <div class="panel-pad">${recentHtml(inst)}</div>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  /* ==================== 运行中（抽屉实例清单加入口） ==================== */
+
+  const MACHINES = {
+    img: { title: "生图与 4K 放大", gpu: "G4 · 96G", acct: "a1***@example.test", bal: "余 167.46", inst: INST.img,
+      res: [["显存", "剩 37.4/96G", 61], ["内存", "剩 148/180G", 18], ["磁盘", "剩 171.6/235G", 27], ["CPU", "24.5% · 12核", 25]],
+      sub: "已运行 45 小时 15 分 · 花费 5.82" },
+    vid: { title: "MiniMax H3 视频生成", gpu: "G4 · 96G", acct: "a2***@example.test", bal: "余 52.10", inst: INST.vid,
+      res: [["显存", "剩 19.8/96G", 79], ["内存", "剩 136/180G", 24], ["磁盘", "剩 156.5/235G", 33], ["CPU", "31% · 12核", 31]],
+      sub: "已运行 45 小时 5 分 · 花费 4.35" },
+  };
+
+  function machineRow(key, sel, deploying) {
+    const m = MACHINES[key];
+    const dep = deploying && key === "img";
+    const phase = dep ? `<span class="tag tag-info"><i class="dot"></i>部署中</span>` : `<span class="tag tag-ok"><i class="dot"></i>运行中</span>`;
+    const sub = dep ? `<div class="status-sub num">步骤 5/5 · 冒烟测试 Qwen-Image 2.1 无审查完整版</div><div class="inline-prog" style="--v:90%"><i></i></div>` : `<div class="status-sub num">${m.sub}</div>`;
+    const instState = dep ? `<span class="mini-pill tag-info">启动中 冒烟测试</span>` : `<span class="mini-pill tag-ok">运行中</span>`;
+    const res = m.res.map(([k, v, pct]) => `<div class="res-item"><div class="res-top"><span class="res-k">${k}</span><span class="res-v">${v}</span></div><div class="res-bar${pct >= 75 ? " is-high" : ""}"><i style="--v:${pct}%"></i></div></div>`).join("");
+    return `<tr class="machine-row ${sel ? "is-selected" : ""}">
+      <td><div class="dev-title"><span>${esc(m.title)}</span><span class="gpu-chip num">${m.gpu}</span></div>
+        <div class="model-lines"><div class="model-line"><span>${esc(m.inst.name)}</span><code>${esc(m.inst.served)}</code>${instState}<span class="mini-pill">计算后端 cuda</span>${dep ? "" : `<span class="mini-pill num">${esc(doneText(m.inst))}</span>`}</div></div>
+        <div class="compact-acct num">${m.acct.split("@")[0].slice(0, 2)}*** · ${m.bal}</div></td>
+      <td class="status-cell"><div class="status-tags">${phase}</div>${sub}</td>
+      <td class="acct-cell col-acct"><div>${esc(m.acct)}</div><div class="acct-sub num">${m.bal}</div></td>
+      <td><div class="res-grid">${res}</div></td>
+      <td class="col-act"><div class="act-stack"><button type="button" class="btn btn-sm ${sel ? "btn-log-active" : ""}">日志</button><select class="idle-sel row-idle-sel" aria-label="空闲自动释放"><option>30分</option></select><button type="button" class="btn btn-sm btn-danger-ghost">停止</button></div></td>
+    </tr>`;
+  }
+
+  function drawerHtml(deploying) {
+    const key = deploying ? "img" : "vid";
+    const m = MACHINES[key];
+    const inst = deploying ? { ...m.inst, state: "starting", progress: "冒烟测试", comfyReason: "部署中（冒烟测试），就绪后可用" } : m.inst;
+    const im = INST_META[inst.state];
+    const steps = deploying
+      ? `<ol class="drawer-steps"><li class="done"><span>1. 安装 ComfyUI</span><span class="progress">已复用缓存</span></li><li class="done"><span>2. 下载 Qwen-Image 2.1 无审查完整版</span><span class="progress num">51.5/51.5 GiB</span></li><li class="done"><span>3. 转换 Qwen-Image 2.1 无审查完整版</span></li><li class="done"><span>4. 启动 Qwen-Image 2.1 无审查完整版</span></li><li class="cur"><span>5. 冒烟测试 Qwen-Image 2.1 无审查完整版</span><span class="progress">进行中</span></li></ol>`
+      : "";
+    const comfy = inst.state === "ready"
+      ? `<a class="btn btn-sm" href="#comfyui-${esc(inst.served)}" target="_blank" rel="noopener noreferrer">打开 ComfyUI ${extIcon}</a>`
+      : `<button type="button" class="btn btn-sm" disabled title="${esc(inst.comfyReason)}">打开 ComfyUI</button><span class="ext-reason">${esc(inst.comfyReason)}</span>`;
+    const logs = deploying
+      ? [["14:10:02", "agent", "代理", "ComfyUI 已监听，开始冒烟测试（19 个节点）"], ["14:10:31", "engine", "引擎", "Prompt executed in 21.4 seconds"], ["14:10:40", "engine", "引擎", "SeedVR2 4K 放大：tile 3/8"]]
+      : [["14:02:11", "gateway", "网关", "POST /video/minimax-h3/prompt 200"], ["14:02:12", "engine", "引擎", "got prompt · H3AutoRouter → fl2va + upscale 2.0"], ["14:03:20", "engine", "引擎", "sampling 5/8"]];
+    return `<div class="drawer-head">
+        <div class="drawer-head-main">
+          <div class="drawer-title"><h2>${esc(m.title)}</h2>${deploying ? `<span class="tag tag-info">部署中</span>` : `<span class="tag tag-ok">运行中</span>`}</div>
+          <div class="drawer-sub num">${m.gpu} · ${esc(m.acct)} · ${deploying ? "已用 38 分 12 秒" : m.sub}</div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" aria-label="关闭日志抽屉"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="drawer-meta">
+        ${steps}
+        <ul class="drawer-insts">
+          <li class="drawer-inst-item">
+            <span class="drawer-inst-main">
+              <span>${esc(inst.name)} <span class="muted">${KIND[inst.kind]}</span> <code>${esc(inst.served)}</code></span>
+              <span class="drawer-inst-meta"><span class="mini-pill">计算后端 cuda</span>${deploying ? "" : `<span class="muted num">${esc(doneText(inst))}</span>`}</span>
+            </span>
+            <span class="drawer-inst-side"><span class="tag ${im.cls}">${esc(inst.progress ? `${im.text} ${inst.progress}` : im.text)}</span>${comfy}</span>
+          </li>
+        </ul>
+        <div class="drawer-ctrl-row">
+          <span>${deploying ? "部署就绪后按 30 分钟空闲自动释放" : "有请求处理中（空闲 30 分钟释放）"}</span>
+          <div class="drawer-ctrl-actions"><select class="idle-sel" aria-label="空闲自动释放"><option>空闲 30 分</option></select><button type="button" class="btn btn-sm btn-danger-ghost">停止并释放</button></div>
+        </div>
+      </div>
+      <div class="term-wrap">
+        <div class="term-bar"><div class="filter-pills"><button type="button" class="fpill is-active">全部</button><button type="button" class="fpill">本机</button><button type="button" class="fpill">代理</button><button type="button" class="fpill">引擎</button><button type="button" class="fpill">网关</button></div><div class="term-actions"><button type="button" class="term-btn">复制</button></div></div>
+        <div class="term-body"><pre class="term-pre">${logs.map(([t, src, lab, txt]) => `<span class="log-line"><span class="lt">${t}</span><span class="ls-${src}">[${lab}]</span>${esc(txt)}</span>`).join("")}</pre></div>
+      </div>`;
+  }
+
+  function renderRunning() {
+    const deploying = ui.s.running === "drawer-deploying";
+    $('[data-slot="machines-tbody"]').innerHTML = machineRow("img", deploying, deploying) + machineRow("vid", !deploying, deploying);
+    $('[data-slot="run-drawer"]').innerHTML = drawerHtml(deploying);
+  }
+
+  /* ==================== 网关路由行 ==================== */
+
+  function renderGateway() {
+    const deploying = ui.s.gateway === "deploying";
+    const routes = [
+      { prefix: "/image/*", served: "qwen-image-2.1", target: "机器 1 · G4 · a1***", st: deploying ? ["未就绪 · 部署中", "tag-info"] : ["可用", "tag-ok"], comfy: true, ok: !deploying },
+      { prefix: "/video/*", served: "minimax-h3", target: "机器 1 · G4 · a2***", st: ["可用", "tag-ok"], comfy: true, ok: true },
+      { prefix: "/v1/*", served: "qwen3.8-27b", target: "—", st: ["未运行", "tag-muted"], comfy: false, ok: false },
+    ];
+    $('[data-slot="gw-routes"]').innerHTML = routes.map((r) => {
+      const acts = [];
+      if (r.ok) acts.push(`<button type="button" class="btn btn-sm">测试</button>`);
+      if (r.comfy) acts.push(r.ok
+        ? `<a class="btn btn-sm" href="#comfyui-${esc(r.served)}" target="_blank" rel="noopener noreferrer">打开 ComfyUI ${extIcon}</a>`
+        : `<button type="button" class="btn btn-sm" disabled title="路由未就绪，部署完成后可用">打开 ComfyUI</button>`);
+      return `<tr><td><code>${r.prefix}</code></td><td><code>${esc(r.served)}</code></td><td>${esc(r.target)}</td><td><span class="tag ${r.st[1]}">${r.st[0]}</span></td><td class="col-act"><div class="act-stack">${acts.join("")}</div></td></tr>`;
+    }).join("");
+  }
+
+  /* ==================== 模型目录（详情抽屉） ==================== */
+
+  function usageCell(m) {
+    const parts = [];
+    if (m.running.length) parts.push(`<span class="tag tag-ok"><i class="dot"></i>运行中</span><div class="status-sub">${m.running.map(esc).join("、")}</div>`);
+    if (m.presets.length) parts.push(`<div class="status-sub">预设：${m.presets.map(esc).join("、")}</div>`);
+    return parts.length ? parts.join("") : `<span class="muted">未使用</span>`;
+  }
+
+  function selectedModelId() {
+    const s = ui.s.catalog;
+    return s === "detail" ? "minimax-h3" : s === "delete-warn" ? "qwen3-8b-fp8" : null;
+  }
+
+  function renderCatalogList() {
+    const sel = selectedModelId();
+    const groups = [["llm", "语言 · /v1"], ["image", "图像 · /image"], ["video", "视频 · /video"]];
+    let html = "";
+    for (const [kind, title] of groups) {
+      html += `<tr class="group-row"><td colspan="7" class="group-title">${title}</td></tr>`;
+      for (const m of MODELS.filter((x) => x.kind === kind)) {
+        const reason = m.running.length ? RUN_REASON(m.running[0]) : "";
+        html += `<tr class="${m.id === sel ? "is-selected" : ""}" data-action="detail" data-id="${m.id}">
+          <td><strong>${esc(m.name)}</strong> <span class="muted">· ${esc(m.note)}</span></td>
+          <td class="col-wide">${ENGINE[m.engine]}</td>
+          <td><code class="code-nowrap">${esc(m.served)}</code></td>
+          <td class="col-num num">${m.vram} GB</td>
+          <td class="col-num num col-wide">${m.disk} GB</td>
+          <td class="usage-cell col-wide">${usageCell(m)}</td>
+          <td class="col-act"><button type="button" class="btn btn-sm" data-action="edit" ${reason ? `disabled title="${esc(reason)}"` : ""}>编辑</button></td>
+        </tr>`;
+      }
+    }
+    $('[data-slot="catalog-models"]').innerHTML = html;
+  }
+
+  function fitBox(state) {
+    if (state === "no") {
+      return `<div class="fit-box is-no">
+        <div class="fit-verdict is-no">后端校验：3 项未通过（1 个文件仍在解析，解析完会再校验）</div>
+        <ul class="fit-reasons">
+          <li>served_name 重复：qwen-image-2.1（已被 qwen-image-2.1-uc 使用）</li>
+          <li>权重文件 lora 解析失败：lightx2v/Qwen-Image-2.1-Lightning 中找不到 qwen_image_2.1_lightning_8step_bf16.safetensors</li>
+          <li>smoke.graph 节点 'lora' 引用了未声明的 lora_name='qwen_image_2.1_lightning_8step_bf16.safetensors'（未命中 files[]/convert[] 目标）</li>
+        </ul>
+      </div>`;
+    }
+    return `<div class="fit-box is-ok">
+      <div class="fit-verdict is-ok">后端校验通过 · 保存后写入 models.json 并重新读取目录</div>
+      <p class="hint">预设「日常对话」「轻量代码助手」引用此模型：保存后，下次部署按新配置生效。</p>
+    </div>`;
+  }
+
+  function filesHtml(rows) {
+    return `<div class="file-list">${rows.map((r) => {
+      const opts = TARGET_DIRS.map((d) => `<option ${d === r.dir ? "selected" : ""}>${d}</option>`).join("");
+      const status = r.st === "resolving"
+        ? `<span class="tag tag-info">解析中…</span>`
+        : r.st === "ok" ? `<span class="tag tag-ok">已解析 · ${r.size}</span>` : `<span class="tag tag-danger">解析失败</span>`;
+      const meta = r.st === "ok"
+        ? `<p class="file-meta">提交 <code>${r.rev}</code> · sha256 <code>${r.sha}…</code> · 放到 <code>${esc(r.dir + r.path.split("/").pop())}</code></p>`
+        : r.st === "failed" ? `<p class="fail-line">${esc(r.err)}</p>` : `<p class="file-meta muted">正在向 HuggingFace 查询提交、大小与 sha256…</p>`;
+      return `<div class="file-row ${r.st === "failed" ? "is-failed" : ""}">
+        <div class="file-row-head">
+          <input class="input" value="${esc(r.role)}" aria-label="角色">
+          <select class="select" aria-label="目标目录">${opts}</select>
+          ${status}
+          <button type="button" class="btn btn-sm btn-danger-ghost">移除</button>
+        </div>
+        <div class="field-row">
+          <div><label class="flabel">HuggingFace 仓库</label><input class="input" value="${esc(r.repo)}"></div>
+          <div><label class="flabel">文件路径</label><input class="input" value="${esc(r.path)}"></div>
+        </div>
+        ${meta}
+      </div>`;
+    }).join("")}</div>`;
+  }
+
+  function comfyFormHtml() {
+    const files = [
+      { role: "unet", repo: "Comfy-Org/Qwen-Image-2.1", path: "diffusion_models/qwen_image_2.1_bf16.safetensors", dir: "diffusion_models/", st: "resolving" },
+      { role: "clip", repo: "Comfy-Org/Qwen-Image-2.1", path: "text_encoders/qwen3vl_8b_bf16.safetensors", dir: "text_encoders/", st: "ok", size: "16.33 GB", rev: "aacf31a", sha: "68bdc82b" },
+      { role: "vae", repo: "Comfy-Org/Qwen-Image-2.1", path: "vae/qwen_image_2.1_vae_bf16.safetensors", dir: "vae/", st: "ok", size: "0.63 GB", rev: "aacf31a", sha: "bb21f747" },
+      { role: "lora", repo: "lightx2v/Qwen-Image-2.1-Lightning", path: "qwen_image_2.1_lightning_8step_bf16.safetensors", dir: "loras/", st: "failed", err: "HuggingFace 返回 404：仓库或文件不存在，或需要访问授权" },
+    ];
+    return `
+      <div class="form-sec">
+        <h3>基本信息</h3>
+        <div class="field-row">
+          <div><label class="flabel">显示名称</label><input class="input" value="Qwen-Image 2.1 Lightning"></div>
+          <div><label class="flabel">模型 ID <span class="muted">（保存后不能改）</span></label><input class="input" value="qwen-image-2.1-lightning"></div>
+        </div>
+        <div class="field-row">
+          <div><div class="flabel">类型</div><div class="choices"><label class="choice"><input type="radio" name="mk"> 语言</label><label class="choice"><input type="radio" name="mk" checked> 图像</label><label class="choice"><input type="radio" name="mk"> 视频</label></div></div>
+          <div><div class="flabel">引擎</div><div class="choices"><label class="choice"><input type="radio" name="me"> vLLM</label><label class="choice"><input type="radio" name="me" checked> ComfyUI</label></div></div>
+        </div>
+        <div class="field-row">
+          <div><label class="flabel">API 模型名 <span class="muted">（网关路由 /image/&lt;模型名&gt;）</span></label><input class="input" value="qwen-image-2.1"></div>
+          <div><label class="flabel">备注</label><input class="input" value="8 步快速出图"></div>
+        </div>
+        <div class="field-row">
+          <div><label class="flabel">显存 GB</label><input class="input num" type="number" value="44"></div>
+          <div><label class="flabel">磁盘 GB <span class="muted">（已解析文件合计 16.96 GB）</span></label><input class="input num" type="number" value="40"></div>
+        </div>
+        <div class="field-row">
+          <div><label class="flabel">部署超时（分钟） <span class="muted">可空</span></label><input class="input num" type="number" value="45"></div>
+          <div><label class="flabel">单任务最长（分钟）</label><input class="input num" type="number" value="30"></div>
+        </div>
+      </div>
+
+      <div class="form-sec">
+        <div class="sec-title"><h3>ComfyUI 运行时</h3><span class="muted">共享定义，选一个即可</span></div>
+        <select class="select"><option>${RUNTIME.id} · ComfyUI ${RUNTIME.ref} · Python ${RUNTIME.python} · cu130（${RUNTIME.usedBy} 个模型在用）</option></select>
+        <p class="note">${esc(RUNTIME.torch)} · 额外包 ${esc(RUNTIME.extra)}</p>
+      </div>
+
+      <div class="form-sec">
+        <div class="sec-title"><h3>权重文件 <span class="muted">（4）</span></h3><span class="muted">提交、大小、sha256 由后端从 HuggingFace 自动解析</span></div>
+        ${filesHtml(files)}
+        <div><button type="button" class="btn btn-sm">+ 添加文件</button></div>
+      </div>
+
+      <div class="form-sec">
+        <h3>格式转换 <span class="muted">（可选）</span></h3>
+        <label class="check-inline"><input type="checkbox"> 把一个 GGUF 文件转换成 safetensors</label>
+        <span class="check-sub">勾选后选择源文件（角色）、目标目录，以及转换后是否删除源文件</span>
+      </div>
+
+      <div class="form-sec">
+        <h3>自定义节点与工作流 <span class="muted">（仓库 comfy_assets/ 内置）</span></h3>
+        <div><div class="flabel">自定义节点</div><div class="choices"><label class="choice"><input type="checkbox"> h3_router</label></div></div>
+        <div><div class="flabel">工作流</div><div class="choices"><label class="choice"><input type="checkbox"> h3_auto_api.json</label></div></div>
+      </div>
+
+      <div class="form-sec">
+        <h3>冒烟测试</h3>
+        <div><label class="flabel">测试图 <span class="muted">（ComfyUI API 格式 JSON，部署就绪前跑一次）</span></label>
+<textarea rows="7" spellcheck="false">{
+  "unet": { "class_type": "UNETLoader", "inputs": { "unet_name": "qwen_image_2.1_bf16.safetensors", "weight_dtype": "default" } },
+  "lora": { "class_type": "LoraLoaderModelOnly", "inputs": { "model": ["unet", 0], "lora_name": "qwen_image_2.1_lightning_8step_bf16.safetensors", "strength_model": 1.0 } },
+  "clip": { "class_type": "CLIPLoader", "inputs": { "clip_name": "qwen3vl_8b_bf16.safetensors", "type": "qwen_image", "device": "default" } },
+  …
+  "save": { "class_type": "SaveImage", "inputs": { "images": ["decode", 0], "filename_prefix": "" } }
+}</textarea></div>
+        <div class="field-row"><div><label class="flabel">冒烟超时（秒）</label><input class="input num" type="number" value="900"></div><div></div></div>
+      </div>
+      ${fitBox("no")}`;
+  }
+
+  function vllmFormHtml() {
+    const args = ["--kv-cache-dtype", "fp8", "--enable-prefix-caching", "--max-num-seqs", "4", "--reasoning-parser", "qwen3", "--enable-auto-tool-choice", "--tool-call-parser", "hermes"];
+    return `
+      ${ui.s.catalog === "save-refused" ? `<p class="fail-line" role="alert">保存被拒绝：机器 2 · L4 · a2*** 刚开始部署此模型。等部署结束或停止这台机器后再改。</p>` : ""}
+      <div class="form-sec">
+        <h3>基本信息</h3>
+        <div class="field-row">
+          <div><label class="flabel">显示名称</label><input class="input" value="Qwen3-8B FP8"></div>
+          <div><label class="flabel">模型 ID <span class="muted">（保存后不能改）</span></label><input class="input" value="qwen3-8b-fp8" disabled></div>
+        </div>
+        <div class="field-row">
+          <div><div class="flabel">类型</div><div class="choices"><label class="choice"><input type="radio" name="mk2" checked> 语言</label><label class="choice"><input type="radio" name="mk2"> 图像</label><label class="choice"><input type="radio" name="mk2"> 视频</label></div></div>
+          <div><div class="flabel">引擎</div><div class="choices"><label class="choice"><input type="radio" name="me2" checked> vLLM</label><label class="choice"><input type="radio" name="me2"> ComfyUI</label></div></div>
+        </div>
+        <div class="field-row">
+          <div><label class="flabel">API 模型名 <span class="muted">（/v1 请求体的 model）</span></label><input class="input" value="qwen3-8b"></div>
+          <div><label class="flabel">备注</label><input class="input" value="官方 FP8 小模型（支持同机双实例）"></div>
+        </div>
+        <div class="field-row">
+          <div><label class="flabel">显存 GB</label><input class="input num" type="number" value="18"></div>
+          <div><label class="flabel">磁盘 GB</label><input class="input num" type="number" value="10"></div>
+        </div>
+        <div class="field-row"><div><label class="flabel">部署超时（分钟） <span class="muted">可空</span></label><input class="input num" type="number" placeholder="不设"></div><div></div></div>
+      </div>
+      <div class="form-sec">
+        <h3>vLLM 参数</h3>
+        <div class="field-row">
+          <div><label class="flabel">HuggingFace 仓库</label><input class="input" value="Qwen/Qwen3-8B-FP8"></div>
+          <div><label class="flabel">提交（revision）</label><input class="input" value="220b46e3b2180893580a4454f21f22d3ebb187d3"></div>
+        </div>
+        <div class="field-row"><div><label class="flabel">最大上下文（token）</label><input class="input num" type="number" value="40960"></div><div></div></div>
+        <div>
+          <div class="flabel">环境变量</div>
+          <div class="env-row"><input class="input" placeholder="名称，例如 VLLM_ALLOW_LONG_MAX_MODEL_LEN" aria-label="变量名"><input class="input" placeholder="值" aria-label="变量值"><button type="button" class="btn btn-sm btn-danger-ghost">移除</button></div>
+          <div class="actions"><button type="button" class="btn btn-sm">+ 添加环境变量</button></div>
+        </div>
+        <div><label class="flabel">额外参数 <span class="muted">（每行一项，对应 extra_args 数组）</span></label><textarea rows="6" spellcheck="false">${args.join("\n")}</textarea></div>
+      </div>
+      ${fitBox("ok")}`;
+  }
+
+  function detailHtml() {
+    const total = H3_FILES.reduce((s, f) => s + f[4], 0);
+    const rows = H3_FILES.map(([role, repo, rev, target, bytes]) => `<tr><td><code>${role}</code></td><td><code class="wrap-code">${esc(target)}</code><div class="status-sub">${esc(repo)} @${rev}</div></td><td class="col-num num">${gb(bytes)}</td></tr>`).join("");
+    return `
+      <div class="form-sec">
+        <dl class="kv-grid">
+          <dt>类型 / 引擎</dt><dd>视频 · ComfyUI</dd>
+          <dt>API 模型名</dt><dd><code>minimax-h3</code> · 网关路由 <code>/video/minimax-h3</code></dd>
+          <dt>显存 / 磁盘</dt><dd class="num">80 GB / 75 GB（另加引擎 8 GB）</dd>
+          <dt>部署超时</dt><dd class="num">90 分钟 · 单任务最长 60 分钟</dd>
+          <dt>备注</dt><dd>T2V / I2V / 首尾帧 / 参考生视频 · 带 2× 潜空间放大与音轨</dd>
+        </dl>
+        <div class="alert alert-muted">运行中：机器 1 · G4 · a2*** · 引用它的预设：MiniMax H3 视频生成。运行中的模型不能编辑或删除，先停止这台机器。</div>
+      </div>
+      <div class="form-sec">
+        <div class="sec-title"><h3>ComfyUI 运行时</h3><code>${RUNTIME.id}</code></div>
+        <dl class="kv-grid">
+          <dt>ComfyUI</dt><dd>Comfy-Org/ComfyUI @${RUNTIME.ref}</dd>
+          <dt>Python</dt><dd>${RUNTIME.python}</dd>
+          <dt>PyTorch</dt><dd>${esc(RUNTIME.torch)}</dd>
+          <dt>额外包</dt><dd>${esc(RUNTIME.extra)}</dd>
+        </dl>
+      </div>
+      <div class="form-sec">
+        <div class="sec-title"><h3>权重文件 <span class="muted">（11）</span></h3><span class="muted num">合计 ${gb(total)}</span></div>
+        <div class="tbl-wrap"><table class="tbl modal-tbl"><thead><tr><th>角色</th><th>放到 <span class="muted">（来源仓库 @ 提交）</span></th><th class="col-num">大小</th></tr></thead><tbody>${rows}</tbody></table></div>
+      </div>
+      <div class="form-sec">
+        <h3>自定义节点与工作流</h3>
+        <dl class="kv-grid">
+          <dt>格式转换</dt><dd class="muted">无</dd>
+          <dt>自定义节点</dt><dd><code>h3_router</code> <span class="muted">← comfy_assets/custom_nodes/h3_router</span></dd>
+          <dt>工作流</dt><dd><code>h3_auto_api.json</code> <span class="muted">← comfy_assets/workflows/h3_auto_api.json · 「生成」页用它的入口节点 H3AutoRouter</span></dd>
+        </dl>
+      </div>
+      <div class="form-sec">
+        <h3>冒烟测试</h3>
+        <p class="note">19 个节点 · 超时 900 秒 · 输出 MP4（SaveVideo）</p>
+        <details class="add"><summary>查看测试图 JSON</summary><pre class="term-pre json-pre">{
+  "router": { "class_type": "H3AutoRouter", "inputs": { "prompt": "a red ball rolling on a wooden table", "mode": "t2v", … } },
+  "clip": { "class_type": "CLIPLoader", "inputs": { "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", … } },
+  …
+  "save": { "class_type": "SaveVideo", "inputs": { "video": ["video", 0], "format": "mp4", "format.codec": "h264" } }
+}</pre></details>
+      </div>`;
+  }
+
+
+  function vllmDetailHtml() {
+    const args = ["--kv-cache-dtype", "fp8", "--enable-prefix-caching", "--max-num-seqs", "4", "--reasoning-parser", "qwen3", "--enable-auto-tool-choice", "--tool-call-parser", "hermes"];
+    return `<div class="form-sec">
+        <dl class="kv-grid">
+          <dt>类型 / 引擎</dt><dd>语言 · vLLM</dd>
+          <dt>API 模型名</dt><dd><code>qwen3-8b</code> · 网关路由 <code>/v1</code></dd>
+          <dt>显存 / 磁盘</dt><dd class="num">18 GB / 10 GB（另加引擎 12 GB）</dd>
+          <dt>备注</dt><dd>官方 FP8 小模型（支持同机双实例）</dd>
+        </dl>
+      </div>
+      <div class="form-sec">
+        <h3>vLLM 参数</h3>
+        <dl class="kv-grid">
+          <dt>仓库</dt><dd>Qwen/Qwen3-8B-FP8 <span class="muted">@220b46e</span></dd>
+          <dt>最大上下文</dt><dd class="num">32768</dd>
+          <dt>环境变量</dt><dd class="muted">无</dd>
+          <dt>额外参数</dt><dd><code class="wrap-code">${args.join(" ")}</code></dd>
+        </dl>
+      </div>`;
+  }
+
+  function catDrawerHtml() {
+    const s = ui.s.catalog;
+    const close = `<button type="button" class="btn btn-ghost btn-sm" data-action="close-drawer" aria-label="关闭详情抽屉"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>`;
+    if (s === "detail") {
+      const reason = RUN_REASON("机器 1 · G4 · a2***");
+      return `<div class="drawer-head">
+          <div class="drawer-head-main"><div class="drawer-title"><h2>MiniMax H3 视频</h2><span class="tag tag-info">视频</span><span class="tag tag-ok"><i class="dot"></i>运行中</span></div>
+          <div class="drawer-sub">ComfyUI · <code>minimax-h3</code> · /video/minimax-h3</div></div>${close}
+        </div>
+        <div class="drawer-meta">
+          <div class="drawer-ctrl-row"><span>运行中：机器 1 · G4 · a2*** · 预设：MiniMax H3 视频生成</span>
+            <div class="drawer-ctrl-actions"><button type="button" class="btn btn-sm" disabled title="${esc(reason)}">编辑</button><button type="button" class="btn btn-sm btn-danger-ghost" disabled title="${esc(reason)}">删除</button></div></div>
+          <p class="hint">${esc(reason)}</p>
+        </div>
+        <div class="drawer-body">${detailHtml().replace(/<div class="alert alert-muted">[\s\S]*?<\/div>/, "")}</div>`;
+    }
+    return `<div class="drawer-head">
+        <div class="drawer-head-main"><div class="drawer-title"><h2>Qwen3-8B FP8</h2><span class="tag tag-info">语言</span></div>
+        <div class="drawer-sub">vLLM · <code>qwen3-8b</code> · /v1</div></div>${close}
+      </div>
+      <div class="drawer-meta">
+        <div class="drawer-ctrl-row"><span>预设：日常对话、轻量代码助手</span>
+          <div class="drawer-ctrl-actions"><button type="button" class="btn btn-sm" data-action="edit">编辑</button><button type="button" class="btn btn-sm btn-danger-ghost">删除</button></div></div>
+        <div class="alert">
+          <strong>删除「Qwen3-8B FP8」？</strong>预设「日常对话」「轻量代码助手」引用了它，删除后这两个预设不能部署，需要编辑后去掉该模型。
+          <div class="actions"><button type="button" class="btn btn-sm">取消</button><button type="button" class="btn btn-sm btn-danger-ghost">仍然删除</button></div>
+        </div>
+      </div>
+      <div class="drawer-body">${vllmDetailHtml()}</div>`;
+  }
+
+  function openModal(kind) {
+    $('[data-slot="mm-title"]').textContent = kind === "new" ? "新增模型" : "编辑模型 · Qwen3-8B FP8";
+    $('[data-slot="mm-body"]').innerHTML = kind === "new" ? comfyFormHtml() : vllmFormHtml();
+    $('[data-slot="mm-foot"]').innerHTML = kind === "new"
+      ? `<span class="verdict verdict-no">后端校验 3 项未通过，原因见表单底部</span><div class="modal-foot-actions"><button type="button" class="btn" data-action="close-modal">取消</button><button type="button" class="btn btn-primary" disabled>保存</button></div>`
+      : `<span class="foot-note">保存后写入 models.json，运行中的机器不受影响</span><div class="modal-foot-actions"><button type="button" class="btn" data-action="close-modal">取消</button><button type="button" class="btn btn-primary">保存</button></div>`;
+    $('[data-slot="model-modal"]').hidden = false;
+  }
+
+  function renderCatalog() {
+    renderCatalogList();
+    const s = ui.s.catalog;
+    const drawerOn = s === "detail" || s === "delete-warn";
+    $('[data-slot="cat-stage"]').classList.toggle("has-drawer", drawerOn);
+    const drawer = $('[data-slot="cat-drawer"]');
+    drawer.hidden = !drawerOn;
+    drawer.innerHTML = drawerOn ? catDrawerHtml() : "";
+    if (s === "new") openModal("new");
+    else if (s === "edit-vllm" || s === "save-refused") openModal("edit");
+  }
+
+  /* ==================== 事件 ==================== */
+
+  function render() {
+    renderShell();
+    $('[data-slot="model-modal"]').hidden = true;
+    if (ui.tab === "running") renderRunning();
+    if (ui.tab === "generate") renderGenerate();
+    if (ui.tab === "catalog") renderCatalog();
+    if (ui.tab === "gateway") renderGateway();
+    writeHash();
+  }
+
+  document.addEventListener("click", (e) => {
+    const nav = e.target.closest(".nav-item");
+    if (nav) { ui.tab = nav.dataset.tab; render(); return; }
+    const sc = e.target.closest("[data-scen]");
+    if (sc) { ui.s[ui.tab] = sc.dataset.scen; render(); return; }
+    const act = e.target.closest("[data-action]");
+    if (!act) return;
+    const a = act.dataset.action;
+    if (a === "close-modal" || a === "close-drawer") { ui.s.catalog = "list"; render(); return; }
+    if (a === "new-model") { ui.s.catalog = "new"; render(); return; }
+    if (a === "edit") { e.stopPropagation(); ui.s.catalog = "edit-vllm"; render(); return; }
+    if (a === "detail") { ui.s.catalog = act.dataset.id === "qwen3-8b-fp8" ? "delete-warn" : "detail"; render(); }
+  });
+
+  readHash();
+  render();
+})();
+</script>
+</body>
+</html>

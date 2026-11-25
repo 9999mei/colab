@@ -17,7 +17,7 @@ from manager.contract import ModelKind, ROUTE_PREFIX, RouteState
 from manager.gateway import GatewayKeyStore, GatewayServer, PortInUseError
 from manager.procs import PortHolder
 from manager.routes import RouteTarget, RoutesSnapshot
-from tests.fixtures.catalog import write_catalog_copy
+from tests.fixtures.catalog import PROJECT_ROOT, write_catalog_copy
 from tests.fixtures.fakes import start_unix_http_server
 
 
@@ -49,7 +49,7 @@ class TestGateway(unittest.TestCase):
         log_event: threading.Event | None = None,
     ):
         cat_path = write_catalog_copy(td / "models.json")
-        cat_store = CatalogStore(cat_path)
+        cat_store = CatalogStore(cat_path, PROJECT_ROOT)
         cat_store.reload()
         ks = GatewayKeyStore(td / "gateway.key")
         logs = access_logs if access_logs is not None else []
@@ -66,7 +66,7 @@ class TestGateway(unittest.TestCase):
             routes_fn=lambda: routes_ref[0],
             catalog_store=cat_store,
             max_body=max_body,
-            ss_bin=Path("/usr/sbin/ss"),
+            lsof_bin=Path("/usr/sbin/lsof"),
             on_access_log=_on_log,
         )
         gw.start()
@@ -441,7 +441,7 @@ class TestGateway(unittest.TestCase):
             blocker.listen(1)
             busy_port = blocker.getsockname()[1]
             try:
-                cat_store = CatalogStore(write_catalog_copy(base / "models.json"))
+                cat_store = CatalogStore(write_catalog_copy(base / "models.json"), PROJECT_ROOT)
                 cat_store.reload()
                 gw = GatewayServer(
                     host="127.0.0.1",
@@ -450,7 +450,7 @@ class TestGateway(unittest.TestCase):
                     routes_fn=lambda: _snapshot_from_targets([]),
                     catalog_store=cat_store,
                     max_body=1024,
-                    ss_bin=Path("/usr/sbin/ss"),
+                    lsof_bin=Path("/usr/sbin/lsof"),
                     port_holder_fn=lambda p, **_kw: PortHolder(
                         pid=9876, cmdline="ssh -L 8000", description="pid 9876 ssh -L 8000"
                     ),

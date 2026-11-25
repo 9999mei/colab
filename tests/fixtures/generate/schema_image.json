@@ -1,0 +1,176 @@
+{
+  "workflow": "qwen_image_auto_api.json",
+  "entry_node": "router",
+  "entry_class": "QwenImageRouter",
+  "params": [
+    {
+      "name": "prompt",
+      "label": "提示词",
+      "type": "string",
+      "default": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": true,
+      "tooltip": "参考图编辑时可以用 <image1> … <image10> 指代第几张图",
+      "advanced": false,
+      "options": null,
+      "media": null
+    },
+    {
+      "name": "images",
+      "label": "参考图",
+      "type": "media",
+      "default": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "不放图 = 文生图；放图 = 参考图编辑，第 1 张是要编辑的图，最多 10 张",
+      "advanced": false,
+      "options": null,
+      "media": {
+        "kind": "image",
+        "max": 10
+      }
+    },
+    {
+      "name": "aspect_ratio",
+      "label": "画幅",
+      "type": "enum",
+      "default": "16:9",
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "文生图的画幅（原生 2K）；参考图编辑时画面跟随第 1 张图",
+      "advanced": false,
+      "options": [
+        {
+          "value": "1:1",
+          "label": "1:1"
+        },
+        {
+          "value": "16:9",
+          "label": "16:9"
+        },
+        {
+          "value": "9:16",
+          "label": "9:16"
+        },
+        {
+          "value": "4:3",
+          "label": "4:3"
+        },
+        {
+          "value": "3:4",
+          "label": "3:4"
+        },
+        {
+          "value": "3:2",
+          "label": "3:2"
+        },
+        {
+          "value": "2:3",
+          "label": "2:3"
+        }
+      ],
+      "media": null
+    },
+    {
+      "name": "upscale_4k",
+      "label": "4K 放大",
+      "type": "bool",
+      "default": false,
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "生成后用 SeedVR2 放大 2 倍到约 4K",
+      "advanced": false,
+      "options": null,
+      "media": null
+    },
+    {
+      "name": "enhance",
+      "label": "提示词增强",
+      "type": "bool",
+      "default": true,
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "先由 Qwen 3.5 提示词增强模型改写提示词（带思考），画面更完整但更慢",
+      "advanced": false,
+      "options": null,
+      "media": null
+    },
+    {
+      "name": "steps",
+      "label": "步数",
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "max": 100,
+      "step": null,
+      "multiline": false,
+      "tooltip": "0 = 自动（25 步，与官方模板一致）",
+      "advanced": true,
+      "options": null,
+      "media": null
+    },
+    {
+      "name": "seed",
+      "label": "种子",
+      "type": "int",
+      "default": -1,
+      "min": -1,
+      "max": 9007199254740992,
+      "step": null,
+      "multiline": false,
+      "tooltip": "-1 = 每次随机",
+      "advanced": true,
+      "options": null,
+      "media": null
+    }
+  ],
+  "stages": [
+    "读取参考图",
+    "提示词增强",
+    "编码提示词",
+    "采样",
+    "解码",
+    "4K 放大",
+    "保存 PNG"
+  ],
+  "node_stages": {
+    "router": 0,
+    "pe_t2i_clip": 1,
+    "pe_t2i": 1,
+    "pe_i2i_clip": 1,
+    "pe_i2i": 1,
+    "pe_pick": 1,
+    "prompt_final": 1,
+    "clip": 2,
+    "vae": 2,
+    "encode": 2,
+    "unet": 3,
+    "cache": 3,
+    "empty": 3,
+    "latent": 3,
+    "sample": 3,
+    "decode": 4,
+    "up_vae": 5,
+    "up_unet": 5,
+    "up_resize": 5,
+    "up_pre": 5,
+    "up_enc": 5,
+    "up_cond": 5,
+    "up_sample": 5,
+    "up_dec": 5,
+    "up_post": 5,
+    "final": 6,
+    "save": 6
+  },
+  "max_upload_bytes": null
+}

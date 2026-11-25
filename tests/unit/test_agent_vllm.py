@@ -18,7 +18,7 @@ from agent.engines.vllm import (
 from agent.plan import parse_plan
 from manager.catalog import load_catalog
 from manager.placement import instance_plan
-from tests.fixtures.catalog import REAL_CATALOG_PATH
+from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH
 
 
 class _FakeResp:
@@ -39,7 +39,7 @@ class _FakeResp:
 class TestAgentVllm(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.catalog = load_catalog(REAL_CATALOG_PATH)
+        cls.catalog = load_catalog(REAL_CATALOG_PATH, PROJECT_ROOT)
 
     def test_vllm_command_uses_plan_port_served_name_and_vram_share(self) -> None:
         raw = instance_plan(

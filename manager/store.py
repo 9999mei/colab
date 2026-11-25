@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import copy
 import json
-import os
-import secrets
 import threading
 from pathlib import Path
 from typing import Any, Callable, TypeVar
+
+from manager.atomic_file import write_atomic
 
 T = TypeVar("T")
 
@@ -37,20 +37,7 @@ class JsonStore:
         return data
 
     def _save_locked(self, data: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-        tmp = self.path.with_name(f".{self.path.name}.{secrets.token_hex(4)}.tmp")
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fp:
-                fp.write(payload)
-                fp.flush()
-                os.fsync(fp.fileno())
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, self.path)
-        except Exception:
-            tmp.unlink(missing_ok=True)
-            raise
+        write_atomic(self.path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600)
 
     def read(self) -> dict[str, Any]:
         with self._lock:

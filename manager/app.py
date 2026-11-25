@@ -13,18 +13,22 @@ from typing import Any
 from manager import apitest, colab_lib, netinfo, notify, release
 from manager.accounts import AccountManager, mask_email
 from manager.apitest import ApiTestError
-from manager.catalog import CatalogStore
+from manager.catalog import CatalogStore, reasons_summary
+from manager.catalog_edit import CatalogEditor
 from manager.colab_lib import ServerAssignment
+from manager.comfy_listeners import ComfyUiListeners
 from manager.config import Config
 from manager.contract import (
     AccountAddRequest,
     AccountAddResponse,
     AccountThresholdRequest,
     AccountView,
+    ActionView,
     ApiError,
     AuthStatus,
     BaseUrlsView,
     CatalogView,
+    ComfyUiView,
     ClearEndedResponse,
     DeployRequest,
     DeployResponse,
@@ -49,7 +53,6 @@ from manager.contract import (
     PresetCreateResponse,
     PresetDeployActionView,
     PresetDraft,
-    PresetEditActionView,
     PresetMachineView,
     PresetStatus,
     PresetView,
@@ -66,7 +69,10 @@ from manager.contract import (
     VideoTestResult,
 )
 from manager.deploy import DeployManager, MachineRecord
+from manager.deploy_models import MachineInstanceRecord
 from manager.gateway import GatewayKeyStore, GatewayServer
+from manager.generate import GENERATE_KINDS, GenerateService
+from manager.hf_resolve import Resolver
 from manager.monitor import Monitor
 from manager.oauth import OAuthManager
 from manager.presets import PresetManager, PresetRecord, same_draft
@@ -127,6 +133,7 @@ class ManagerApp:
         export_keyring_fn: Callable[[], dict[str, Any] | None] = colab_lib.export_keyring_token,
         clock_fn: Callable[[], float] = time.time,
         async_stop: bool = True,
+        resolver: Resolver | None = None,
     ) -> None:
         self.config = config
         self.catalog_store = catalog_store
@@ -149,6 +156,18 @@ class ManagerApp:
         self._export_keyring_fn = export_keyring_fn
         self._clock = clock_fn
         self._async_stop = async_stop
+        self.catalog = CatalogEditor(
+            store=catalog_store,
+            writer=deploy,
+            presets=presets,
+            resolver=resolver or Resolver(),
+            project_root=config.project_root,
+        )
+        self.generate = GenerateService(deploy=deploy, project_root=config.project_root)
+        # Wired here, in the app's own construction, so every way of building the app (from_config,
+        # the real-test harness, the screenshot tool's live server) gets the same listeners.
+        self.listeners = ComfyUiListeners()
+        deploy.observe_routes(self.listeners.apply)
 
     @classmethod
     def from_config(
@@ -159,13 +178,13 @@ class ManagerApp:
         spawn_workers: bool = True,
         async_stop: bool = True,
     ) -> ManagerApp:
-        catalog_store = CatalogStore(config.catalog_path)
+        catalog_store = CatalogStore(config.catalog_path, config.project_root)
         store = JsonStore(config.state_path)
         oauth = OAuthManager()
         accounts = AccountManager(config, store, oauth)
         presets = PresetManager(store)
         ssh = SshLink()
-        on_notify = lambda title, body: notify.send_notification(config.notify_bin, title, body)
+        on_notify = lambda title, body: notify.send_notification(title, body)
         deploy = DeployManager(
             config=config,
             store=store,
@@ -184,7 +203,7 @@ class ManagerApp:
             routes_fn=deploy.routes,
             catalog_store=catalog_store,
             max_body=config.gateway_max_body,
-            ss_bin=config.ss_bin,
+            lsof_bin=config.lsof_bin,
             on_access_log=lambda mid, line: deploy.append_log(mid, LogSource.gateway, "gateway", line),
         )
         monitor = Monitor(
@@ -222,6 +241,7 @@ class ManagerApp:
         self.catalog_store.reload()
         self.accounts.import_keyring_once(export_fn=self._export_keyring_fn)
         self.deploy.startup_adopt()
+        self.listeners.start()
         self.deploy.refresh_routes()
         if start_gateway:
             self.gateway.start()
@@ -231,14 +251,27 @@ class ManagerApp:
     def shutdown(self) -> None:
         self.monitor.stop()
         self.gateway.stop()
+        self.listeners.stop()
 
     # ---------- Read views ----------
+
+    def _instance_extras(
+        self, rec: MachineRecord, inst: MachineInstanceRecord
+    ) -> tuple[ActionView | None, ComfyUiView | None]:
+        """生成 offer and native interface of one instance; both null for an llm instance."""
+        if inst.kind not in GENERATE_KINDS:
+            return None, None
+        target = GenerateService.target(rec, inst, self.deploy.routes())
+        return (
+            self.generate.instance_action(rec, inst),
+            self.listeners.view(target, inst.kind, inst.served_name, rec.id),
+        )
 
     def ping(self) -> PingView:
         return PingView(ok=True, pid=os.getpid())
 
     def state(self) -> StateView:
-        catalog_view = self.catalog_store.view()
+        catalog_view = self.catalog.catalog_view()
         records = self.deploy.list_records()
         managed_by_acct = self.deploy.managed_endpoints_by_account()
         active_counts = self.deploy.active_counts_by_account()
@@ -253,7 +286,7 @@ class ManagerApp:
             active_counts=active_counts,
             has_any_machines=self.deploy.has_non_terminal_for_account,
         )
-        machine_views = self.deploy.build_machine_views()
+        machine_views = self.deploy.build_machine_views(self._instance_extras)
 
         # Index active machine IDs per (preset_id, machine_index).
         active_id_by_slot: dict[tuple[str, int], str] = {}
@@ -287,13 +320,13 @@ class ManagerApp:
                 deploy_action = PresetDeployActionView(allowed=True, reason=None, starts=starts)
 
             if busy:
-                edit_action = PresetEditActionView(allowed=False, reason="有未结束的机器，先停止")
+                edit_action = ActionView(allowed=False, reason="有未结束的机器，先停止")
             elif self.catalog_store.has_error:
-                edit_action = PresetEditActionView(
+                edit_action = ActionView(
                     allowed=False, reason="models.json 读取失败，请修复后重新加载"
                 )
             else:
-                edit_action = PresetEditActionView(allowed=True, reason=None)
+                edit_action = ActionView(allowed=True, reason=None)
 
             preset_views.append(
                 PresetView(
@@ -371,11 +404,10 @@ class ManagerApp:
         todos: list[TodoView] = []
 
         if catalog_view.error is not None:
-            loc = f"（第 {catalog_view.error.line} 行）" if catalog_view.error.line else ""
             todos.append(
                 TodoView(
                     kind=TodoKind.catalog_error,
-                    message=f"models.json 读取失败{loc}：{catalog_view.error.message}",
+                    message=f"models.json 读取失败：{reasons_summary(catalog_view.error.reasons)}",
                     anchor="#catalog",
                 )
             )
@@ -661,4 +693,4 @@ class ManagerApp:
     def reload_catalog(self) -> CatalogView:
         self.catalog_store.reload()
         self.deploy.refresh_routes()
-        return self.catalog_store.view()
+        return self.catalog.catalog_view()

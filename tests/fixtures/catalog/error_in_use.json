@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "model_in_use",
+    "message": "模型 qwen3-8b-fp8 正被未结束的机器使用：机器 1 · G4 · ac***，先停止后再修改",
+    "details": null
+  }
+}

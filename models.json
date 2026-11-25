@@ -34,7 +34,26 @@
       "disk_gib": 12
     },
     "comfyui": {
-      "disk_gib": 8
+      "disk_gib": 8,
+      "runtimes": {
+        "comfyui-cu130": {
+          "repo": "https://github.com/Comfy-Org/ComfyUI.git",
+          "ref": "da8bd08e48deee74d9f6c3bc00aed365b00ec209",
+          "python": "3.14",
+          "torch": {
+            "index": "https://download.pytorch.org/whl/cu130",
+            "packages": [
+              "torch==2.14.1",
+              "torchvision==0.29.1",
+              "torchaudio==2.11.0"
+            ]
+          },
+          "extra_packages": [
+            "gguf==0.19.0",
+            "huggingface_hub[hf_xet]"
+          ]
+        }
+      }
     }
   },
   "models": [
@@ -182,24 +201,8 @@
       "deploy_deadline_minutes": 60,
       "note": "多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大",
       "engine_args": {
-        "comfyui": {
-          "repo": "https://github.com/Comfy-Org/ComfyUI.git",
-          "ref": "da8bd08e48deee74d9f6c3bc00aed365b00ec209",
-          "extra_args": []
-        },
-        "python": "3.14",
-        "torch": {
-          "index": "https://download.pytorch.org/whl/cu130",
-          "packages": [
-            "torch==2.14.1",
-            "torchvision==0.29.1",
-            "torchaudio==2.11.0"
-          ]
-        },
-        "extra_packages": [
-          "gguf==0.19.0",
-          "huggingface_hub[hf_xet]"
-        ],
+        "runtime": "comfyui-cu130",
+        "extra_args": [],
         "max_run_minutes": 60,
         "files": [
           {
@@ -275,9 +278,33 @@
             "remove_source": true
           }
         ],
+        "custom_nodes": [
+          {
+            "name": "colab_routers",
+            "source": "comfy_assets/custom_nodes/colab_routers"
+          }
+        ],
+        "workflows": [
+          {
+            "name": "qwen_image_auto_api.json",
+            "source": "comfy_assets/workflows/qwen_image_auto_api.json"
+          }
+        ],
         "smoke": {
           "timeout_s": 900,
           "graph": {
+            "router": {
+              "class_type": "QwenImageRouter",
+              "inputs": {
+                "prompt": "a red apple on a wooden table",
+                "images": "",
+                "aspect_ratio": "1:1",
+                "upscale_4k": false,
+                "enhance": false,
+                "steps": 2,
+                "seed": 1
+              }
+            },
             "pe_clip": {
               "class_type": "CLIPLoader",
               "inputs": {
@@ -287,13 +314,16 @@
               }
             },
             "pe_text": {
-              "class_type": "TextGenerate",
+              "class_type": "TextGenerateV2",
               "inputs": {
                 "clip": [
                   "pe_clip",
                   0
                 ],
-                "prompt": "a red apple on a wooden table",
+                "prompt": [
+                  "router",
+                  3
+                ],
                 "system_prompt": "Describe the image in one short English sentence.",
                 "max_length": 16,
                 "sampling_mode": "off",
@@ -369,8 +399,14 @@
                   "latent",
                   0
                 ],
-                "seed": 1,
-                "steps": 2,
+                "seed": [
+                  "router",
+                  7
+                ],
+                "steps": [
+                  "router",
+                  6
+                ],
                 "cfg": 1.0,
                 "sampler_name": "euler",
                 "scheduler": "simple",
@@ -473,7 +509,10 @@
                   "up_enc",
                   0
                 ],
-                "seed": 1,
+                "seed": [
+                  "router",
+                  7
+                ],
                 "steps": 1,
                 "cfg": 1.0,
                 "sampler_name": "euler",
@@ -537,29 +576,14 @@
       "deploy_deadline_minutes": 90,
       "note": "T2V / I2V / 首尾帧 / 参考生视频 · 带 2× 潜空间放大与音轨",
       "engine_args": {
-        "comfyui": {
-          "repo": "https://github.com/Comfy-Org/ComfyUI.git",
-          "ref": "da8bd08e48deee74d9f6c3bc00aed365b00ec209",
-          "extra_args": []
-        },
-        "python": "3.14",
-        "torch": {
-          "index": "https://download.pytorch.org/whl/cu130",
-          "packages": [
-            "torch==2.14.1",
-            "torchvision==0.29.1",
-            "torchaudio==2.11.0"
-          ]
-        },
-        "extra_packages": [
-          "gguf==0.19.0",
-          "huggingface_hub[hf_xet]"
-        ],
+        "runtime": "comfyui-cu130",
+        "extra_args": [],
         "max_run_minutes": 60,
+        "max_upload_mb": 512,
         "custom_nodes": [
           {
-            "name": "h3_router",
-            "source": "comfy_assets/custom_nodes/h3_router"
+            "name": "colab_routers",
+            "source": "comfy_assets/custom_nodes/colab_routers"
           }
         ],
         "workflows": [
@@ -682,8 +706,10 @@
                 "ref_audios": "",
                 "control_video": "",
                 "control_type": "depth",
+                "control_strength": 1.0,
                 "seconds": 0.0,
                 "aspect_ratio": "16:9",
+                "ref_image_size": "match",
                 "megapixels": 0.25,
                 "upscale": 1.0,
                 "turbo": true,

@@ -266,8 +266,7 @@ def main() -> int:
         cache_dir=P2_GPU_TMP / "c" / "colab-manager",
         colab_bin=base.colab_bin,
         ssh_bin=base.ssh_bin,
-        ss_bin=base.ss_bin,
-        notify_bin=None,
+        lsof_bin=base.lsof_bin,
         manager_port=0,
         gateway_port=0,
     )

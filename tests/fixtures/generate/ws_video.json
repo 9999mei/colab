@@ -1,0 +1,245 @@
+{
+  "frames": [
+    {
+      "type": "status",
+      "data": {
+        "status": {
+          "exec_info": {
+            "queue_remaining": 1
+          }
+        },
+        "sid": "fixture-tab"
+      }
+    },
+    {
+      "type": "execution_start",
+      "data": {
+        "prompt_id": "6a1f0c2e-fixture",
+        "timestamp": 1795420797000
+      }
+    },
+    {
+      "type": "executing",
+      "data": {
+        "node": "router",
+        "display_node": "router",
+        "prompt_id": "6a1f0c2e-fixture"
+      }
+    },
+    {
+      "type": "progress",
+      "data": {
+        "value": 1,
+        "max": 2,
+        "prompt_id": "6a1f0c2e-fixture",
+        "node": "router"
+      }
+    },
+    {
+      "type": "progress",
+      "data": {
+        "value": 2,
+        "max": 2,
+        "prompt_id": "6a1f0c2e-fixture",
+        "node": "router"
+      }
+    },
+    {
+      "type": "executing",
+      "data": {
+        "node": "clip",
+        "display_node": "clip",
+        "prompt_id": "6a1f0c2e-fixture"
+      }
+    },
+    {
+      "type": "progress",
+      "data": {
+        "value": 1,
+        "max": 2,
+        "prompt_id": "6a1f0c2e-fixture",
+        "node": "clip"
+      }
+    },
+    {
+      "type": "progress",
+      "data": {
+        "value": 2,
+        "max": 2,
+        "prompt_id": "6a1f0c2e-fixture",
+        "node": "clip"
+      }
+    },
+    {
+      "type": "executing",
+      "data": {
+        "node": "unet_fl2va",
+        "display_node": "unet_fl2va",
+        "prompt_id": "6a1f0c2e-fixture"
+      }
+    },
+    {
+      "type": "progress",
+      "data": {
+        "value": 1,
+        "max": 2,
+        "prompt_id": "6a1f0c2e-fixture",
+        "node": "unet_fl2va"
+      }
+    },
+    {
+      "type": "progress",
+      "data": {
+        "value": 2,
+        "max": 2,
+        "prompt_id": "6a1f0c2e-fixture",
+        "node": "unet_fl2va"
+      }
+    },
+    {
+      "type": "executing",
+      "data": {
+        "node": "upscale_model",
+        "display_node": "upscale_model",
+        "prompt_id": "6a1f0c2e-fixture"
+      }
+    },
+    {
+      "type": "progress",
+      "data": {
+        "value": 1,
+        "max": 2,
+        "prompt_id": "6a1f0c2e-fixture",
+        "node": "upscale_model"
+      }
+    },
+    {
+      "type": "progress",
+      "data": {
+        "value": 2,
+        "max": 2,
+        "prompt_id": "6a1f0c2e-fixture",
+        "node": "upscale_model"
+      }
+    },
+    {
+      "type": "executing",
+      "data": {
+        "node": "i2v_up",
+        "display_node": "i2v_up",
+        "prompt_id": "6a1f0c2e-fixture"
+      }
+    },
+    {
+      "type": "progress",
+      "data": {
+        "value": 1,
+        "max": 2,
+        "prompt_id": "6a1f0c2e-fixture",
+        "node": "i2v_up"
+      }
+    },
+    {
+      "type": "progress",
+      "data": {
+        "value": 2,
+        "max": 2,
+        "prompt_id": "6a1f0c2e-fixture",
+        "node": "i2v_up"
+      }
+    },
+    {
+      "type": "executing",
+      "data": {
+        "node": "decode_vae",
+        "display_node": "decode_vae",
+        "prompt_id": "6a1f0c2e-fixture"
+      }
+    },
+    {
+      "type": "progress",
+      "data": {
+        "value": 1,
+        "max": 2,
+        "prompt_id": "6a1f0c2e-fixture",
+        "node": "decode_vae"
+      }
+    },
+    {
+      "type": "progress",
+      "data": {
+        "value": 2,
+        "max": 2,
+        "prompt_id": "6a1f0c2e-fixture",
+        "node": "decode_vae"
+      }
+    },
+    {
+      "type": "executing",
+      "data": {
+        "node": "video",
+        "display_node": "video",
+        "prompt_id": "6a1f0c2e-fixture"
+      }
+    },
+    {
+      "type": "progress",
+      "data": {
+        "value": 1,
+        "max": 2,
+        "prompt_id": "6a1f0c2e-fixture",
+        "node": "video"
+      }
+    },
+    {
+      "type": "progress",
+      "data": {
+        "value": 2,
+        "max": 2,
+        "prompt_id": "6a1f0c2e-fixture",
+        "node": "video"
+      }
+    },
+    {
+      "type": "execution_success",
+      "data": {
+        "prompt_id": "6a1f0c2e-fixture",
+        "timestamp": 1795420799000
+      }
+    },
+    {
+      "type": "executing",
+      "data": {
+        "node": null,
+        "prompt_id": "6a1f0c2e-fixture"
+      }
+    }
+  ],
+  "job_status": [
+    "pending",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "completed",
+    "completed"
+  ]
+}

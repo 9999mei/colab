@@ -25,14 +25,14 @@ from agent.resources import (
 )
 from manager.catalog import GpuSpec, load_catalog
 from manager.placement import instance_plan
-from tests.fixtures.catalog import REAL_CATALOG_PATH
+from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH
 from tests.fixtures.fakes import FakeClock
 
 
 class TestAgentResources(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.catalog = load_catalog(REAL_CATALOG_PATH)
+        cls.catalog = load_catalog(REAL_CATALOG_PATH, PROJECT_ROOT)
 
     def _plan(self):
         return parse_plan(

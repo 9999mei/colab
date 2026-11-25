@@ -1,9 +1,12 @@
-"""Process identity verification before signaling and listening-port holder discovery."""
+"""Process identity before signaling, and listening-port holder lookup (Linux and macOS).
+
+One implementation per capability, using tools both systems ship: `ps -ww -o stat= -o command= -p <pid>`
+for a process's state and command line and `lsof -nP -iTCP:<port> -sTCP:LISTEN -Fpc` for a port's holder.
+"""
 
 from __future__ import annotations
 
 import os
-import re
 import signal
 import subprocess
 from collections.abc import Sequence
@@ -11,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-_SS_USER_RE = re.compile(r'users:\(\("([^"]+)",pid=(\d+)')
+RunFn = Callable[..., Any]
 
 
 @dataclass(frozen=True)
@@ -21,27 +24,41 @@ class PortHolder:
     description: str
 
 
-def read_cmdline(pid: int, *, proc_root: Path = Path("/proc")) -> list[str] | None:
-    """Read /proc/<pid>/cmdline as a list of arguments, or None if unavailable."""
+def read_cmdline(pid: int, *, run_fn: RunFn = subprocess.run) -> list[str] | None:
+    """Command line of `pid` as whitespace-split tokens, or None when no such process runs.
+
+    `ps` exits non-zero for a process that does not exist, and a zombie (state `Z`, exited but not
+    yet reaped) has no command line left, so both count as gone. Failing to run `ps` at all
+    raises, because treating "cannot look" as "process gone" would make callers discard a live PID.
+    """
     if pid <= 0:
         return None
     try:
-        raw = (proc_root / str(pid) / "cmdline").read_bytes()
-    except OSError:
+        proc = run_fn(
+            ["ps", "-ww", "-o", "stat=", "-o", "command=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"无法运行 ps 读取进程 {pid} 的命令行：{exc}") from exc
+    if getattr(proc, "returncode", 1) != 0:
         return None
-    if not raw:
+    tokens = (getattr(proc, "stdout", "") or "").split()
+    if len(tokens) < 2 or tokens[0].startswith("Z"):
         return None
-    return [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
+    return tokens[1:]
 
 
 def is_matching_process(
     pid: int,
     required_tokens: Sequence[str],
     *,
-    proc_root: Path = Path("/proc"),
+    run_fn: RunFn = subprocess.run,
 ) -> bool:
-    """Return True iff pid exists and its cmdline contains every required token."""
-    cmdline = read_cmdline(pid, proc_root=proc_root)
+    """Return True iff pid exists and its command line contains every required token."""
+    cmdline = read_cmdline(pid, run_fn=run_fn)
     if not cmdline:
         return False
     joined = " ".join(cmdline)
@@ -54,12 +71,12 @@ def terminate_verified(
     *,
     sig: int = signal.SIGTERM,
     kill_pg: bool = False,
-    proc_root: Path = Path("/proc"),
+    run_fn: RunFn = subprocess.run,
     kill_fn: Callable[[int, int], None] = os.kill,
     killpg_fn: Callable[[int, int], None] = os.killpg,
 ) -> bool:
-    """Verify process cmdline before sending a signal to prevent killing a reused PID."""
-    if not is_matching_process(pid, required_tokens, proc_root=proc_root):
+    """Verify the process command line before sending a signal to prevent killing a reused PID."""
+    if not is_matching_process(pid, required_tokens, run_fn=run_fn):
         return False
     try:
         if kill_pg:
@@ -71,53 +88,52 @@ def terminate_verified(
     return True
 
 
-def parse_ss_port_holder(
-    ss_output: str,
+def parse_lsof_port_holder(
+    lsof_output: str,
     *,
     cmdline_fn: Callable[[int], list[str] | None] = read_cmdline,
 ) -> PortHolder | None:
-    """Parse `ss -ltnpH sport = :<port>` output into a PortHolder description."""
-    listen_lines = [
-        line.strip()
-        for line in ss_output.splitlines()
-        if line.strip().startswith("LISTEN")
-    ]
-    if not listen_lines:
+    """Parse `lsof -Fpc` field output (`p<pid>`, `c<command>`, `f<fd>` lines) into a PortHolder."""
+    pid: int | None = None
+    command: str | None = None
+    for line in lsof_output.splitlines():
+        if line.startswith("p") and pid is None:
+            try:
+                pid = int(line[1:])
+            except ValueError:
+                continue
+        elif line.startswith("c") and pid is not None and command is None:
+            command = line[1:]
+    if pid is None:
         return None
-    for line in listen_lines:
-        m = _SS_USER_RE.search(line)
-        if m:
-            proc_name, pid_str = m.group(1), m.group(2)
-            pid = int(pid_str)
-            argv = cmdline_fn(pid)
-            cmd_str = " ".join(argv) if argv else proc_name
-            return PortHolder(
-                pid=pid,
-                cmdline=cmd_str,
-                description=f"pid {pid} {cmd_str}",
-            )
-    # A LISTEN socket exists on this port, but ss hid users:(...) -> owned by another user.
-    return PortHolder(pid=None, cmdline=None, description="其他用户的进程")
+    argv = cmdline_fn(pid)
+    cmd_str = " ".join(argv) if argv else (command or "")
+    return PortHolder(pid=pid, cmdline=cmd_str, description=f"pid {pid} {cmd_str}".rstrip())
 
 
 def port_holder(
     port: int,
     *,
-    ss_bin: Path,
-    run_fn: Callable[..., Any] = subprocess.run,
+    lsof_bin: Path,
+    run_fn: RunFn = subprocess.run,
     cmdline_fn: Callable[[int], list[str] | None] = read_cmdline,
-) -> PortHolder | None:
-    """Inspect which process is listening on TCP `port` using `ss -ltnpH sport = :<port>`."""
+) -> PortHolder:
+    """Name the process listening on TCP `port`.
+
+    lsof lists only processes the current user may inspect; a bind conflict with no visible
+    holder therefore belongs to another user's process.
+    """
     try:
         proc = run_fn(
-            [str(ss_bin), "-ltnpH", f"sport = :{port}"],
+            [str(lsof_bin), "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpc"],
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
         )
-    except OSError:
-        return None
-    if getattr(proc, "returncode", 1) != 0:
-        return None
-    return parse_ss_port_holder(getattr(proc, "stdout", ""), cmdline_fn=cmdline_fn)
+    except OSError as exc:
+        return PortHolder(pid=None, cmdline=None, description=f"无法查询占用者（{lsof_bin} 无法运行：{exc}）")
+    holder = parse_lsof_port_holder(getattr(proc, "stdout", "") or "", cmdline_fn=cmdline_fn)
+    if holder is None:
+        return PortHolder(pid=None, cmdline=None, description="其他用户的进程")
+    return holder

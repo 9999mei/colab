@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Colab GPU 管理器</title>
+<!-- new page styles load before the inline sheet so its closing [hidden] rule still wins -->
+<link rel="stylesheet" href="/generate.css">
+<link rel="stylesheet" href="/catalog.css">
 <style>
   :root {
     --c-bg: #f6f8fa;
@@ -497,6 +500,13 @@
           </span>
           <span class="nav-badge num" data-slot="nav-badge-running" hidden></span>
         </button>
+        <button type="button" class="nav-item" role="tab" id="tab-btn-generate" data-action="select-tab" data-tab="generate" aria-controls="generate" aria-selected="false">
+          <span class="nav-item-label">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m3 17 5-5 4 4 3-3 6 6"/></svg>
+            生成
+          </span>
+          <span class="nav-badge num" data-slot="nav-badge-generate" hidden></span>
+        </button>
         <button type="button" class="nav-item" role="tab" id="tab-btn-presets" data-action="select-tab" data-tab="presets" aria-controls="presets" aria-selected="false">
           <span class="nav-item-label">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
@@ -723,6 +733,24 @@
       </div>
     </section>
 
+    <!-- ==================== 生成 TAB（双栏：模型 + 参数 | 结果 + 最近结果；generate.js） ==================== -->
+    <section class="view" id="generate" data-view="generate" role="tabpanel" aria-labelledby="tab-btn-generate" hidden>
+      <div class="page-pad">
+        <div class="page-head">
+          <div class="page-head-left">
+            <h1>生成</h1>
+            <span class="muted page-head-meta">用运行中的图像 / 视频模型直接出图、出视频</span>
+          </div>
+        </div>
+        <div data-slot="gen-notice"></div>
+        <div data-slot="gen-empty" hidden></div>
+        <div class="gen-split" data-slot="gen-split" hidden>
+          <div><div data-slot="gen-models"></div><div class="section-gap" data-slot="gen-params"></div></div>
+          <div class="gen-aside"><div data-slot="gen-result"></div><div class="section-gap" data-slot="gen-recent"></div></div>
+        </div>
+      </div>
+    </section>
+
     <!-- ==================== 2. 预设 TAB（6 列清单式表格） ==================== -->
     <section class="view" id="presets" data-view="presets" role="tabpanel" aria-labelledby="tab-btn-presets" hidden>
       <div class="page-pad">
@@ -875,7 +903,7 @@
                 <tbody data-slot="gw-base-urls"></tbody>
               </table>
             </div>
-            <p class="note">生图与视频接口 <code>/image/&lt;模型名&gt;/*</code>、<code>/video/&lt;模型名&gt;/*</code> 与 WebSocket <code>/image/&lt;模型名&gt;/ws</code>、<code>/video/&lt;模型名&gt;/ws</code> 仅面向带 API Key 的客户端（请求头带 <code>Authorization: Bearer &lt;Key&gt;</code> 或 <code>x-api-key: &lt;Key&gt;</code>），不提供浏览器直开页面。</p>
+            <p class="note">生图与视频接口 <code>/image/&lt;模型名&gt;/*</code>、<code>/video/&lt;模型名&gt;/*</code> 与 WebSocket <code>/image/&lt;模型名&gt;/ws</code>、<code>/video/&lt;模型名&gt;/ws</code> 面向带 API Key 的客户端（请求头带 <code>Authorization: Bearer &lt;Key&gt;</code> 或 <code>x-api-key: &lt;Key&gt;</code>）。要用原生 ComfyUI 界面，在本机管理页「生成」页选中模型后点「打开 ComfyUI」：只在这台电脑上打开、不需要 Key；局域网设备不能通过网关地址打开该界面。</p>
           </div>
         </div>
 
@@ -904,11 +932,20 @@
       <div class="page-pad">
         <div class="page-head">
           <h1>模型目录</h1>
-          <span class="muted page-head-meta">加模型：编辑 <code data-slot="catalog-path">models.json</code> 后点 <button type="button" class="btn btn-sm" data-action="reload-catalog">重新读取</button></span>
+          <div class="head-actions">
+            <button type="button" class="btn btn-sm" data-action="reload-catalog" title="手动改过 models.json 后用">重新读取</button>
+            <button type="button" class="btn btn-primary" data-slot="catalog-new">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+              新增模型
+            </button>
+          </div>
         </div>
 
         <div class="field" data-slot="catalog-error-box" hidden>
-          <p class="fail-line" data-slot="catalog-error-text"></p>
+          <div class="fail-line">
+            <span data-slot="catalog-error-text"></span>
+            <div data-slot="catalog-error-reasons"></div>
+          </div>
           <p class="note">在改好之前：不能新建、编辑或部署预设；运行中的机器和网关路由不受影响。下面是上一次读取成功的目录。</p>
         </div>
 
@@ -926,7 +963,8 @@
         </div>
 
         <div class="panel section-gap">
-          <div class="panel-head"><h2>模型</h2></div>
+          <div class="panel-head"><h2>模型</h2><span class="muted">保存时由后端校验并写入 <code data-slot="catalog-path">models.json</code></span></div>
+          <p class="fail-line" data-slot="catalog-action-error" role="alert" hidden></p>
           <div class="empty-box" data-slot="catalog-loading">
             <p class="muted">正在读取模型目录…</p>
           </div>
@@ -935,7 +973,7 @@
           </div>
           <div class="tbl-wrap" data-slot="catalog-table-wrap" hidden>
             <table class="tbl">
-              <thead><tr><th>模型</th><th>引擎</th><th>API 模型名</th><th class="col-num">显存</th><th class="col-num">磁盘</th></tr></thead>
+              <thead><tr><th>模型</th><th>引擎</th><th>API 模型名</th><th class="col-num">显存</th><th class="col-num">磁盘</th><th>使用情况</th><th class="col-act">操作</th></tr></thead>
               <tbody data-slot="catalog-models"></tbody>
             </table>
           </div>
@@ -1007,6 +1045,20 @@
       </div>
     </div>
   </form>
+</div>
+
+<!-- ==================== 模型目录弹窗（详情 / 新增 / 编辑；catalog_edit.js） ==================== -->
+<div class="modal-backdrop" id="catalog-modal" data-slot="catalog-modal" role="dialog" aria-modal="true" aria-labelledby="cm-title" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <h2 id="cm-title" data-slot="cm-title">—</h2>
+      <button type="button" class="btn btn-ghost btn-sm" data-slot="cm-close" aria-label="关闭弹窗">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="modal-body" data-slot="cm-body"></div>
+    <div class="modal-foot" data-slot="cm-foot"></div>
+  </div>
 </div>
 
 <!-- ==================== 可复用 DOM 模板 ==================== -->
@@ -1267,20 +1319,17 @@
   </tr>
 </template>
 
-<template id="tpl-catalog-group">
-  <tr><td colspan="5" class="group-title" data-slot="cg-group-title"></td></tr>
-</template>
-
-<template id="tpl-catalog-model">
-  <tr>
-    <td><strong data-slot="cm-name"></strong> <span class="muted" data-slot="cm-note" hidden></span></td>
-    <td data-slot="cm-engine"></td>
-    <td><code data-slot="cm-served"></code></td>
-    <td class="col-num num" data-slot="cm-vram"></td>
-    <td class="col-num num" data-slot="cm-disk"></td>
-  </tr>
-</template>
-
+<script src="/ui/dom.js" defer></script>
+<script src="/ui/catalog_common.js" defer></script>
+<script src="/ui/catalog_cells.js" defer></script>
+<script src="/ui/catalog_detail.js" defer></script>
+<script src="/ui/catalog_form.js" defer></script>
+<script src="/ui/schema_form.js" defer></script>
+<script src="/ui/gen_models.js" defer></script>
+<script src="/ui/gen_result.js" defer></script>
+<script src="/api.js" defer></script>
+<script src="/generate.js" defer></script>
+<script src="/catalog_edit.js" defer></script>
 <script src="/app.js" defer></script>
 </body>
 </html>

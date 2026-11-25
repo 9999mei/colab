@@ -152,6 +152,12 @@ class ErrorCode(StrEnum):
     internal = "internal"
     upstream = "upstream"
     vm_unreachable = "vm_unreachable"
+    catalog_changed = "catalog_changed"
+    catalog_unavailable = "catalog_unavailable"
+    model_in_use = "model_in_use"
+    catalog_invalid = "catalog_invalid"
+    not_offered = "not_offered"
+    upstream_rejected = "upstream_rejected"
 
 
 ERROR_STATUS: dict[ErrorCode, int] = {
@@ -171,6 +177,12 @@ ERROR_STATUS: dict[ErrorCode, int] = {
     ErrorCode.internal: 500,
     ErrorCode.upstream: 502,
     ErrorCode.vm_unreachable: 503,
+    ErrorCode.catalog_changed: 409,
+    ErrorCode.catalog_unavailable: 409,
+    ErrorCode.model_in_use: 409,
+    ErrorCode.catalog_invalid: 422,
+    ErrorCode.not_offered: 409,
+    ErrorCode.upstream_rejected: 422,
 }
 
 ROUTE_PREFIX: dict[ModelKind, str] = {
@@ -375,10 +387,35 @@ class FitView(ContractModel):
     machines: list[MachineFitView] = Field(default_factory=list)
 
 
-class CatalogErrorView(ContractModel):
+class CatalogReasonView(ContractModel):
+    """One problem found in the catalog or in a draft; a weight row's problem carries its file_index."""
+
     message: str
-    line: int | None = None
     entry: str | None = None
+    line: int | None = None
+    file_index: int | None = None
+    retryable: bool = False
+
+
+class CatalogErrorView(ContractModel):
+    reasons: list[CatalogReasonView]
+
+
+class ActionView(ContractModel):
+    allowed: bool
+    reason: str | None = None
+
+
+class PresetRefView(ContractModel):
+    id: str
+    name: str
+
+
+class CatalogUsageView(ContractModel):
+    """Who uses a model: machines that have not ended (labels as the gateway tab shows them), presets."""
+
+    machines: list[str] = Field(default_factory=list)
+    presets: list[PresetRefView] = Field(default_factory=list)
 
 
 class GpuView(ContractModel):
@@ -398,14 +435,143 @@ class CatalogModelView(ContractModel):
     vram_gib: float
     disk_gib: float
     note: str | None = None
+    usage: CatalogUsageView
+    edit: ActionView
+    delete: ActionView
 
 
 class CatalogView(ContractModel):
     path: str
+    fingerprint: str | None = None
     error: CatalogErrorView | None = None
     gpus: list[GpuView] = Field(default_factory=list)
     models: list[CatalogModelView] = Field(default_factory=list)
     max_machines_per_account: int = 1
+
+
+# ---------------------------------------------------------------- catalog editing (mapping §4.0, §4.2)
+
+
+class RuntimeView(ContractModel):
+    name: str
+    repo: str
+    ref: str
+    python: str
+    torch_index: str
+    torch_packages: list[str]
+    extra_packages: list[str]
+    used_by: list[str]
+
+
+class WorkflowOptionView(ContractModel):
+    name: str
+    entry_class: str | None = None
+
+
+class CatalogOptionsView(ContractModel):
+    runtimes: list[RuntimeView]
+    custom_nodes: list[str]
+    workflows: list[WorkflowOptionView]
+    target_folders: list[str]
+
+
+class FileResolutionView(ContractModel):
+    """A weight row that is resolved; a row absent from `files` has no resolution (see reasons)."""
+
+    index: int
+    revision: str
+    bytes: int
+    sha256: str
+    target: str
+
+
+class RevisionView(ContractModel):
+    revision: str
+
+
+class ConversionView(ContractModel):
+    source: str
+    target: str
+    bytes: int
+    sha256: str
+    remove_source: bool
+
+
+# Drafts: every field may be missing or null; an empty required field is a reason at check/save.
+class CatalogFileDraft(ContractModel):
+    role: str | None = None
+    repo: str | None = None
+    path: str | None = None
+    folder: str | None = None
+    revision: str | None = None
+
+
+class VllmDraft(ContractModel):
+    repo: str | None = None
+    revision: str | None = None
+    max_model_len: int | None = None
+    env: dict[str, str] | None = None
+    extra_args: list[str] | None = None
+
+
+class ComfySmokeDraft(ContractModel):
+    timeout_s: int | float | None = None
+    graph: dict[str, Any] | None = None
+
+
+class ComfyDraft(ContractModel):
+    runtime: str | None = None
+    max_run_minutes: int | float | None = None
+    max_upload_mb: int | None = None
+    files: list[CatalogFileDraft] | None = None
+    custom_nodes: list[str] | None = None
+    workflows: list[str] | None = None
+    smoke: ComfySmokeDraft | None = None
+
+
+class CatalogEntryDraft(ContractModel):
+    id: str | None = None
+    name: str | None = None
+    kind: str | None = None
+    engine: str | None = None
+    served_name: str | None = None
+    vram_gib: int | float | None = None
+    disk_gib: int | float | None = None
+    note: str | None = None
+    deploy_deadline_minutes: int | float | None = None
+    vllm: VllmDraft | None = None
+    comfyui: ComfyDraft | None = None
+
+
+class CatalogCheckRequest(ContractModel):
+    draft: dict[str, Any]
+    editing_id: str | None = None
+
+
+class CatalogSaveRequest(ContractModel):
+    draft: dict[str, Any]
+    fingerprint: str
+
+
+class CatalogDeleteRequest(ContractModel):
+    fingerprint: str
+
+
+class CatalogCheckView(ContractModel):
+    ok: bool
+    reasons: list[CatalogReasonView]
+    files: list[FileResolutionView]
+    vllm_revision: RevisionView | None = None
+    total_bytes: int
+    fingerprint: str | None = None
+
+
+class CatalogModelDetailView(ContractModel):
+    id: str
+    draft: CatalogEntryDraft
+    files: list[FileResolutionView]
+    convert: list[ConversionView]
+    locked_file_indexes: list[int]
 
 
 class AccountGpuView(ContractModel):
@@ -444,11 +610,6 @@ class PresetDeployActionView(ContractModel):
     starts: list[int] = Field(default_factory=list)
 
 
-class PresetEditActionView(ContractModel):
-    allowed: bool
-    reason: str | None = None
-
-
 class PresetView(ContractModel):
     id: str
     name: str
@@ -457,7 +618,7 @@ class PresetView(ContractModel):
     machines: list[PresetMachineView]
     fit: FitView
     deploy: PresetDeployActionView
-    edit: PresetEditActionView
+    edit: ActionView
 
 
 class MachineAlertView(ContractModel):
@@ -478,6 +639,15 @@ class StepView(ContractModel):
     progress: str | None = None
 
 
+class ComfyUiView(ContractModel):
+    """The native ComfyUI interface of one instance: `port` whenever its listener is open, `allowed`
+    only while it forwards, `reason` (non-empty) whenever it is not allowed."""
+
+    port: int | None = None
+    allowed: bool
+    reason: str | None = None
+
+
 class InstanceView(ContractModel):
     entry_id: str
     name: str
@@ -488,6 +658,11 @@ class InstanceView(ContractModel):
     error: str | None = None
     compute_backend: str | None = None
     images_done: int | None = None
+    running: int | None = None
+    pending: int | None = None
+    # generate and comfy_ui are null exactly for instances that are not ComfyUI instances (llm)
+    generate: ActionView | None = None
+    comfy_ui: ComfyUiView | None = None
 
 
 class ResourcesView(ContractModel):
@@ -527,6 +702,7 @@ class EndedView(ContractModel):
 
 class MachineView(ContractModel):
     id: str
+    label: str  # as the gateway tab shows the machine
     preset_id: str | None = None
     preset_name: str
     index: int
@@ -593,3 +769,80 @@ class StateView(ContractModel):
     gateway: GatewayView
     unmanaged: list[UnmanagedView] = Field(default_factory=list)
     todo: list[TodoView] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------- 生成 (mapping §4.0)
+
+ParamType = Literal["string", "int", "float", "bool", "enum", "media"]
+MediaKind = Literal["image", "video", "audio"]
+
+
+class ParamOptionView(ContractModel):
+    value: Any
+    label: str
+
+
+class ParamMediaView(ContractModel):
+    kind: MediaKind
+    max: int
+
+
+class ParamView(ContractModel):
+    """One input of a workflow's entry node, as the instance itself defines it."""
+
+    name: str
+    label: str
+    type: ParamType
+    default: Any
+    min: int | float | None = None
+    max: int | float | None = None
+    step: int | float | None = None
+    multiline: bool = False
+    tooltip: str | None = None
+    advanced: bool = False
+    options: list[ParamOptionView] | None = None
+    media: ParamMediaView | None = None
+
+
+class WorkflowSchemaView(ContractModel):
+    workflow: str
+    entry_node: str
+    entry_class: str
+    params: list[ParamView]
+    stages: list[str]
+    node_stages: dict[str, int]
+    max_upload_bytes: int | None = None
+
+
+class GenerateSubmitRequest(ContractModel):
+    client_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    params: dict[str, Any]
+
+
+class GenerateSubmitView(ContractModel):
+    prompt_id: str
+    number: int
+
+
+JobStatusName = Literal["pending", "in_progress", "completed", "failed", "cancelled"]
+JobMediaKind = Literal["image", "video", "audio", "other"]
+
+
+class GenerateMediaView(ContractModel):
+    url: str  # the ready manager media address of the job's output
+    kind: JobMediaKind
+
+
+class GenerateJobView(ContractModel):
+    id: str
+    status: JobStatusName
+    ahead: int | None = None
+    create_time: float | None = None  # Unix timestamp (seconds)
+    start_time: float | None = None  # Unix timestamp (seconds)
+    end_time: float | None = None  # Unix timestamp (seconds)
+    error: str | None = None
+    media: GenerateMediaView | None = None
+
+
+class GenerateJobsView(ContractModel):
+    jobs: list[GenerateJobView]

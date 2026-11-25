@@ -1,7 +1,7 @@
 """Runtime audit-hook isolation guard for unit tests.
 
 Prevents unit tests from touching real user state/config/SSH directories,
-binding/connecting to real manager/gateway ports, or spawning real colab/ssh/notify-send.
+binding/connecting to real manager/gateway ports, or spawning real colab/ssh/notify-send/osascript.
 """
 
 from __future__ import annotations
@@ -22,7 +22,9 @@ FORBIDDEN_HOME_RELPATHS: tuple[str, ...] = (
     ".cache/qwen38",
 )
 
-FORBIDDEN_BINARIES: frozenset[str] = frozenset({"colab", "ssh", "notify-send"})
+# Only binaries Python itself starts are visible to this hook (subprocess/os.exec audit events);
+# tools started by a bash child (uv, curl, ssh-keygen in qwen.sh) are kept out by tests/fixtures/shell_env.py.
+FORBIDDEN_BINARIES: frozenset[str] = frozenset({"colab", "ssh", "notify-send", "osascript"})
 
 _PATH_EVENTS_ARG0: frozenset[str] = frozenset(
     {

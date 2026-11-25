@@ -1,0 +1,45 @@
+{
+  "ok": false,
+  "reasons": [
+    {
+      "message": "条目 new-image 的第 1 个权重文件无法解析：HTTP 429 Too Many Requests（HuggingFace 限流，稍后重试）",
+      "entry": "new-image",
+      "line": null,
+      "file_index": 0,
+      "retryable": true
+    },
+    {
+      "message": "条目 new-image 的第 3 个权重文件缺少 repo、path",
+      "entry": "new-image",
+      "line": null,
+      "file_index": 2,
+      "retryable": false
+    },
+    {
+      "message": "条目 new-image 缺少 name",
+      "entry": "new-image",
+      "line": 947,
+      "file_index": null,
+      "retryable": false
+    },
+    {
+      "message": "条目 new-image 的 smoke.graph 节点 'u' 引用了未声明的 unet_name='new_image_bf16.safetensors'（未命中 files[]/convert[] 目标）",
+      "entry": "new-image",
+      "line": 947,
+      "file_index": null,
+      "retryable": false
+    }
+  ],
+  "files": [
+    {
+      "index": 1,
+      "revision": "ffffffffffffffffffffffffffffffffffffffff",
+      "bytes": 2000000039,
+      "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "target": "vae/qwen_image_2.1_vae_bf16.safetensors"
+    }
+  ],
+  "vllm_revision": null,
+  "total_bytes": 2000000039,
+  "fingerprint": "6bfa29817e73c2a0482805b3a77c4746921482ad7c2a1a4e6b937bbd41afcf23"
+}

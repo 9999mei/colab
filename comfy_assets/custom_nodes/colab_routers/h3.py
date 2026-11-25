@@ -1,23 +1,25 @@
-"""MiniMax H3 auto router: decide the task from the request, load its media, plan the sampling.
+"""MiniMax H3 router logic: decide the task from the request, plan canvas, frames, and sampling.
 
 Pure Python standard library at top level so unit tests and workflow generation run without
-heavy GPU/media dependencies. Heavy libraries (`av`, `numpy`, `torch`, `PIL`, `kornia`) are
-imported lazily inside media-loading functions when executed inside ComfyUI.
+heavy GPU/media dependencies; media loading lives in `media.py` and runs only inside ComfyUI.
 """
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import ipaddress
-import json
 import math
 import os
 import re
-import socket
-import urllib.parse
-import urllib.request
 from typing import Any, Callable
+
+from .canvas import parse_aspect, round_to_grid
+from .media import (
+    MediaResolver,
+    RouterError,
+    load_audio,
+    load_image,
+    load_video_frames,
+    split_specs,
+)
 
 FPS = 24
 CANVAS_MULTIPLE = 32
@@ -30,19 +32,23 @@ MIN_FRAMES, MAX_FRAMES = 124, 362  # trained range, ~5s .. ~15s on the 17k+5 gri
 DEFAULT_FRAMES = 124
 DECODE_MAX_LONG, DECODE_MAX_SHORT = 1344, 768
 MAX_IMAGES, MAX_REF_VIDEOS, MAX_REF_AUDIOS = 9, 3, 3
-MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+MAX_AUDIO_SECONDS = MAX_FRAMES / FPS
 
 MODES = ("auto", "t2v", "i2v", "flf2v", "r2v")
 CONTROL_TYPES = ("depth", "gray", "canny", "raw")
-ASPECTS = {
-    "auto": None,
-    "16:9": 16 / 9,
-    "9:16": 9 / 16,
-    "1:1": 1.0,
-    "4:3": 4 / 3,
-    "3:4": 3 / 4,
-    "21:9": 21 / 9,
-}
+ASPECT_NAMES = ("auto", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
+
+
+def _ratio(name: str) -> float:
+    w, h = parse_aspect(name)
+    return w / h
+
+
+ASPECTS: dict[str, float | None] = {n: None if n == "auto" else _ratio(n) for n in ASPECT_NAMES}
+# MiniMaxH3ReferenceToVideo.ref_image_size (comfy_extras/nodes_minimax_h3.py:284 at the pinned commit).
+REF_IMAGE_SIZES = ("match", "max")
+# MiniMaxH3FunControlNetApply.strength range (comfy_extras/nodes_minimax_h3.py:637).
+CONTROL_STRENGTH_MAX = 10.0
 
 # A prompt that talks about references means the images are references, not keyframes.
 REF_HINT = re.compile(
@@ -62,30 +68,7 @@ SAMPLING: dict[tuple[str, bool], tuple[int, float, float, str]] = {
 }
 
 
-class RouterError(ValueError):
-    """Raised on invalid H3 routing inputs or unsafe/unreadable media specs."""
-
-
 # ---------------------------------------------------------------- decision
-
-def split_specs(text: str | None) -> list[str]:
-    """Media list field -> list of specs: a JSON array, or one spec per line.
-
-    No comma splitting: CDN URLs (w_500,h_300) and uploaded file names can contain commas.
-    """
-    raw = (text or "").strip()
-    if not raw:
-        return []
-    if raw.startswith("["):
-        try:
-            items = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise RouterError(f"media list is not valid JSON: {exc}") from exc
-        if not isinstance(items, list):
-            raise RouterError("media list JSON must be an array")
-        return [str(x).strip() for x in items if str(x).strip()]
-    return [p.strip() for p in raw.splitlines() if p.strip()]
-
 
 def decide_mode(
     mode: str, prompt: str, n_images: int, n_ref_videos: int, n_ref_audios: int
@@ -124,7 +107,7 @@ def sampling_plan(
 
 
 def _round_to_grid(x: float) -> int:
-    return max(CANVAS_MULTIPLE, int(round(x / CANVAS_MULTIPLE)) * CANVAS_MULTIPLE)
+    return round_to_grid(x, CANVAS_MULTIPLE)
 
 
 def canvas_size(ratio: float, megapixels: float = 1.0) -> tuple[int, int]:
@@ -190,205 +173,15 @@ def frame_count(seconds: float, control_frames: int = 0) -> int:
     return DEFAULT_FRAMES
 
 
-# ---------------------------------------------------------------- media resolution
-
-def _check_public_host(host: str | None) -> None:
-    if not host:
-        raise RouterError("URL is missing a hostname")
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except socket.gaierror as exc:
-        raise RouterError(f"cannot resolve {host}: {exc}") from exc
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if not ip.is_global:
-            raise RouterError(
-                f"refusing to fetch {host}: resolves to non-public address {ip}"
-            )
+# ---------------------------------------------------------------- video media (lazy heavy deps)
 
 
-class _SafeRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        parsed = urllib.parse.urlparse(newurl)
-        if parsed.scheme not in ("http", "https"):
-            raise RouterError(f"redirect to unsupported scheme: {newurl}")
-        _check_public_host(parsed.hostname)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+def _load_video_frames(path: str, max_frames: int = MAX_FRAMES) -> Any:
+    """Frames at 24 fps, downscaled to fit H3's decode canvas."""
+    return load_video_frames(
+        path, fps=FPS, max_frames=max_frames, max_long=DECODE_MAX_LONG, max_short=DECODE_MAX_SHORT
+    )
 
-
-class MediaResolver:
-    """Turn a media spec into a local file path.
-
-    Specs: a file name relative to the ComfyUI input directory (what /upload/image returns,
-    optionally with a subfolder), an http(s) URL, or a data: URI. Paths cannot leave input_dir;
-    URLs must resolve to public addresses (no metadata server, no localhost).
-    """
-
-    def __init__(self, input_dir: str | os.PathLike[str], allow_urls: bool = True) -> None:
-        self.input_dir = os.path.realpath(os.fspath(input_dir))
-        self.cache_dir = os.path.join(self.input_dir, "h3_cache")
-        self.allow_urls = allow_urls
-
-    def resolve(self, spec: str) -> str:
-        if spec.startswith("data:"):
-            return self._from_data_uri(spec)
-        if spec.startswith(("http://", "https://")):
-            return self._from_url(spec)
-        path = os.path.realpath(os.path.join(self.input_dir, spec))
-        if os.path.commonpath([path, self.input_dir]) != self.input_dir:
-            raise RouterError(f"path escapes the input directory: {spec}")
-        if not os.path.isfile(path):
-            raise RouterError(
-                f"input file not found: {spec} (upload it with /upload/image first)"
-            )
-        return path
-
-    def _cache_path(self, key: str, ext: str) -> str:
-        os.makedirs(self.cache_dir, exist_ok=True)
-        return os.path.join(
-            self.cache_dir, hashlib.sha256(key.encode()).hexdigest()[:32] + ext
-        )
-
-    def _from_data_uri(self, spec: str) -> str:
-        header, _, payload = spec.partition(",")
-        if ";base64" not in header:
-            raise RouterError("only base64 data: URIs are supported")
-        mime = header[5:].split(";")[0]
-        ext = "." + mime.split("/")[-1] if "/" in mime else ".bin"
-        key = spec[:64] + str(len(spec)) + hashlib.sha256(payload.encode()).hexdigest()
-        path = self._cache_path(key, ext)
-        if not os.path.isfile(path):
-            data = base64.b64decode(payload)
-            part = path + ".part"
-            with open(part, "wb") as fp:
-                fp.write(data)
-            os.replace(part, path)
-        return path
-
-    def _from_url(self, url: str) -> str:
-        if not self.allow_urls:
-            raise RouterError("URL inputs are disabled (H3_ROUTER_ALLOW_URLS=0)")
-        parsed = urllib.parse.urlparse(url)
-        _check_public_host(parsed.hostname)
-        ext = os.path.splitext(parsed.path)[1][:8] or ".bin"
-        path = self._cache_path(url, ext)
-        if os.path.isfile(path):
-            return path
-        opener = urllib.request.build_opener(_SafeRedirect())
-        req = urllib.request.Request(url, headers={"User-Agent": "h3-router/1.0"})
-        size = 0
-        part = path + ".part"
-        with opener.open(req, timeout=60) as resp, open(part, "wb") as fp:
-            while True:
-                chunk = resp.read(1 << 20)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > MAX_DOWNLOAD_BYTES:
-                    fp.close()
-                    os.remove(part)
-                    raise RouterError(
-                        f"download larger than {MAX_DOWNLOAD_BYTES >> 20} MB: {url}"
-                    )
-                fp.write(chunk)
-        os.replace(part, path)
-        return path
-
-
-# ---------------------------------------------------------------- media loading (lazy heavy deps)
-
-def load_image(path: str) -> Any:
-    import numpy as np
-    import torch
-    from PIL import Image, ImageOps
-
-    with Image.open(path) as img:
-        img = ImageOps.exif_transpose(img)
-        img = img.convert("RGB")
-        arr = np.asarray(img, dtype=np.float32) / 255.0
-    return torch.from_numpy(arr.copy())[None]
-
-
-def load_audio(path: str, max_seconds: float = MAX_FRAMES / FPS) -> dict[str, Any] | None:
-    """-> ComfyUI AUDIO dict, stereo, at most max_seconds long; None when file has no audio.
-
-    Stereo because the H3 audio VAE and DiT reserve two channel rows per reference audio.
-    """
-    import av
-    import numpy as np
-    import torch
-
-    with av.open(path) as container:
-        if not container.streams.audio:
-            return None
-        stream = container.streams.audio[0]
-        sample_rate = stream.codec_context.sample_rate or 48000
-        limit = int(max_seconds * sample_rate)
-        resampler = av.AudioResampler(format="fltp", layout="stereo", rate=sample_rate)
-        chunks, total = [], 0
-        for frame in container.decode(stream):
-            for out in resampler.resample(frame):
-                chunks.append(out.to_ndarray())
-                total += chunks[-1].shape[1]
-            if total >= limit:
-                break
-        else:
-            for out in resampler.resample(None):
-                chunks.append(out.to_ndarray())
-        if not chunks:
-            return None
-        wav = torch.from_numpy(np.concatenate(chunks, axis=1)[:, :limit].astype(np.float32))
-    return {"waveform": wav[None], "sample_rate": sample_rate}
-
-
-def _decode_size(width: int, height: int) -> tuple[int, int]:
-    long_side, short_side = max(width, height), min(width, height)
-    scale = min(1.0, DECODE_MAX_LONG / long_side, DECODE_MAX_SHORT / short_side)
-    return max(2, int(width * scale) // 2 * 2), max(2, int(height * scale) // 2 * 2)
-
-
-def load_video_frames(path: str, max_frames: int = MAX_FRAMES) -> Any:
-    """Decode at 24 fps (sample-and-hold), downscaled to fit H3's canvas, at most max_frames."""
-    import av
-    import numpy as np
-    import torch
-
-    frames = []
-    with av.open(path) as container:
-        if not container.streams.video:
-            raise RouterError(f"no video stream in {os.path.basename(path)}")
-        stream = container.streams.video[0]
-        stream.thread_type = "AUTO"
-        rate = float(stream.average_rate or FPS)
-        size = None
-        t0 = None
-        held = None
-        last_t = 0.0
-        k = 0  # next output frame index, at time k / FPS
-        for i, frame in enumerate(container.decode(stream)):
-            t = frame.time if frame.time is not None else i / rate
-            if t0 is None:
-                t0 = t
-            t -= t0
-            while held is not None and k / FPS < t - 1e-6 and len(frames) < max_frames:
-                frames.append(held)
-                k += 1
-            if len(frames) >= max_frames:
-                break
-            if size is None:
-                size = _decode_size(frame.width, frame.height)
-            arr = frame.to_ndarray(format="rgb24", width=size[0], height=size[1])
-            rot = int(round(frame.rotation // 90)) % 4 if getattr(frame, "rotation", 0) else 0
-            held = np.rot90(arr, k=rot, axes=(0, 1)) if rot else arr
-            last_t = t
-        if held is not None:
-            end = last_t + 1.0 / rate
-            while k / FPS < end - 1e-6 and len(frames) < max_frames:
-                frames.append(held)
-                k += 1
-    if not frames:
-        raise RouterError(f"could not decode any frame from {os.path.basename(path)}")
-    return torch.from_numpy(np.stack(frames).astype(np.float32) / 255.0)
 
 
 def canny_edges(frames: Any, low: float = 0.4, high: float = 0.8, chunk: int = 16) -> Any:
@@ -432,7 +225,7 @@ def route(
 ) -> dict[str, Any]:
     """req: dict of node widget values -> dict of everything the unified H3 graph needs."""
     _load_image = image_loader or load_image
-    _load_video = video_loader or load_video_frames
+    _load_video = video_loader or _load_video_frames
     _load_audio = audio_loader or load_audio
     _to_gray = gray_fn or to_gray
     _canny = canny_fn or canny_edges
@@ -440,7 +233,9 @@ def route(
     image_specs = split_specs(req["images"])
     video_specs = split_specs(req["ref_videos"])
     audio_specs = split_specs(req["ref_audios"])
-    control_spec = (req["control_video"] or "").strip()
+    control_specs = split_specs(req["control_video"])  # a media list like the others, at most one
+    if len(control_specs) > 1:
+        raise RouterError("at most 1 control video")
     if len(image_specs) > MAX_IMAGES:
         raise RouterError(f"at most {MAX_IMAGES} images")
     if len(video_specs) > MAX_REF_VIDEOS or len(audio_specs) > MAX_REF_AUDIOS:
@@ -469,8 +264,16 @@ def route(
         raise RouterError(
             f"unknown control_type {control_type!r}, expected one of {CONTROL_TYPES}"
         )
-    if control_spec:
-        out["control_video"] = _load_video(resolver.resolve(control_spec))
+    ref_image_size = req["ref_image_size"]
+    if ref_image_size not in REF_IMAGE_SIZES:
+        raise RouterError(
+            f"unknown ref_image_size {ref_image_size!r}, expected one of {REF_IMAGE_SIZES}"
+        )
+    control_strength = float(req["control_strength"])
+    if not 0.0 <= control_strength <= CONTROL_STRENGTH_MAX:
+        raise RouterError(f"control_strength must be between 0 and {CONTROL_STRENGTH_MAX}")
+    if control_specs:
+        out["control_video"] = _load_video(resolver.resolve(control_specs[0]))
     control_n = out["control_video"].shape[0] if out["control_video"] is not None else 0
     length = frame_count(req["seconds"], control_n)
     if control_n > length:
@@ -503,7 +306,9 @@ def route(
             out["ref_video_audios"].append(
                 _load_audio(path, max_seconds=frames.shape[0] / FPS)
             )
-        out["ref_audios"] = [_load_audio(resolver.resolve(s)) for s in audio_specs]
+        out["ref_audios"] = [
+            _load_audio(resolver.resolve(s), max_seconds=MAX_AUDIO_SECONDS) for s in audio_specs
+        ]
         if any(a is None for a in out["ref_audios"]):
             raise RouterError("a reference audio file has no audio stream")
 
@@ -535,6 +340,8 @@ def route(
         "mode": mode,
         "branch": branch,
         "control": control_type if use_control else None,
+        "control_strength": control_strength if use_control else None,
+        "ref_image_size": ref_image_size if branch == "ref2va" else None,
         "width": width,
         "height": height,
         "length": length,
@@ -572,6 +379,8 @@ def route(
             "up_width": up_width,
             "up_height": up_height,
             "lora_strength": lora,
+            "ref_image_size": ref_image_size,
+            "control_strength": control_strength,
             "prompt": req["prompt"],
             "filename_prefix": (
                 f"H3/{mode}{'_ctrl' if use_control else ''}{'_up' if use_upscale else ''}"

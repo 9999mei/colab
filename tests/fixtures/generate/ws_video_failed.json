@@ -1,0 +1,68 @@
+{
+  "frames": [
+    {
+      "type": "status",
+      "data": {
+        "status": {
+          "exec_info": {
+            "queue_remaining": 1
+          }
+        },
+        "sid": "fixture-tab"
+      }
+    },
+    {
+      "type": "execution_start",
+      "data": {
+        "prompt_id": "6a1f0c2e-fixture",
+        "timestamp": 1795420797000
+      }
+    },
+    {
+      "type": "executing",
+      "data": {
+        "node": "router",
+        "display_node": "router",
+        "prompt_id": "6a1f0c2e-fixture"
+      }
+    },
+    {
+      "type": "progress",
+      "data": {
+        "value": 1,
+        "max": 2,
+        "prompt_id": "6a1f0c2e-fixture",
+        "node": "router"
+      }
+    },
+    {
+      "type": "execution_error",
+      "data": {
+        "prompt_id": "6a1f0c2e-fixture",
+        "node_id": "router",
+        "node_type": "H3AutoRouter",
+        "executed": [],
+        "exception_message": "CUDA out of memory. Tried to allocate 3.50 GiB",
+        "exception_type": "torch.OutOfMemoryError",
+        "traceback": [],
+        "timestamp": 1795420799000
+      }
+    },
+    {
+      "type": "executing",
+      "data": {
+        "node": null,
+        "prompt_id": "6a1f0c2e-fixture"
+      }
+    }
+  ],
+  "job_status": [
+    "pending",
+    "in_progress",
+    "in_progress",
+    "in_progress",
+    "failed",
+    "failed"
+  ],
+  "prompt": "显存不足演示"
+}

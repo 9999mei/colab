@@ -1,0 +1,43 @@
+/* 模型目录：列表单元格、详情、新增 / 编辑表单、后端校验框（UI 样板：design/ui-v3-a-modal.html）。
+ * 只用 index.html :root 里的主题变量；页面通用的按钮、表格、弹窗、fit-box 等沿用 index.html。 */
+
+.head-actions { display: inline-flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.sec-title { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; }
+.kv-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--sp-1) var(--sp-4); margin: 0; font-size: var(--fs-sm); }
+.kv-grid dt { color: var(--c-muted); }
+.kv-grid dd { margin: 0; overflow-wrap: anywhere; }
+.wrap-code { overflow-wrap: anywhere; word-break: break-all; }
+.code-nowrap { white-space: nowrap; }
+.foot-note { font-size: var(--fs-xs); color: var(--c-muted); }
+
+/* 列表：使用情况列、操作列原因、被引用时的行内删除确认 */
+.usage-cell { min-width: calc(var(--sp-6) * 4); }
+.confirm-row td { background: var(--c-warn-weak); }
+.confirm-box { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2) var(--sp-3); flex-wrap: wrap; font-size: var(--fs-sm); color: var(--c-warn-ink); }
+
+/* 表单：分节、权重文件行（锁定行 = 被格式转换用作源文件）、环境变量行 */
+.cm-form { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
+.cm-form .input:disabled, .cm-form .select:disabled, .cm-form textarea:disabled { background: var(--c-surface-2); color: var(--c-muted); cursor: not-allowed; }
+.form-sec { display: flex; flex-direction: column; gap: var(--sp-3); padding-top: var(--sp-4); border-top: 1px solid var(--c-border); }
+.form-sec:first-child { padding-top: 0; border-top: 0; }
+.file-list { display: flex; flex-direction: column; gap: var(--sp-2); }
+.file-row { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3); border: 1px solid var(--c-border); border-radius: var(--radius-sm); background: var(--c-surface); }
+.file-row.is-failed { border-color: var(--c-danger-border); background: var(--c-danger-surface); }
+.file-row.is-locked { background: var(--c-surface-2); }
+.file-row-head { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.file-row-head .input { flex: 1 1 calc(var(--sp-6) * 4); width: auto; min-width: 0; }
+.file-row-head .select { flex: 0 1 calc(var(--sp-6) * 6); width: auto; min-width: 0; }
+.file-meta { margin: 0; font-size: var(--fs-xs); color: var(--c-text-2); overflow-wrap: anywhere; }
+.env-list { display: flex; flex-direction: column; gap: var(--sp-2); }
+.env-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: var(--sp-2); align-items: center; }
+.term-pre.json-pre { margin-top: var(--sp-2); border-radius: var(--radius-sm); background: var(--c-surface-2); color: var(--c-text); }
+.tbl.modal-tbl th, .tbl.modal-tbl td { padding: var(--sp-2); }
+
+/* 后端校验框：沿用 index.html 的 .fit-box / .fit-reasons，只补长文件名换行 */
+.fit-reasons { overflow-wrap: anywhere; }
+
+@media (max-width: 640px) {
+  .confirm-box { position: sticky; left: 0; max-width: calc(100vw - var(--sp-6) - var(--sp-4)); }
+  .env-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .env-row .input:nth-child(2) { grid-column: 1 / 2; }
+}

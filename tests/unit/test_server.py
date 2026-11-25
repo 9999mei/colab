@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import http.server
 import io
 import json
 import os
 import socket
+import struct
+import sys
 import tempfile
 import threading
 import time
@@ -16,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from comfy_assets.custom_nodes.colab_routers import NODE_CLASS_MAPPINGS
 from manager import __main__ as cli_main
 from manager.accounts import AccountManager
 from manager.allocation import AllocationResult
@@ -26,10 +30,12 @@ from manager.config import Config
 from manager.contract import (
     AuthStatus,
     ErrorResponse,
+    InstanceState,
     LlmTestResult,
     MachinePhase,
     ModelKind,
     PresetDraft,
+    PresetMachineDraft,
     RouteState,
     StateView,
     TodoKind,
@@ -40,7 +46,7 @@ from manager.monitor import Monitor
 from manager.oauth import OAuthManager
 from manager.presets import PresetManager
 from manager.procs import PortHolder
-from manager.server import ManagerServer, ROUTES
+from manager.server import ManagerServer, ROUTES, STATIC_FILES
 from manager.ssh_link import SshLink
 from manager.store import JsonStore
 from manager.vm import VmStatus
@@ -58,8 +64,7 @@ def _make_config(base: Path, *, manager_port: int = 0, gateway_port: int = 0) ->
         cache_dir=base / "cache",
         colab_bin=Path("/usr/bin/false"),
         ssh_bin=Path("/usr/bin/ssh"),
-        ss_bin=Path("/usr/sbin/ss"),
-        notify_bin=None,
+        lsof_bin=Path("/usr/sbin/lsof"),
         manager_port=manager_port,
         gateway_port=gateway_port,
     )
@@ -146,7 +151,7 @@ def _build_app(
     gateway_port: int = 0,
 ) -> tuple[ManagerApp, ManagerServer, FakeRunner]:
     cfg = _make_config(base, manager_port=0, gateway_port=gateway_port)
-    cat_store = CatalogStore(cfg.catalog_path)
+    cat_store = CatalogStore(cfg.catalog_path, cfg.project_root)
     cat_store.reload()
     store = JsonStore(cfg.state_path)
     oauth = OAuthManager(
@@ -182,7 +187,7 @@ def _build_app(
         routes_fn=deploy.routes,
         catalog_store=cat_store,
         max_body=cfg.gateway_max_body,
-        ss_bin=cfg.ss_bin,
+        lsof_bin=cfg.lsof_bin,
     )
     monitor = Monitor(
         config=cfg,
@@ -298,13 +303,82 @@ class TestManagerServer(unittest.TestCase):
             finally:
                 srv.stop()
 
+    def test_idle_keep_alive_connection_reset_is_not_an_error(self) -> None:
+        """A browser resets a kept-alive connection it no longer needs; the server reports nothing for it."""
+        with tempfile.TemporaryDirectory() as td:
+            _, srv, _ = _build_app(Path(td))
+            srv.start()
+            httpd = srv._httpd
+            assert httpd is not None
+            errors: list[BaseException | None] = []
+            finished = threading.Event()
+            shutdown_request = httpd.shutdown_request
+
+            def finish(request: Any) -> None:
+                shutdown_request(request)
+                finished.set()
+
+            httpd.handle_error = lambda _request, _addr: errors.append(sys.exc_info()[1])  # type: ignore[method-assign]
+            httpd.shutdown_request = finish  # type: ignore[method-assign]
+            try:
+                port = srv.bound_port
+                sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+                sock.sendall(f"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+                reply = b""
+                while b"\r\n\r\n" not in reply:
+                    reply += sock.recv(4096)
+                head, body = reply.split(b"\r\n\r\n", 1)
+                length = int(next(line.split(b":")[1] for line in head.split(b"\r\n") if line.lower().startswith(b"content-length:")))
+                while len(body) < length:
+                    body += sock.recv(4096)
+                self.assertTrue(head.startswith(b"HTTP/1.1 200"), head)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # close with a reset
+                sock.close()
+                self.assertTrue(finished.wait(5), "the server never finished the connection")
+                self.assertEqual(errors, [])
+            finally:
+                srv.stop()
+
+    def test_registered_static_assets_served_with_type_and_missing_is_404(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            app, _, _ = _build_app(base / "app")
+            web_dir = base / "web"
+            for _path, (filename, _ctype) in STATIC_FILES.items():
+                target = web_dir / filename
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f"/* {filename} */", encoding="utf-8")
+            srv = ManagerServer(app, host="127.0.0.1", port=0, web_dir=web_dir)
+            srv.start()
+            try:
+                p = srv.bound_port
+                for path, (filename, ctype) in STATIC_FILES.items():
+                    conn = http.client.HTTPConnection("127.0.0.1", p, timeout=5)
+                    try:
+                        conn.request("GET", path, headers={"Host": f"127.0.0.1:{p}"})
+                        resp = conn.getresponse()
+                        body = resp.read()
+                        self.assertEqual(resp.status, 200, path)
+                        self.assertEqual(resp.getheader("Content-Type"), ctype, path)
+                        self.assertEqual(body, f"/* {filename} */".encode("utf-8"), path)
+                    finally:
+                        conn.close()
+                (web_dir / "ui" / "gen_result.js").unlink()
+                st, raw = self._req(p, "GET", "/ui/gen_result.js")
+                self.assertEqual(st, 404)
+                self.assertEqual(ErrorResponse.model_validate_json(raw).error.code, "not_found")
+                st_unknown, _ = self._req(p, "GET", "/ui/unlisted.js")
+                self.assertEqual(st_unknown, 404)
+            finally:
+                srv.stop()
+
     def test_all_api_routes_mounted_and_state_validates(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             app, srv, _ = _build_app(Path(td))
             srv.start()
             try:
                 p = srv.bound_port
-                self.assertEqual(len(ROUTES), 22)
+                self.assertEqual(len(ROUTES), 34)
 
                 # Static index.html + ping
                 st_idx, html = self._req(p, "GET", "/")
@@ -858,6 +932,183 @@ class TestManagerServer(unittest.TestCase):
                 app.gateway.stop()
                 if up is not None:
                     up.close()
+
+    def test_catalog_edit_routes_and_their_status_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, srv, _ = _build_app(Path(td))
+            srv.start()
+            try:
+                p = srv.bound_port
+                st, raw = self._req(p, "GET", "/api/catalog/options")
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(raw)["runtimes"][0]["name"], "comfyui-cu130")
+                st, raw = self._req(p, "GET", "/api/catalog/models/qwen3-8b-fp8")
+                self.assertEqual(st, 200)
+                detail = json.loads(raw)
+                self.assertEqual(set(detail), {"id", "draft", "files", "convert", "locked_file_indexes"})
+                st, _ = self._req(p, "GET", "/api/catalog/models/no-such-model")
+                self.assertEqual(st, 404)
+
+                st, raw = self._req(p, "POST", "/api/catalog/check", body={"draft": "not an object"})
+                self.assertEqual((st, json.loads(raw)["error"]["code"]), (400, "invalid_request"))
+                st, raw = self._req(p, "POST", "/api/catalog/check", body={"draft": {}, "editing_id": None})
+                check = json.loads(raw)
+                self.assertEqual(st, 200)  # an empty draft is reasons, not a 400
+                self.assertFalse(check["ok"])
+                self.assertEqual(check["fingerprint"], app.catalog_store.fingerprint)
+                st, raw = self._req(p, "POST", "/api/catalog/check", body={"draft": detail["draft"], "editing_id": "qwen3-8b-fp8"})
+                self.assertTrue(json.loads(raw)["ok"])
+
+                fp = check["fingerprint"]
+                st, raw = self._req(p, "PUT", "/api/catalog/models/qwen3-8b-fp8", body={"draft": detail["draft"], "fingerprint": fp})
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(raw)["fingerprint"], fp)  # unchanged entry: unchanged file
+                st, raw = self._req(p, "POST", "/api/catalog/models", body={"draft": {"id": "x"}, "fingerprint": fp})
+                err = json.loads(raw)["error"]
+                self.assertEqual((st, err["code"]), (422, "catalog_invalid"))
+                self.assertTrue(err["details"]["reasons"])
+                st, raw = self._req(p, "DELETE", "/api/catalog/models/qwen3-8b-fp8", body={"fingerprint": "0" * 64})
+                self.assertEqual((st, json.loads(raw)["error"]["code"]), (409, "catalog_changed"))
+                st, raw = self._req(p, "DELETE", "/api/catalog/models/qwen3-8b-fp8", body={"fingerprint": fp})
+                self.assertEqual(st, 200)
+                self.assertNotIn("qwen3-8b-fp8", [m["id"] for m in json.loads(raw)["models"]])
+            finally:
+                srv.stop()
+
+    def test_generate_routes_streams_and_their_header_rules(self) -> None:
+        seen: list[tuple[str, str, dict[str, str], bytes]] = []
+        router_info = {"input": NODE_CLASS_MAPPINGS["QwenImageRouter"].INPUT_TYPES()}
+
+        class _Instance(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_a: Any) -> None:
+                return
+
+            def _send(self, status: int, body: bytes, ctype: str = "application/json") -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                seen.append(("GET", self.path, dict(self.headers), b""))
+                if self.path == "/object_info/QwenImageRouter":
+                    self._send(200, json.dumps({"QwenImageRouter": router_info}).encode())
+                elif self.path.startswith("/api/jobs"):
+                    jobs = [{"id": "j1", "status": "completed", "preview_output": {"filename": "a b.png", "subfolder": "", "type": "output"}}]
+                    self._send(200, json.dumps({"jobs": jobs}).encode())
+                elif self.path.startswith("/view?"):
+                    self._send(200, b"PNGDATA", "image/png")
+                elif self.path.startswith("/ws?"):
+                    self.send_response(101)
+                    self.send_header("Upgrade", "websocket")
+                    self.send_header("Connection", "Upgrade")
+                    self.end_headers()
+                    self.wfile.flush()
+                    self.close_connection = True
+                else:
+                    self._send(404, b"{}")
+
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                seen.append(("POST", self.path, dict(self.headers), body))
+                if self.path == "/prompt":
+                    self._send(200, json.dumps({"prompt_id": "p-1", "number": 3}).encode())
+                elif self.path == "/upload/image":
+                    self._send(200, json.dumps({"name": "x.png", "subfolder": "", "type": "input"}).encode())
+                else:
+                    self._send(404, b"{}")
+
+        with tempfile.TemporaryDirectory() as td:
+            app, srv, _ = _build_app(Path(td))
+            fake = start_unix_http_server(Path(td) / "inst.sock", _Instance)
+            _seed_account(app, "a1@example.test", eligible=("G4",))
+            pid = app.presets.create(
+                PresetDraft(name="生图", idle_minutes=30, machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen-image-2.1-uc"])])
+            )
+            mid = app.deploy.start_preset(pid)[0]
+            app.deploy.apply_allocation_result(mid, AllocationResult(ok=True, assignment=_mk_assign("m-s-gen")))
+            wf = app.config.project_root / "comfy_assets" / "workflows" / "qwen_image_auto_api.json"
+            with app.deploy._lock:
+                m = app.deploy._machines[mid]
+                m.phase = MachinePhase.running
+                m.workflow_sha256 = {"qwen_image_auto_api.json": hashlib.sha256(wf.read_bytes()).hexdigest()}
+                m.instances[0].state = InstanceState.ready
+                m.instances[0].forward_ready = True
+                m.instances[0].sock_path = str(fake.sock_path)
+            app.listeners.start()
+            app.deploy.refresh_routes()  # the publication that opens the instance's listener
+            srv.start()
+            try:
+                p = srv.bound_port
+                base = f"/api/generate/{mid}/qwen-image-2.1-uc"
+                origin = {"Origin": f"http://127.0.0.1:{p}"}
+                state = StateView.model_validate_json(self._req(p, "GET", "/api/state")[1])
+                inst = state.machines[0].instances[0]
+                self.assertTrue(inst.generate.allowed)
+                self.assertEqual(state.machines[0].label, "机器 1 · G4 · a***")
+                self.assertTrue(inst.comfy_ui.allowed)
+                lp = inst.comfy_ui.port
+                st, raw = self._req(lp, "GET", "/object_info/QwenImageRouter", host=f"localhost:{lp}")
+                self.assertEqual((st, list(json.loads(raw))), (200, ["QwenImageRouter"]))  # the native interface, at root
+
+                st, raw = self._req(p, "GET", base + "/schema")
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(raw)["entry_class"], "QwenImageRouter")
+                params = {x["name"]: ([] if x["type"] == "media" else x["default"]) for x in json.loads(raw)["params"]}
+                st, raw = self._req(p, "POST", base + "/jobs", body={"client_id": "tab-1", "params": params})
+                self.assertEqual((st, json.loads(raw)), (200, {"prompt_id": "p-1", "number": 3}))
+                st, _ = self._req(p, "POST", base + "/jobs", body={"client_id": "bad id!", "params": params})
+                self.assertEqual(st, 400)
+                st, raw = self._req(p, "GET", base + "/jobs")
+                self.assertEqual(json.loads(raw)["jobs"][0]["media"]["url"], f"{base}/media?filename=a+b.png&subfolder=&type=output")
+
+                # Upload: streams the multipart body unchanged; Origin required.
+                body = b"--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"x.png\"\r\n\r\nPNG\r\n--B--\r\n"
+                mp = {"Content-Type": "multipart/form-data; boundary=B"}
+                st, _ = self._req(p, "POST", base + "/upload", body=body, headers=mp, json_header=False)
+                self.assertEqual(st, 403)
+                st, raw = self._req(p, "POST", base + "/upload", body=body, headers={**mp, **origin}, json_header=False)
+                self.assertEqual((st, json.loads(raw)["name"]), (200, "x.png"))
+                upload = [x for x in seen if x[1] == "/upload/image"][-1]
+                self.assertEqual(upload[3], body)
+                self.assertEqual((upload[2]["Host"], upload[2]["Origin"]), (f"127.0.0.1:{p}", origin["Origin"]))
+
+                # Media: cross-site refused; same-origin and non-browser requests stream through.
+                st, _ = self._req(p, "GET", base + "/media?filename=a.png&type=output", headers={"Sec-Fetch-Site": "cross-site"})
+                self.assertEqual(st, 403)
+                st, raw = self._req(p, "GET", base + "/media?filename=a.png&type=output", headers={"Sec-Fetch-Site": "same-origin"})
+                self.assertEqual((st, raw), (200, b"PNGDATA"))
+                self.assertEqual([x[1] for x in seen if x[1].startswith("/view")][-1], "/view?filename=a.png&type=output")
+
+                # Event stream: needs the Origin; the handshake reaches the instance with the stream id.
+                st, _ = self._req(p, "GET", base + "/ws?clientId=tab-1", headers={"Upgrade": "websocket", "Connection": "Upgrade"})
+                self.assertEqual(st, 403)
+                with socket.create_connection(("127.0.0.1", p), timeout=5) as raw_sock:
+                    raw_sock.sendall(
+                        (
+                            f"GET {base}/ws?clientId=tab-1 HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nOrigin: http://127.0.0.1:{p}\r\n"
+                            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                            "Sec-WebSocket-Version: 13\r\n\r\n"
+                        ).encode()
+                    )
+                    self.assertTrue(raw_sock.recv(4096).startswith(b"HTTP/1.1 101"))
+                self.assertIn("/ws?clientId=tab-1", [x[1] for x in seen])
+
+                # Not offered: 409 with the reason; unknown instance: 404.
+                with app.deploy._lock:
+                    app.deploy._machines[mid].workflow_sha256 = None
+                st, raw = self._req(p, "GET", base + "/schema")
+                self.assertEqual((st, json.loads(raw)["error"]["message"]), (409, "由旧版本部署，重新部署后可用"))
+                st, _ = self._req(p, "GET", f"/api/generate/{mid}/nope/schema")
+                self.assertEqual(st, 404)
+            finally:
+                srv.stop()
+                app.listeners.stop()
+                fake.server.shutdown()
+                fake.server.server_close()
 
     def test_update_idle_and_catalog_reload_error_todo(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -1,0 +1,43 @@
+{
+  "id": "qwen3.8-27b-official-1m",
+  "draft": {
+    "id": "qwen3.8-27b-official-1m",
+    "name": "Qwen3.8-27B 官方版",
+    "kind": "llm",
+    "engine": "vllm",
+    "served_name": "qwen3.8-27b-official",
+    "vram_gib": 65,
+    "disk_gib": 31,
+    "note": "1M 上下文",
+    "deploy_deadline_minutes": null,
+    "vllm": {
+      "repo": "Qwen/Qwen3.8-27B-FP8",
+      "revision": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",
+      "max_model_len": 1000000,
+      "env": {
+        "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1"
+      },
+      "extra_args": [
+        "--hf-overrides",
+        "{\"text_config\": {\"rope_parameters\": {\"mrope_interleaved\": true, \"mrope_section\": [11, 11, 10], \"rope_type\": \"yarn\", \"rope_theta\": 10000000, \"partial_rotary_factor\": 0.25, \"factor\": 4.0, \"original_max_position_embeddings\": 262144}}}",
+        "--kv-cache-dtype",
+        "fp8",
+        "--enable-prefix-caching",
+        "--max-num-seqs",
+        "4",
+        "--language-model-only",
+        "--reasoning-parser",
+        "qwen3",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "qwen3_coder",
+        "--speculative-config",
+        "{\"method\": \"mtp\", \"num_speculative_tokens\": 3}"
+      ]
+    },
+    "comfyui": null
+  },
+  "files": [],
+  "convert": [],
+  "locked_file_indexes": []
+}

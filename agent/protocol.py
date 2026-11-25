@@ -6,6 +6,7 @@ Pure Python standard library only (runs both on Colab VM and on local manager vi
 from __future__ import annotations
 
 import re
+from typing import Any
 
 AGENT_DIR = "/content/colab-agent"
 PLAN_FILENAME = "plan.json"
@@ -108,3 +109,61 @@ RESOURCES_OPTIONAL_KEYS: frozenset[str] = frozenset({"cpu_percent", "cpu_cores"}
 RESOURCES_KEYS: frozenset[str] = RESOURCES_REQUIRED_KEYS | RESOURCES_OPTIONAL_KEYS
 
 IDLE_KEYS: frozenset[str] = frozenset({"minutes", "idle_seconds", "kind", "since"})
+
+
+# ---------------------------------------------------------------- ComfyUI job rules
+# The one rule for "is this a self-test (smoke) job" and "what is this job's media output", used by
+# the VM agent, the gateway self-test, and 生成. A smoke submitter tags its prompt with its prefix as
+# `extra_data.extra_pnginfo.workflow.id`, which ComfyUI's job list reports as `workflow_id` for pending,
+# running, and finished jobs (comfy_execution/jobs.py:130-139 at the pinned commit); output file
+# names carry the same prefix once the job has finished.
+
+SMOKE_PREFIXES: tuple[str, ...] = ("consolesmoke_", "agentsmoke_")
+JOB_MEDIA_KEYS: tuple[str, ...] = ("images", "videos", "gifs")
+
+
+def smoke_prompt_body(graph: dict[str, Any], prefix: str) -> dict[str, Any]:
+    """The /prompt body of a smoke job: the graph plus the tag `is_smoke_job` reads."""
+    if not prefix.startswith(SMOKE_PREFIXES):
+        raise ValueError(f"smoke prefix must start with one of {SMOKE_PREFIXES}: {prefix!r}")
+    return {"prompt": graph, "extra_data": {"extra_pnginfo": {"workflow": {"id": prefix}}}}
+
+
+def _output_items(job: dict[str, Any], keys: tuple[str, ...] | None) -> list[dict[str, Any]]:
+    """preview_output, then output items under `keys` of every node (every key when None)."""
+    items: list[dict[str, Any]] = []
+    preview = job.get("preview_output")
+    if isinstance(preview, dict):
+        items.append(preview)
+    outputs = job.get("outputs")
+    if isinstance(outputs, dict):
+        for node_out in outputs.values():
+            if not isinstance(node_out, dict):
+                continue
+            for key, values in node_out.items():
+                if isinstance(values, list) and (keys is None or key in keys):
+                    items.extend(v for v in values if isinstance(v, dict))
+    return items
+
+
+def is_smoke_job(job: dict[str, Any]) -> bool:
+    """True for a ComfyUI job record (/api/jobs) that a smoke submitter queued, in any state."""
+    workflow_id = job.get("workflow_id")
+    if isinstance(workflow_id, str) and workflow_id.startswith(SMOKE_PREFIXES):
+        return True
+    return any(
+        isinstance(item.get("filename"), str) and item["filename"].startswith(SMOKE_PREFIXES)
+        for item in _output_items(job, None)
+    )
+
+
+def job_media_output(job: dict[str, Any]) -> dict[str, str] | None:
+    """The first saved image / video output of a ComfyUI job record, as /view query fields."""
+    for item in _output_items(job, JOB_MEDIA_KEYS):
+        if isinstance(item.get("filename"), str):
+            return {
+                "filename": str(item["filename"]),
+                "subfolder": str(item.get("subfolder") or ""),
+                "type": str(item.get("type") or "output"),
+            }
+    return None

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from manager import vm
+from manager.accounts import mask_email
 from manager.contract import (
+    ActionView,
     AllocatingView,
+    ComfyUiView,
     EndedView,
     FailureView,
     IdleView,
@@ -115,6 +118,9 @@ class MachineRecord:
     ended_reason: str | None = None
     plan: dict[str, Any] | None = None
     log_offsets: dict[str, int] = field(default_factory=dict)
+    # sha256 of each bundled workflow uploaded at bootstrap ({} when none); None = deployed before
+    # this was recorded (an older manager version)
+    workflow_sha256: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -150,6 +156,7 @@ class MachineRecord:
             "ended_reason": self.ended_reason,
             "plan": self.plan,
             "log_offsets": dict(self.log_offsets),
+            "workflow_sha256": dict(self.workflow_sha256) if self.workflow_sha256 is not None else None,
         }
 
     @classmethod
@@ -193,6 +200,7 @@ class MachineRecord:
             ended_reason=raw.get("ended_reason"),
             plan=raw.get("plan"),
             log_offsets=dict(raw.get("log_offsets") or {}),
+            workflow_sha256=dict(raw["workflow_sha256"]) if raw.get("workflow_sha256") is not None else None,
         )
 
 
@@ -275,23 +283,38 @@ def format_step_label(key: str, model_names: dict[str, str]) -> str:
     return key
 
 
+def machine_label(index: int, gpu: str, account: str) -> str:
+    """How a machine is named everywhere (gateway tab, 生成 rows, catalog usage)."""
+    return f"机器 {index + 1} · {gpu} · {mask_email(account).split('@', 1)[0]}"
+
+
+def _count(view: dict[str, Any], key: str) -> int | None:
+    raw = view.get(key)
+    return int(raw) if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else None
+
+
 def _extract_instance_view_metrics(
     view: dict[str, Any] | None,
-) -> tuple[str | None, int | None]:
+) -> tuple[str | None, int | None, int | None, int | None]:
+    """compute_backend, images_done, running, pending from the agent's per-instance view."""
     if not isinstance(view, dict):
-        return None, None
+        return None, None, None, None
     raw_backend = view.get("compute_backend")
     backend = raw_backend if isinstance(raw_backend, str) and raw_backend else None
-    raw_done = view.get("images_done")
-    images_done = (
-        int(raw_done)
-        if isinstance(raw_done, int) and not isinstance(raw_done, bool) and raw_done >= 0
-        else None
-    )
-    return backend, images_done
+    return backend, _count(view, "images_done"), _count(view, "running"), _count(view, "pending")
 
 
-def build_machine_views(records: Sequence[MachineRecord]) -> list[MachineView]:
+# What the business layer decides per instance: offered for 生成, and the native interface
+# (both None for an llm instance).
+InstanceExtras = Callable[[MachineRecord, MachineInstanceRecord], tuple[ActionView | None, ComfyUiView | None]]
+
+
+def build_machine_views(
+    records: Sequence[MachineRecord],
+    *,
+    label_fn: Callable[[MachineRecord], str],
+    extras_fn: InstanceExtras,
+) -> list[MachineView]:
     """Project persistent MachineRecords into contract-validated MachineViews."""
     out: list[MachineView] = []
     for m in records:
@@ -307,7 +330,8 @@ def build_machine_views(records: Sequence[MachineRecord]) -> list[MachineView]:
         ]
         instances: list[InstanceView] = []
         for i in m.instances:
-            backend, images_done = _extract_instance_view_metrics(i.view)
+            backend, images_done, running, pending = _extract_instance_view_metrics(i.view)
+            generate, comfy_ui = extras_fn(m, i)
             instances.append(
                 InstanceView(
                     entry_id=i.entry_id,
@@ -319,6 +343,10 @@ def build_machine_views(records: Sequence[MachineRecord]) -> list[MachineView]:
                     error=i.error,
                     compute_backend=backend,
                     images_done=images_done,
+                    running=running,
+                    pending=pending,
+                    generate=generate,
+                    comfy_ui=comfy_ui,
                 )
             )
         resources = ResourcesView.model_validate(m.resources) if m.resources else None
@@ -358,6 +386,7 @@ def build_machine_views(records: Sequence[MachineRecord]) -> list[MachineView]:
         out.append(
             MachineView(
                 id=m.id,
+                label=label_fn(m),
                 preset_id=m.preset_id,
                 preset_name=m.preset_name,
                 index=m.index,

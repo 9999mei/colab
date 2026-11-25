@@ -1,111 +1,115 @@
-"""Unit tests for rewritten qwen.sh entry wrapper (5 tests)."""
+"""Unit tests for qwen.sh. Every case runs through tests/fixtures/shell_env.py: stand-in tools only,
+temporary HOME, macOS-shipped /bin/bash; nothing real is installed and no key is generated."""
 
 from __future__ import annotations
 
 import http.server
 import json
 import os
+import signal
 import socketserver
-import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
 
 from manager.gateway import GatewayKeyStore
+from tests.fixtures.shell_env import BASH, ShellEnv
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 QWEN_SH = PROJECT_ROOT / "qwen.sh"
-
-
-def _make_executable(path: Path, content: str) -> Path:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
-
-
-def _base_env(td: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = dict(os.environ)
-    env["XDG_CONFIG_HOME"] = str(td / "cfg")
-    env["XDG_CACHE_HOME"] = str(td / "cache")
-    env["COLAB_MANAGER_PYTHON"] = sys.executable
-    env["COLAB_MANAGER_NO_OPEN"] = "1"
-    if extra:
-        env.update(extra)
-    return env
+KEY_ARGS = "ssh-keygen -q -t ed25519 -N  -f"
 
 
 class _ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
+def _ping_server(pid: int | None = 123) -> tuple[_ThreadingServer, list[str]]:
+    hits: list[str] = []
+    body = json.dumps({"ok": True, "pid": pid} if pid is not None else {"ok": True}).encode()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = _ThreadingServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    return httpd, hits
+
+
+def _fake_manager_python(env: ShellEnv, url: str, name: str = "fake_py") -> Path:
+    """Interpreter stand-in: `python -m manager --print-url` prints the test server's URL."""
+    return env.stand_in(name, f'echo "python $*" >> \'{env.log}\'\necho {url!r}\n', env.root)
+
+
+def _run(env: ShellEnv, args: list[str], extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [BASH, str(QWEN_SH), *args], env=env.env(extra), capture_output=True, text=True, timeout=30
+    )
+
+
+def _wait_for(predicate: Any, what: str, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        threading.Event().wait(0.02)
+
+
+def _process_running(pid: int) -> bool:
+    """True while `pid` exists and is not a zombie (ps reports Z for an unreaped child)."""
+    out = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(out) and not out.startswith("Z")
+
+
 class TestQwenSh(unittest.TestCase):
     def test_old_and_unknown_subcommands_exit_1_with_usage(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-            env = _base_env(base)
-            for args in (
-                ["up"],
-                ["check"],
-                ["logs"],
-                ["env"],
-                ["down"],
-                ["unknown-cmd"],
-                ["quit", "extra"],
-            ):
-                res = subprocess.run(
-                    ["bash", str(QWEN_SH), *args],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
+            env = ShellEnv(Path(td))
+            for args in (["up"], ["check"], ["logs"], ["env"], ["down"], ["unknown-cmd"], ["quit", "extra"]):
+                res = _run(env, args)
                 self.assertEqual(res.returncode, 1, f"expected exit 1 for {args}")
                 self.assertIn("claude", res.stderr)
                 self.assertIn("quit", res.stderr)
-            self.assertFalse((base / "cache" / "qwen38").exists())
+            self.assertFalse((env.home / ".cache" / "qwen38").exists())
+            self.assertEqual(env.calls(), [])
 
     def test_quit_refuses_foreign_pid_and_stops_matching_manager_pid(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-            env = _base_env(base)
-            pid_file = base / "cache" / "colab-manager" / "manager.pid"
+            env = ShellEnv(Path(td))
+            extra = {"COLAB_MANAGER_PYTHON": sys.executable}
+            pid_file = env.home / ".cache" / "colab-manager" / "manager.pid"
             pid_file.parent.mkdir(parents=True, exist_ok=True)
 
-            # 1. Foreign process (cmdline does NOT contain `-m manager`) must NOT be killed!
             foreign = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
             try:
                 pid_file.write_text(f"{foreign.pid}\n", encoding="utf-8")
-                res = subprocess.run(
-                    ["bash", str(QWEN_SH), "quit"],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                self.assertEqual(res.returncode, 1)
+                res = _run(env, ["quit"], extra)
+                self.assertEqual(res.returncode, 1, res.stderr)
                 self.assertIn("拒绝停止", res.stderr)
                 self.assertIsNone(foreign.poll(), "foreign PID was killed despite cmdline mismatch!")
             finally:
                 foreign.terminate()
                 foreign.wait(timeout=5)
 
-            # 2. Stale dead PID -> cleans pid file and exits 0.
             pid_file.write_text("99999999\n", encoding="utf-8")
-            res_stale = subprocess.run(
-                ["bash", str(QWEN_SH), "quit"],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(res_stale.returncode, 0)
+            res_stale = _run(env, ["quit"], extra)
+            self.assertEqual(res_stale.returncode, 0, res_stale.stderr)
             self.assertFalse(pid_file.exists())
 
-            # 3. Matching `-m manager` process -> receives SIGTERM, exits cleanly, pid file removed.
             fake_mgr = subprocess.Popen(
                 [
                     sys.executable,
@@ -117,13 +121,7 @@ class TestQwenSh(unittest.TestCase):
             )
             try:
                 pid_file.write_text(f"{fake_mgr.pid}\n", encoding="utf-8")
-                res_ok = subprocess.run(
-                    ["bash", str(QWEN_SH), "quit"],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
+                res_ok = _run(env, ["quit"], extra)
                 self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
                 self.assertIsNotNone(fake_mgr.wait(timeout=3))
                 self.assertFalse(pid_file.exists())
@@ -131,96 +129,272 @@ class TestQwenSh(unittest.TestCase):
                 if fake_mgr.poll() is None:
                     fake_mgr.kill()
                     fake_mgr.wait()
+            self.assertEqual(env.calls_of("curl") + env.calls_of("uv") + env.calls_of("ssh-keygen"), [])
 
     def test_start_failure_prints_manager_error_verbatim_and_exits_1(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
+            env = ShellEnv(Path(td))
             err_msg = "启动失败：端口 8000 被占用：pid 9876 ssh -L 8000"
-            fake_py = _make_executable(
-                base / "fake_py.sh",
-                f"#!/usr/bin/env bash\necho {err_msg!r} >&2\nexit 1\n",
-            )
-            env = _base_env(base, {"COLAB_MANAGER_PYTHON": str(fake_py)})
-            res = subprocess.run(
-                ["bash", str(QWEN_SH)],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
+            fake_py = env.stand_in("fail_py", f"echo {err_msg!r} >&2\nexit 1\n", env.root)
+            env.all_present(str(fake_py))
+            res = _run(env, [])
             self.assertEqual(res.returncode, 1)
             self.assertIn(err_msg, res.stderr)
-            leftovers = list((base / "cache" / "colab-manager").glob(".start-*"))
-            self.assertEqual(leftovers, [])
+            self.assertEqual(list((env.home / ".cache" / "colab-manager").glob(".start-*")), [])
 
-    def test_start_success_waits_ping_and_opens_printed_url(self) -> None:
-        ping_hits: list[str] = []
-
-        class _PingHandler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *_a: Any) -> None:
-                return
-
-            def do_GET(self) -> None:
-                ping_hits.append(self.path)
-                body = b'{"ok":true,"pid":123}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        httpd = _ThreadingServer(("127.0.0.1", 0), _PingHandler)
-        port = httpd.server_address[1]
-        t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        t.start()
+    def test_start_success_waits_ping_and_opens_printed_url_on_both_systems(self) -> None:
+        httpd, hits = _ping_server()
         try:
-            with tempfile.TemporaryDirectory() as td:
-                base = Path(td)
-                fake_url = f"http://127.0.0.1:{port}"
-                fake_py = _make_executable(
-                    base / "fake_py.sh",
-                    f"#!/usr/bin/env bash\necho {fake_url!r}\nexit 0\n",
-                )
-                bin_dir = base / "bin"
-                bin_dir.mkdir()
-                opened_log = base / "opened.txt"
-                _make_executable(
-                    bin_dir / "xdg-open",
-                    f"#!/usr/bin/env bash\necho \"$1\" > {str(opened_log)!r}\n",
-                )
-                env = _base_env(
-                    base,
-                    {
-                        "COLAB_MANAGER_PYTHON": str(fake_py),
-                        "COLAB_MANAGER_NO_OPEN": "",
-                        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
-                    },
-                )
-                res = subprocess.run(
-                    ["bash", str(QWEN_SH)],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertIn(fake_url, res.stdout)
-                self.assertIn("/api/ping", ping_hits)
-                # Give async xdg-open helper a brief moment to flush opened_log.
-                for _ in range(30):
-                    if opened_log.is_file() and opened_log.read_text().strip():
-                        break
-                    threading.Event().wait(0.05)
-                self.assertEqual(opened_log.read_text(encoding="utf-8").strip(), fake_url)
+            url = f"http://127.0.0.1:{httpd.server_address[1]}"
+            for system, opener in (("Darwin", "open"), ("Linux", "xdg-open")):
+                with self.subTest(system=system), tempfile.TemporaryDirectory() as td:
+                    env = ShellEnv(Path(td))
+                    env.all_present(str(_fake_manager_python(env, url)))
+                    key_before = (env.home / ".ssh" / "id_ed25519").read_bytes()
+                    env.stand_in("uname", f'echo "uname $*" >> \'{env.log}\'\necho {system}\n')
+
+                    res = _run(env, [], {"COLAB_MANAGER_NO_OPEN": ""})
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertIn(url, res.stdout)
+                    self.assertIn("/api/ping", hits)
+                    _wait_for(lambda: env.calls_of(opener), f"{opener} call")
+                    self.assertEqual(env.calls_of(opener), [f"{opener} {url}"])
+                    other = "xdg-open" if opener == "open" else "open"
+                    self.assertEqual(env.calls_of(other), [])
+                    self.assertEqual(env.calls_of("ssh-keygen"), [])
+                    self.assertEqual(env.calls_of("uv"), [])
+                    self.assertEqual((env.home / ".ssh" / "id_ed25519").read_bytes(), key_before)
         finally:
             httpd.shutdown()
             httpd.server_close()
 
+    def test_start_installs_uv_colab_and_key_when_missing_then_starts(self) -> None:
+        httpd, _hits = _ping_server()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_address[1]}"
+            with tempfile.TemporaryDirectory() as td:
+                env = ShellEnv(Path(td))
+                env.set_colab_python(str(_fake_manager_python(env, url)))
+                res = _run(env, [])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(url, res.stdout)
+
+                calls = env.calls()
+                order = [
+                    calls.index("curl -LsSf https://astral.sh/uv/install.sh"),
+                    calls.index("uv-installer UV_NO_MODIFY_PATH=1"),
+                    calls.index("uv tool install google-colab-cli"),
+                    calls.index(f"{KEY_ARGS} {env.home}/.ssh/id_ed25519"),
+                    calls.index("python -m manager --print-url"),
+                ]
+                self.assertEqual(order, sorted(order), calls)
+                # Found in uv's directories although ~/.local/bin is not on PATH.
+                self.assertNotIn(".local/bin", env.env()["PATH"])
+                self.assertTrue((env.home / ".local" / "bin" / "uv").is_file())
+                self.assertTrue((env.home / ".local" / "bin" / "colab").is_file())
+                self.assertTrue((env.home / ".ssh" / "id_ed25519").is_file())
+                self.assertIn("curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh", res.stderr)
+                self.assertIn("tool install google-colab-cli", res.stderr)
+                self.assertIn("ssh-keygen -q -t ed25519", res.stderr)
+                self.assertFalse((env.home / ".cache" / "colab-manager" / ".start.lock").exists())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_failed_install_prints_command_and_output_and_never_starts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = ShellEnv(Path(td))
+            env.set_colab_python(str(_fake_manager_python(env, "http://127.0.0.1:9")))
+            env.add_ssh_key()
+            env.stand_in(
+                "uv",
+                f'echo "uv $*" >> \'{env.log}\'\n'
+                'case "$1 $2" in "tool dir") echo "$HOME/.local/bin" ;; '
+                '"tool install") echo "network down: pypi unreachable"; exit 1 ;; esac\n',
+            )
+            res = _run(env, [])
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("安装失败（colab 命令 google-colab-cli，退出码 1）", res.stderr)
+            self.assertIn("tool install google-colab-cli", res.stderr)
+            self.assertIn("network down: pypi unreachable", res.stderr)
+            self.assertEqual(env.calls_of("python"), [])
+
+            env.stand_in("curl", f'echo "curl $*" >> \'{env.log}\'\necho "curl: (6) host not found" >&2\nexit 6\n')
+            (env.bin / "uv").unlink()
+            res_uv = _run(env, [])
+            self.assertEqual(res_uv.returncode, 1)
+            self.assertIn("安装失败（uv，退出码", res_uv.stderr)
+            self.assertIn("curl: (6) host not found", res_uv.stderr)
+
+    def test_quit_and_claude_never_install(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = ShellEnv(Path(td))
+            pid_file = env.home / ".cache" / "colab-manager" / "manager.pid"
+            pid_file.parent.mkdir(parents=True, exist_ok=True)
+            pid_file.write_text("4242\n", encoding="utf-8")
+            for args in (["quit"], ["claude"]):
+                res = _run(env, args)
+                self.assertEqual(res.returncode, 1, args)
+                self.assertIn("缺少 colab 命令", res.stderr)
+            self.assertEqual(env.calls(), [])
+            self.assertFalse((env.home / ".ssh").exists())
+
+    def test_concurrent_starts_install_once_lock_names_owner_and_stale_lock_is_cleared(self) -> None:
+        httpd, _hits = _ping_server()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_address[1]}"
+            with tempfile.TemporaryDirectory() as td:
+                env = ShellEnv(Path(td))
+                env.set_colab_python(str(_fake_manager_python(env, url)))
+                env.add_ssh_key()
+                release = env.root / "release-install"
+                colab_template = env.root / "templates" / "colab"
+                env.stand_in(
+                    "uv",
+                    f'echo "uv $*" >> \'{env.log}\'\n'
+                    'case "$1 $2" in\n'
+                    '  "tool dir") echo "$HOME/.local/bin" ;;\n'
+                    f'  "tool install") while [ ! -e \'{release}\' ]; do sleep 0.05; done\n'
+                    f'    mkdir -p "$HOME/.local/bin" && cp \'{colab_template}\' "$HOME/.local/bin/colab" ;;\n'
+                    "esac\n",
+                )
+                lock = env.home / ".cache" / "colab-manager" / ".start.lock"
+                remover_guard = lock.with_name(".start.lock.clear")
+                lock.parent.mkdir(parents=True)
+                lock.symlink_to("99999998.0.0")  # left by a start that died holding the lock
+                remover_guard.symlink_to("99999999.0.0")  # left by a start that died while removing it
+
+                procs: list[subprocess.Popen[str]] = []
+                with (env.root / "a.err").open("w") as err_a, (env.root / "b.err").open("w") as err_b:
+                    try:
+                        proc_a = subprocess.Popen([BASH, str(QWEN_SH)], env=env.env(), stdout=subprocess.PIPE, stderr=err_a, text=True)
+                        procs.append(proc_a)
+                        _wait_for(lambda: "uv tool install google-colab-cli" in env.calls(), "first install to start")
+                        # The lock exists only as a symlink naming its owner, so it can always be checked.
+                        self.assertEqual(os.readlink(lock).split(".")[0], str(proc_a.pid))
+                        proc_b = subprocess.Popen([BASH, str(QWEN_SH)], env=env.env(), stdout=subprocess.PIPE, stderr=err_b, text=True)
+                        procs.append(proc_b)
+                        _wait_for(lambda: "等待其完成" in (env.root / "b.err").read_text(encoding="utf-8"), "second start to wait")
+                    finally:
+                        release.touch()  # never leave a stand-in waiting, even when an assertion failed
+                        outs = [p.communicate(timeout=30)[0] for p in procs]
+                out_a, out_b = outs
+                self.assertEqual(proc_a.returncode, 0, (env.root / "a.err").read_text(encoding="utf-8"))
+                self.assertEqual(proc_b.returncode, 0, (env.root / "b.err").read_text(encoding="utf-8"))
+                self.assertIn(url, out_a)
+                self.assertIn(url, out_b)
+                self.assertEqual(env.calls().count("uv tool install google-colab-cli"), 1, env.calls())
+                self.assertFalse(lock.is_symlink())
+                self.assertFalse(remover_guard.is_symlink())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def _blocked_install_env(self, env: ShellEnv, url: str) -> tuple[Path, Path]:
+        """colab missing; its install stand-in records its pid and waits for a release file."""
+        env.set_colab_python(str(_fake_manager_python(env, url)))
+        env.add_ssh_key()
+        release = env.root / "release-install"
+        uv_pid = env.root / "uv-install.pid"
+        colab_template = env.root / "templates" / "colab"
+        env.stand_in(
+            "uv",
+            f'echo "uv $*" >> \'{env.log}\'\n'
+            'case "$1 $2" in\n'
+            '  "tool dir") echo "$HOME/.local/bin" ;;\n'
+            f'  "tool install") echo $$ > \'{uv_pid}\'; while [ ! -e \'{release}\' ]; do sleep 0.05; done\n'
+            f'    mkdir -p "$HOME/.local/bin" && cp \'{colab_template}\' "$HOME/.local/bin/colab" ;;\n'
+            "esac\n",
+        )
+        return release, uv_pid
+
+    def test_interrupted_or_terminated_start_releases_the_lock_and_stops_its_install(self) -> None:
+        for sig, code in ((signal.SIGTERM, 143), (signal.SIGINT, 130)):
+            with self.subTest(signal=sig.name), tempfile.TemporaryDirectory() as td:
+                env = ShellEnv(Path(td))
+                release, uv_pid = self._blocked_install_env(env, "http://127.0.0.1:9")
+                lock = env.home / ".cache" / "colab-manager" / ".start.lock"
+                proc = subprocess.Popen([BASH, str(QWEN_SH)], env=env.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    _wait_for(lambda: uv_pid.is_file() and uv_pid.read_text().strip(), "install to start")
+                    self.assertTrue(lock.is_symlink())
+                    proc.send_signal(sig)
+                    proc.communicate(timeout=15)
+                finally:
+                    release.touch()
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+                self.assertEqual(proc.returncode, code)
+                self.assertFalse(lock.is_symlink())
+                installer = int(uv_pid.read_text().strip())
+                _wait_for(lambda: not _process_running(installer), "install command to stop")
+                self.assertFalse((env.home / ".local" / "bin" / "colab").exists())
+                self.assertEqual(sorted(p.name for p in lock.parent.iterdir()), [])
+
+    def test_lock_owner_is_its_process_id_and_start_time(self) -> None:
+        httpd, _hits = _ping_server()
+        sleeper = subprocess.Popen(["/bin/sleep", "60"])
+        try:
+            url = f"http://127.0.0.1:{httpd.server_address[1]}"
+            identity = subprocess.run(
+                [BASH, "-c", f"source '{PROJECT_ROOT}/scripts/prereqs.sh'; _prereq_identity {sleeper.pid}"],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            self.assertTrue(identity.startswith(f"{sleeper.pid}."), identity)
+            with tempfile.TemporaryDirectory() as td:
+                env = ShellEnv(Path(td))
+                env.all_present(str(_fake_manager_python(env, url)))
+                lock = env.home / ".cache" / "colab-manager" / ".start.lock"
+                lock.parent.mkdir(parents=True)
+
+                # The id now belongs to another live process (different start time): not the owner.
+                lock.symlink_to(f"{sleeper.pid}.MonJan100000001970.1")
+                res = _run(env, [])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertNotIn("等待其完成", res.stderr)
+                self.assertFalse(lock.is_symlink())
+
+                # The same process (id and start time): a live owner, so the start waits and says where.
+                lock.symlink_to(f"{identity}.1")
+                with (env.root / "w.err").open("w") as err:
+                    waiting = subprocess.Popen([BASH, str(QWEN_SH)], env=env.env(), stdout=subprocess.PIPE, stderr=err, text=True)
+                    try:
+                        _wait_for(lambda: "等待其完成" in (env.root / "w.err").read_text(encoding="utf-8"), "start to wait")
+                        self.assertIn(f"启动锁：{lock}", (env.root / "w.err").read_text(encoding="utf-8"))
+                        self.assertIsNone(waiting.poll())
+                        sleeper.kill()
+                        sleeper.wait()
+                        waiting.communicate(timeout=30)
+                    finally:
+                        if waiting.poll() is None:
+                            waiting.kill()
+                            waiting.communicate()
+                self.assertEqual(waiting.returncode, 0, (env.root / "w.err").read_text(encoding="utf-8"))
+                self.assertFalse(lock.is_symlink())
+        finally:
+            if sleeper.poll() is None:
+                sleeper.kill()
+                sleeper.wait()
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_start_lock_path_taken_by_another_file_fails_with_the_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = ShellEnv(Path(td))
+            lock = env.home / ".cache" / "colab-manager" / ".start.lock"
+            lock.mkdir(parents=True)
+            res = _run(env, [])
+            self.assertEqual(res.returncode, 1)
+            self.assertIn(f"启动锁位置被其他文件占用，请检查后删除：{lock}", res.stderr)
+            self.assertEqual(env.calls(), [])
+
     def test_claude_model_selection_0_1_multi_and_env_export(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-            key_path = base / "cfg" / "colab-manager" / "gateway.key"
-            ks = GatewayKeyStore(key_path)
+            env = ShellEnv(Path(td))
+            env.set_colab_python(sys.executable)
+            env.add_colab()
+            ks = GatewayKeyStore(env.home / ".config" / "colab-manager" / "gateway.key")
             expected_key = ks.current_key()
 
             models_ref: list[list[dict[str, Any]]] = [[]]
@@ -245,45 +419,30 @@ class TestQwenSh(unittest.TestCase):
 
             httpd = _ThreadingServer(("127.0.0.1", 0), _GwHandler)
             gport = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-            t.start()
+            threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
             try:
-                fake_claude = _make_executable(
-                    base / "fake_claude.py",
-                    f"#!{sys.executable}\n"
+                fake_claude = env.stand_in(
+                    "fake_claude",
+                    f"exec {sys.executable} -c '"
                     "import json, os, sys\n"
-                    "keys = ['ANTHROPIC_BASE_URL','ANTHROPIC_AUTH_TOKEN','ANTHROPIC_MODEL',"
-                    "'ANTHROPIC_DEFAULT_FABLE_MODEL','ANTHROPIC_DEFAULT_OPUS_MODEL',"
-                    "'ANTHROPIC_DEFAULT_SONNET_MODEL','ANTHROPIC_DEFAULT_HAIKU_MODEL',"
-                    "'CLAUDE_CODE_SUBAGENT_MODEL','CLAUDE_CODE_MAX_CONTEXT_TOKENS']\n"
-                    "print(json.dumps({'env': {k: os.environ.get(k) for k in keys}, 'argv': sys.argv[1:]}))\n",
+                    "keys = [\"ANTHROPIC_BASE_URL\",\"ANTHROPIC_AUTH_TOKEN\",\"ANTHROPIC_MODEL\","
+                    "\"ANTHROPIC_DEFAULT_FABLE_MODEL\",\"ANTHROPIC_DEFAULT_OPUS_MODEL\","
+                    "\"ANTHROPIC_DEFAULT_SONNET_MODEL\",\"ANTHROPIC_DEFAULT_HAIKU_MODEL\","
+                    "\"CLAUDE_CODE_SUBAGENT_MODEL\",\"CLAUDE_CODE_MAX_CONTEXT_TOKENS\"]\n"
+                    "print(json.dumps({\"env\": {k: os.environ.get(k) for k in keys}, \"argv\": sys.argv[1:]}))\n"
+                    "' \"$@\"\n",
+                    env.root,
                 )
-                env = _base_env(
-                    base,
-                    {
-                        "COLAB_GATEWAY_URL": f"http://127.0.0.1:{gport}",
-                        "CLAUDE_BIN": str(fake_claude),
-                    },
-                )
+                extra = {"COLAB_GATEWAY_URL": f"http://127.0.0.1:{gport}", "CLAUDE_BIN": str(fake_claude)}
 
-                # Case A: 0 models -> exit 1 with clear error
                 models_ref[0] = []
-                r0 = subprocess.run(
-                    ["bash", str(QWEN_SH), "claude"], env=env, capture_output=True, text=True, timeout=10
-                )
+                r0 = _run(env, ["claude"], extra)
                 self.assertEqual(r0.returncode, 1)
                 self.assertIn("没有运行中的 LLM 模型", r0.stderr)
                 self.assertEqual(seen_auth[-1], f"Bearer {expected_key}")
 
-                # Case B: 1 model -> auto-select + export all env vars + forward args
                 models_ref[0] = [{"id": "qwen3.8-27b", "max_model_len": 1000000}]
-                r1 = subprocess.run(
-                    ["bash", str(QWEN_SH), "claude", "-p", "hello"],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
+                r1 = _run(env, ["claude", "-p", "hello"], extra)
                 self.assertEqual(r1.returncode, 0, r1.stderr)
                 out1 = json.loads(r1.stdout)
                 self.assertEqual(out1["argv"], ["-p", "hello"])
@@ -294,102 +453,53 @@ class TestQwenSh(unittest.TestCase):
                 self.assertEqual(out1["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "qwen3.8-27b")
                 self.assertEqual(out1["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1000000")
 
-                # Case C: 2 models -> refuse without --model, succeed with --model
                 models_ref[0] = [
                     {"id": "qwen3.8-27b", "max_model_len": 1000000},
                     {"id": "qwen3-8b", "max_model_len": 32768},
                 ]
-                r2_no = subprocess.run(
-                    ["bash", str(QWEN_SH), "claude"], env=env, capture_output=True, text=True, timeout=10
-                )
+                r2_no = _run(env, ["claude"], extra)
                 self.assertEqual(r2_no.returncode, 1)
                 self.assertIn("qwen3-8b", r2_no.stderr)
                 self.assertIn("qwen3.8-27b", r2_no.stderr)
 
-                r2_yes = subprocess.run(
-                    ["bash", str(QWEN_SH), "claude", "--model", "qwen3-8b", "-p", "ok"],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
+                r2_yes = _run(env, ["claude", "--model", "qwen3-8b", "-p", "ok"], extra)
                 self.assertEqual(r2_yes.returncode, 0, r2_yes.stderr)
                 out2 = json.loads(r2_yes.stdout)
                 self.assertEqual(out2["argv"], ["-p", "ok"])
                 self.assertEqual(out2["env"]["ANTHROPIC_MODEL"], "qwen3-8b")
                 self.assertEqual(out2["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "32768")
+                self.assertEqual(env.calls_of("uv") + env.calls_of("ssh-keygen"), [])
             finally:
                 httpd.shutdown()
                 httpd.server_close()
 
-    def test_decision13_start_reuses_live_manager_without_spawning_python(self) -> None:
-        class _PingHandler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *_a: Any) -> None:
-                return
-
-            def do_GET(self) -> None:
-                body = b'{"ok":true}'
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        httpd = _ThreadingServer(("127.0.0.1", 0), _PingHandler)
-        port = httpd.server_address[1]
-        t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        t.start()
-        fake_mgr = subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                "import time; time.sleep(30)",
-                "-m",
-                "manager",
-            ]
-        )
-        foreign = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    def test_decision13_reuse_requires_ping_pid_to_match_pid_file_without_python(self) -> None:
+        live_pid = 424242
+        httpd, _hits = _ping_server(pid=live_pid)
         try:
             with tempfile.TemporaryDirectory() as td:
-                base = Path(td)
-                cache_dir = base / "cache" / "colab-manager"
+                env = ShellEnv(Path(td))
+                trap_py = env.stand_in("trap_py", f'echo "python $*" >> \'{env.log}\'\necho "MUST NOT SPAWN" >&2\nexit 99\n', env.root)
+                env.all_present(str(trap_py))
+                cache_dir = env.home / ".cache" / "colab-manager"
                 cache_dir.mkdir(parents=True, exist_ok=True)
-                url = f"http://127.0.0.1:{port}"
-                (cache_dir / "manager.pid").write_text(f"{fake_mgr.pid}\n", encoding="utf-8")
+                url = f"http://127.0.0.1:{httpd.server_address[1]}"
+                (cache_dir / "manager.pid").write_text(f"{live_pid}\n", encoding="utf-8")
                 (cache_dir / "manager.url").write_text(f"{url}\n", encoding="utf-8")
 
-                spawn_marker = base / "spawned.txt"
-                trap_py = _make_executable(
-                    base / "trap_py.sh",
-                    f"#!/usr/bin/env bash\necho spawned > {str(spawn_marker)!r}\necho 'MUST NOT SPAWN' >&2\nexit 99\n",
-                )
-                env = _base_env(base, {"COLAB_MANAGER_PYTHON": str(trap_py)})
-                res = subprocess.run(
-                    ["bash", str(QWEN_SH)],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
+                res = _run(env, [])
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertIn("复用", res.stdout)
                 self.assertIn(url, res.stdout)
-                self.assertFalse(spawn_marker.exists(), "qwen.sh spawned Python despite healthy live manager!")
+                self.assertEqual(env.calls_of("python"), [], "qwen.sh spawned Python despite a matching ping")
+                self.assertEqual(env.calls_of("uv") + env.calls_of("ssh-keygen"), [])
 
-                # Foreign PID (no `-m manager` in cmdline) must NOT be reused -> falls back to launch path.
-                (cache_dir / "manager.pid").write_text(f"{foreign.pid}\n", encoding="utf-8")
-                res_foreign = subprocess.run(
-                    ["bash", str(QWEN_SH)],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                self.assertEqual(res_foreign.returncode, 1)
-                self.assertTrue(spawn_marker.exists())
+                # PID file names another process: the ping's pid differs -> launch path.
+                (cache_dir / "manager.pid").write_text(f"{live_pid + 1}\n", encoding="utf-8")
+                res_other = _run(env, [])
+                self.assertEqual(res_other.returncode, 1)
+                self.assertEqual(env.calls_of("python"), ["python -m manager --print-url"])
         finally:
-            for p in (fake_mgr, foreign):
-                p.terminate()
-                p.wait(timeout=5)
             httpd.shutdown()
             httpd.server_close()
 

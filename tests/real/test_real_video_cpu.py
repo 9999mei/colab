@@ -1,6 +1,6 @@
 """Zero-cost local CPU ComfyUI MiniMax H3 video real end-to-end verification (0 compute units).
 
-Phase A (zero fake nodes — real `~/ComfyUI --cpu` loading only repo `h3_router` & `h3_auto_api.json`):
+Phase A (zero fake nodes — real local CPU ComfyUI `--cpu` loading only repo `colab_routers` & `h3_auto_api.json`):
   1. Bundle sync (`vm.collect_comfy_bundle_files` -> `comfy_assets.sync_custom_nodes` / `sync_workflows`)
   2. `verify_comfyui_identity` (real dir PASS / forged dep FAIL)
   3. Fail-closed auth on HTTP & WebSocket `/video/minimax-h3/*` & `/video/minimax-h3/ws` (401 without/wrong key)
@@ -14,9 +14,9 @@ Phase A (zero fake nodes — real `~/ComfyUI --cpu` loading only repo `h3_router
      -> mutated manifest digest safely terminates real ComfyUI PID via `/proc/<pid>/cmdline` and returns False!)
 
 Phase B (full unified `h3_auto_api.json` lazy branch routing via real `H3Client` + real ComfyUI):
-  - Isolated `--base-directory` with real `h3_router` + test-only `fake_h3_recorder` (keeps REAL `H3AutoRouter`,
+  - Isolated `--base-directory` with real `colab_routers` + test-only `fake_h3_recorder` (keeps REAL `H3AutoRouter`,
     REAL `ComfySwitchNode`, REAL `KSamplerSelect`, REAL `SolidMask`, REAL `CreateVideo`, REAL `SaveVideo`,
-    and bridges missing PR #17412 `MiniMaxH3LatentUpscaleWithModel` on local `~/ComfyUI@0b05cd8a`).
+    and bridges missing PR #17412 `MiniMaxH3LatentUpscaleWithModel` on the local CPU ComfyUI when its commit lacks it).
   - Verifies via real `clients/h3_client.py:H3Client` through real `GatewayServer`:
     1. Default `t2v` (`fl2va` + `v1.2` 8-step `euler` + `sol-attn` + `sol_vae`, lazily skips `ref2va`/`cn`/`upscale`)
     2. `turbo=False, sparse_attn=False, fast_decode=False` (20-step `res_multistep`, skips `BlockSparseAttention` & `sol_vae`)
@@ -26,7 +26,7 @@ Phase B (full unified `h3_auto_api.json` lazy branch routing via real `H3Client`
     Every run downloads a real H.264 MP4 verified by `_parse_mp4_dimensions == (64, 48)`.
 
 All temporary artifacts stay strictly under `.pp/tmp/p3-video-cpu/` and are removed in `finally`.
-NEVER modifies `~/ComfyUI`, `~/ComfyUI/.venv`, or `~/桌面/h3_colab`, and NEVER touches 8766/8000.
+NEVER modifies the local CPU ComfyUI under `.pp/comfy-cpu/` or `~/桌面/h3_colab`, and NEVER touches 8766/8000.
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ from agent.engines.comfy_assets import (
 )
 from agent.plan import InstancePlan
 from clients.h3_client import H3Client
-from comfy_assets.custom_nodes.h3_router import OUTPUT_INDEX
+from comfy_assets.custom_nodes.colab_routers.nodes_h3 import OUTPUT_INDEX
 from comfy_assets.workflows import build_h3_workflow
 from manager import vm
 from manager.apitest import _parse_mp4_dimensions
@@ -73,10 +73,9 @@ from manager.contract import (
 )
 from manager.deploy_models import verify_comfyui_identity
 from manager.server import ManagerServer
+from scripts.gate import comfy_cpu
 from tests.real import PROJECT_ROOT, build_real_app
 from tests.real.test_real_comfy_cpu import (
-    COMFY_DIR,
-    COMFY_PYTHON,
     _SimpleWsClient,
     _UnixToTcpBridge,
     _free_tcp_port,
@@ -130,8 +129,8 @@ def _start_comfy_cpu(
         d.mkdir(parents=True, exist_ok=True)
     port = _free_tcp_port()
     cmd = [
-        str(COMFY_PYTHON),
-        str(COMFY_DIR / "main.py"),
+        str(comfy_cpu.python()),
+        str(comfy_cpu.comfy_dir() / "main.py"),
         "--cpu",
         "--listen",
         "127.0.0.1",
@@ -156,7 +155,7 @@ def _start_comfy_cpu(
     try:
         proc = subprocess.Popen(
             cmd,
-            cwd=str(COMFY_DIR),
+            cwd=str(comfy_cpu.comfy_dir()),
             env=env,
             stdout=log_fp,
             stderr=log_fp,
@@ -207,8 +206,7 @@ def _boot_isolated_gateway_app(
         cache_dir=work_dir / "cache" / "colab-manager",
         colab_bin=base_cfg.colab_bin,
         ssh_bin=base_cfg.ssh_bin,
-        ss_bin=base_cfg.ss_bin,
-        notify_bin=None,
+        lsof_bin=base_cfg.lsof_bin,
         manager_port=0,
         gateway_port=0,
     )
@@ -265,7 +263,7 @@ def _boot_isolated_gateway_app(
 
 
 def _generate_phase_b_media(media_dir: Path) -> dict[str, Path]:
-    """Generate real tiny PNG, AV MP4 (24fps + stereo AAC), and WAV using ~/ComfyUI/.venv."""
+    """Generate real tiny PNG, AV MP4 (24fps + stereo AAC), and WAV using the local CPU ComfyUI venv."""
     media_dir.mkdir(parents=True, exist_ok=True)
     script = r"""
 import math, struct, sys, wave
@@ -321,7 +319,7 @@ with wave.open(str(wav_path), "wb") as wf:
     wf.writeframes(bytes(pcm))
 """
     proc = subprocess.run(
-        [str(COMFY_PYTHON), "-c", script, str(media_dir)],
+        [str(comfy_cpu.python()), "-c", script, str(media_dir)],
         capture_output=True,
         text=True,
         check=False,
@@ -354,12 +352,13 @@ class TestRealVideoCpu(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        if not COMFY_PYTHON.is_file() or not (COMFY_DIR / "main.py").is_file():
-            raise unittest.SkipTest(f"local ~/ComfyUI not available at {COMFY_DIR}")
+        missing = comfy_cpu.missing()
+        if missing is not None:
+            raise unittest.SkipTest(missing)
         if REAL_VIDEO_TMP.exists():
             shutil.rmtree(REAL_VIDEO_TMP)
         REAL_VIDEO_TMP.mkdir(parents=True, exist_ok=True)
-        cls.catalog = load_catalog(PROJECT_ROOT / "models.json")
+        cls.catalog = load_catalog(PROJECT_ROOT / "models.json", PROJECT_ROOT)
         cls.h3_entry = cls.catalog.models["minimax-h3"].to_plan_entry()
 
     @classmethod
@@ -389,7 +388,7 @@ class TestRealVideoCpu(unittest.TestCase):
             entry=self.h3_entry,
         )
 
-        # 1. Pack & mirror-sync real h3_router + h3_auto_api.json via production helpers!
+        # 1. Pack & mirror-sync real colab_routers + h3_auto_api.json via production helpers!
         extra_files = vm.collect_comfy_bundle_files(
             PROJECT_ROOT,
             {"instances": [{"entry_id": entry_id, "engine": "comfyui", "entry": self.h3_entry}]},
@@ -514,8 +513,10 @@ class TestRealVideoCpu(unittest.TestCase):
                             "ref_audios": "",
                             "control_video": "",
                             "control_type": "depth",
+                            "control_strength": 1.0,
                             "seconds": 0.0,
                             "aspect_ratio": "auto",
+                            "ref_image_size": "match",
                             "megapixels": 1.04,
                             "upscale": 1.0,
                             "turbo": True,
@@ -682,23 +683,30 @@ class TestRealVideoCpu(unittest.TestCase):
             )
             self.assertTrue(eng.can_reuse(live_inst))
 
-            # Mutate h3_router in bundle + manifest -> B-1 verifies real /proc/<pid>/cmdline,
-            # terminates real ComfyUI process, clears .smoke_ok.json, and returns False!
-            router_file = bundle_root / "comfy_assets" / "custom_nodes" / "h3_router" / "router.py"
-            new_bytes = router_file.read_bytes() + b"\n# b1-digest-change\n"
-            router_file.write_bytes(new_bytes)
-            mpath = bundle_root / "comfy_assets" / ".manifest.json"
-            mdoc = json.loads(mpath.read_text(encoding="utf-8"))
-            mdoc["custom_nodes"]["h3_router"]["router.py"] = hashlib.sha256(new_bytes).hexdigest()
-            mpath.write_text(json.dumps(mdoc, indent=2, sort_keys=True), encoding="utf-8")
+            # The VM agent identifies the ComfyUI process it started by /proc/<pid>/cmdline (Linux); on a
+            # system without /proc this one step is reported as not run, and the rest of the test runs.
+            with self.subTest(step="agent stops a stale ComfyUI it started (needs /proc)"):
+                if not Path("/proc").is_dir():
+                    self.skipTest(
+                        "未运行：本步骤验证 VM 代理按 /proc/<pid>/cmdline 识别并停止它启动的 ComfyUI，本系统没有 /proc"
+                    )
+                # Mutate colab_routers in bundle + manifest -> B-1 verifies real /proc/<pid>/cmdline,
+                # terminates real ComfyUI process, clears .smoke_ok.json, and returns False!
+                router_file = bundle_root / "comfy_assets" / "custom_nodes" / "colab_routers" / "h3.py"
+                new_bytes = router_file.read_bytes() + b"\n# b1-digest-change\n"
+                router_file.write_bytes(new_bytes)
+                mpath = bundle_root / "comfy_assets" / ".manifest.json"
+                mdoc = json.loads(mpath.read_text(encoding="utf-8"))
+                mdoc["custom_nodes"]["colab_routers"]["h3.py"] = hashlib.sha256(new_bytes).hexdigest()
+                mpath.write_text(json.dumps(mdoc, indent=2, sort_keys=True), encoding="utf-8")
 
-            self.assertFalse(eng.can_reuse(live_inst))
-            # Reap child cleanly: terminate_verified_comfy_process returns as soon as
-            # port closes and /proc/<pid>/cmdline clears (exit_mm), a few ms before exit_notify.
-            rc = comfy_proc.wait(timeout=5.0)
-            self.assertIn(rc, (-signal.SIGTERM, -signal.SIGKILL))
-            self.assertFalse((io_base / ".smoke_ok.json").exists())
-            self.assertFalse((io_base / ".started_assets.json").exists())
+                self.assertFalse(eng.can_reuse(live_inst))
+                # Reap child cleanly: terminate_verified_comfy_process returns as soon as
+                # port closes and /proc/<pid>/cmdline clears (exit_mm), a few ms before exit_notify.
+                rc = comfy_proc.wait(timeout=5.0)
+                self.assertIn(rc, (-signal.SIGTERM, -signal.SIGKILL))
+                self.assertFalse((io_base / ".smoke_ok.json").exists())
+                self.assertFalse((io_base / ".started_assets.json").exists())
         finally:
             if mgr_srv is not None:
                 mgr_srv.stop()
@@ -732,7 +740,7 @@ class TestRealVideoCpu(unittest.TestCase):
             entry=self.h3_entry,
         )
 
-        # Install real h3_router + test-only fake_h3_recorder into isolated base_b/custom_nodes/
+        # Install real colab_routers + test-only fake_h3_recorder into isolated base_b/custom_nodes/
         extra_files = vm.collect_comfy_bundle_files(
             PROJECT_ROOT,
             {"instances": [{"entry_id": entry_id, "engine": "comfyui", "entry": self.h3_entry}]},

@@ -329,6 +329,12 @@ class TestAgentComfy(unittest.TestCase):
             self.assertTrue(argv_has_flag_value(cmd, "--output-directory", str(dirs["output"])))
             self.assertTrue(argv_has_flag_value(cmd, "--temp-directory", str(dirs["temp"])))
             self.assertIn("--disable-auto-launch", cmd)
+            # No limit in the plan -> no flag: ComfyUI keeps its own default (the manager repeats no number).
+            self.assertNotIn("--max-upload-size", cmd)
+            limited = _make_comfy_inst(deployment_id="dep-99")
+            limited.entry["engine_args"]["max_upload_mb"] = 512
+            eng.start(limited, root / "models", root / "agent" / "qwen2.log", _fake_popen)
+            self.assertTrue(argv_has_flag_value(captured["cmd"], "--max-upload-size", "512"))
 
             # Decision #13 can_reuse: matching argv -> True; mismatched user dir -> raises RuntimeError.
             eng_reuse = ComfyEngine(
@@ -368,6 +374,7 @@ class TestAgentComfy(unittest.TestCase):
                 if url.endswith("/prompt"):
                     body = json.loads(req.data.decode("utf-8"))
                     submitted["prompt"] = body["prompt"]
+                    submitted["extra_data"] = body.get("extra_data")
                     prefix = body["prompt"]["save"]["inputs"]["filename_prefix"]
                     # Create simulated output file that smoke() must clean up.
                     out_file = eng_dirs_ref["output"] / f"{prefix}_00001_.png"
@@ -414,6 +421,8 @@ class TestAgentComfy(unittest.TestCase):
 
             prefix = submitted["prompt"]["save"]["inputs"]["filename_prefix"]
             self.assertTrue(prefix.startswith("agentsmoke_"))
+            # Tagged so the job list reports it as a smoke job in every state (agent.protocol rule).
+            self.assertEqual(submitted["extra_data"], {"extra_pnginfo": {"workflow": {"id": prefix}}})
             # Output artifact cleaned up on success.
             self.assertEqual(list(eng_dirs_ref["output"].glob("agentsmoke_*")), [])
             self.assertEqual(eng._compute_backends[inst.entry_id], "cuda")
@@ -468,7 +477,7 @@ class TestAgentComfy(unittest.TestCase):
         node_files: dict[str, bytes],
         workflow_bytes: bytes = b'{"router": {"class_type": "H3AutoRouter", "inputs": {}}}',
     ) -> None:
-        cn_dir = bundle_root / "comfy_assets" / "custom_nodes" / "h3_router"
+        cn_dir = bundle_root / "comfy_assets" / "custom_nodes" / "colab_routers"
         if cn_dir.exists():
             import shutil
 
@@ -486,7 +495,7 @@ class TestAgentComfy(unittest.TestCase):
         (wf_dir / "h3_auto_api.json").write_bytes(workflow_bytes)
         manifest = {
             "version": 1,
-            "custom_nodes": {"h3_router": cn_hashes},
+            "custom_nodes": {"colab_routers": cn_hashes},
             "workflows": {"h3_auto_api.json": hashlib.sha256(workflow_bytes).hexdigest()},
         }
         (bundle_root / "comfy_assets" / ".manifest.json").write_text(
@@ -500,7 +509,7 @@ class TestAgentComfy(unittest.TestCase):
         entry["kind"] = "video"
         entry["served_name"] = "minimax-h3"
         entry["engine_args"]["custom_nodes"] = [
-            {"name": "h3_router", "source": "comfy_assets/custom_nodes/h3_router"}
+            {"name": "colab_routers", "source": "comfy_assets/custom_nodes/colab_routers"}
         ]
         entry["engine_args"]["workflows"] = [
             {"name": "h3_auto_api.json", "source": "comfy_assets/workflows/h3_auto_api.json"}
@@ -567,7 +576,7 @@ class TestAgentComfy(unittest.TestCase):
                 git_head_fn=lambda _d: ref,
             )
             eng.install_for([inst], _fake_run, lambda _m: None)
-            cn_target = eng.comfy_dir / "custom_nodes" / "h3_router"
+            cn_target = eng.comfy_dir / "custom_nodes" / "colab_routers"
             self.assertTrue((cn_target / "obsolete.py").is_file())
 
             # Start records .started_assets.json with pid=9001 & syncs workflow into user/default/workflows/
@@ -692,6 +701,7 @@ class TestAgentComfy(unittest.TestCase):
                 if url.endswith("/prompt"):
                     body = json.loads(req.data.decode("utf-8"))
                     submitted["prompt"] = body["prompt"]
+                    submitted["extra_data"] = body.get("extra_data")
                     prefix = body["prompt"]["save"]["inputs"]["filename_prefix"]
                     out_file = eng_dirs_ref["output"] / f"{prefix}_00001_.mp4"
                     out_file.parent.mkdir(parents=True, exist_ok=True)

@@ -6,7 +6,6 @@ import errno
 import hmac
 import http.server
 import json
-import os
 import secrets
 import socketserver
 import threading
@@ -16,6 +15,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from manager import procs, proxy
+from manager.atomic_file import write_atomic
 from manager.catalog import CatalogStore
 from manager.contract import ModelKind, ROUTE_PREFIX, RouteState
 from manager.proxy import ProxyRequest, UpstreamUnreachableError
@@ -85,17 +85,16 @@ def bind_tcp_server(
     port: int,
     handler_cls: type[http.server.BaseHTTPRequestHandler],
     *,
-    ss_bin: Path,
-    port_holder_fn: Callable[..., procs.PortHolder | None] = procs.port_holder,
+    lsof_bin: Path,
+    port_holder_fn: Callable[..., procs.PortHolder] = procs.port_holder,
 ) -> ThreadingHTTPServer:
     """Bind a ThreadingHTTPServer; on EADDRINUSE raise PortInUseError naming the holder."""
     try:
         return ThreadingHTTPServer((host, port), handler_cls)
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
-            holder = port_holder_fn(port, ss_bin=ss_bin)
-            who = holder.description if holder is not None else "其他用户的进程"
-            raise PortInUseError(port, f"端口 {port} 被占用：{who}") from exc
+            holder = port_holder_fn(port, lsof_bin=lsof_bin)
+            raise PortInUseError(port, f"端口 {port} 被占用：{holder.description}") from exc
         raise
 
 
@@ -108,19 +107,7 @@ class GatewayKeyStore:
         self._key = self._load_or_create_locked()
 
     def _write_key_locked(self, key: str) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(f".{self.path.name}.{secrets.token_hex(4)}.tmp")
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fp:
-                fp.write(key + "\n")
-                fp.flush()
-                os.fsync(fp.fileno())
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, self.path)
-        except Exception:
-            tmp.unlink(missing_ok=True)
-            raise
+        write_atomic(self.path, key + "\n", mode=0o600)
 
     def _load_or_create_locked(self) -> str:
         if self.path.is_file():
@@ -381,9 +368,9 @@ class GatewayServer:
         routes_fn: Callable[[], RoutesSnapshot],
         catalog_store: CatalogStore,
         max_body: int,
-        ss_bin: Path,
+        lsof_bin: Path,
         on_access_log: Callable[[str, str], None] | None = None,
-        port_holder_fn: Callable[..., procs.PortHolder | None] = procs.port_holder,
+        port_holder_fn: Callable[..., procs.PortHolder] = procs.port_holder,
     ) -> None:
         self.host = host
         self.port = port
@@ -395,7 +382,7 @@ class GatewayServer:
             max_body=max_body,
             on_access_log=on_access_log,
         )
-        self._ss_bin = ss_bin
+        self._lsof_bin = lsof_bin
         self._port_holder_fn = port_holder_fn
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -410,7 +397,7 @@ class GatewayServer:
             self.host,
             self.port,
             self._handler_cls,
-            ss_bin=self._ss_bin,
+            lsof_bin=self._lsof_bin,
             port_holder_fn=self._port_holder_fn,
         )
         self._thread = threading.Thread(

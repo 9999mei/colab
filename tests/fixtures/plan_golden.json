@@ -1,0 +1,1024 @@
+{
+  "_note": "Plans built by the code before the runtime migration (A3 golden). Inputs: machine_id=golden-m1, deployment_id=golden0000000000, gpu=G4, one model, idle_minutes=30.",
+  "plans": {
+    "qwen3.8-27b-uc-1m": {
+      "deployment_id": "golden0000000000",
+      "machine_id": "golden-m1",
+      "idle_minutes": 30,
+      "deploy_deadline_s": 1800,
+      "gpu": {
+        "id": "G4",
+        "vram_gib": 96.0
+      },
+      "engines_disk_gib": {
+        "vllm": 12.0
+      },
+      "disk_need_gib": 43.0,
+      "instances": [
+        {
+          "entry_id": "qwen3.8-27b-uc-1m",
+          "served_name": "qwen3.8-27b",
+          "kind": "llm",
+          "engine": "vllm",
+          "vram_share": 0.92,
+          "entry": {
+            "id": "qwen3.8-27b-uc-1m",
+            "name": "Qwen3.8-27B 无审查版",
+            "kind": "llm",
+            "engine": "vllm",
+            "served_name": "qwen3.8-27b",
+            "vram_gib": 65.0,
+            "disk_gib": 31.0,
+            "repo": "dancinlab/Qwen3.8-27B-Uncensored-FP8",
+            "revision": "728b2ac520a3e61ca715dab8d219be89b558ba4f",
+            "engine_args": {
+              "max_model_len": 1000000,
+              "env": {
+                "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1"
+              },
+              "extra_args": [
+                "--hf-overrides",
+                "{\"text_config\": {\"rope_parameters\": {\"mrope_interleaved\": true, \"mrope_section\": [11, 11, 10], \"rope_type\": \"yarn\", \"rope_theta\": 10000000, \"partial_rotary_factor\": 0.25, \"factor\": 4.0, \"original_max_position_embeddings\": 262144}}}",
+                "--kv-cache-dtype",
+                "fp8",
+                "--enable-prefix-caching",
+                "--max-num-seqs",
+                "4",
+                "--language-model-only",
+                "--reasoning-parser",
+                "qwen3",
+                "--enable-auto-tool-choice",
+                "--tool-call-parser",
+                "qwen3_coder",
+                "--speculative-config",
+                "{\"method\": \"mtp\", \"num_speculative_tokens\": 3}"
+              ]
+            },
+            "deploy_deadline_minutes": null
+          }
+        }
+      ]
+    },
+    "qwen3.8-27b-uc-512k": {
+      "deployment_id": "golden0000000000",
+      "machine_id": "golden-m1",
+      "idle_minutes": 30,
+      "deploy_deadline_s": 1800,
+      "gpu": {
+        "id": "G4",
+        "vram_gib": 96.0
+      },
+      "engines_disk_gib": {
+        "vllm": 12.0
+      },
+      "disk_need_gib": 43.0,
+      "instances": [
+        {
+          "entry_id": "qwen3.8-27b-uc-512k",
+          "served_name": "qwen3.8-27b-512k",
+          "kind": "llm",
+          "engine": "vllm",
+          "vram_share": 0.92,
+          "entry": {
+            "id": "qwen3.8-27b-uc-512k",
+            "name": "Qwen3.8-27B 无审查版（512K）",
+            "kind": "llm",
+            "engine": "vllm",
+            "served_name": "qwen3.8-27b-512k",
+            "vram_gib": 55.0,
+            "disk_gib": 31.0,
+            "repo": "dancinlab/Qwen3.8-27B-Uncensored-FP8",
+            "revision": "728b2ac520a3e61ca715dab8d219be89b558ba4f",
+            "engine_args": {
+              "max_model_len": 524288,
+              "env": {
+                "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1"
+              },
+              "extra_args": [
+                "--hf-overrides",
+                "{\"text_config\": {\"rope_parameters\": {\"mrope_interleaved\": true, \"mrope_section\": [11, 11, 10], \"rope_type\": \"yarn\", \"rope_theta\": 10000000, \"partial_rotary_factor\": 0.25, \"factor\": 2.0, \"original_max_position_embeddings\": 262144}}}",
+                "--kv-cache-dtype",
+                "fp8",
+                "--enable-prefix-caching",
+                "--max-num-seqs",
+                "4",
+                "--language-model-only",
+                "--reasoning-parser",
+                "qwen3",
+                "--enable-auto-tool-choice",
+                "--tool-call-parser",
+                "qwen3_coder",
+                "--speculative-config",
+                "{\"method\": \"mtp\", \"num_speculative_tokens\": 3}"
+              ]
+            },
+            "deploy_deadline_minutes": null
+          }
+        }
+      ]
+    },
+    "qwen3.8-27b-official-1m": {
+      "deployment_id": "golden0000000000",
+      "machine_id": "golden-m1",
+      "idle_minutes": 30,
+      "deploy_deadline_s": 1800,
+      "gpu": {
+        "id": "G4",
+        "vram_gib": 96.0
+      },
+      "engines_disk_gib": {
+        "vllm": 12.0
+      },
+      "disk_need_gib": 43.0,
+      "instances": [
+        {
+          "entry_id": "qwen3.8-27b-official-1m",
+          "served_name": "qwen3.8-27b-official",
+          "kind": "llm",
+          "engine": "vllm",
+          "vram_share": 0.92,
+          "entry": {
+            "id": "qwen3.8-27b-official-1m",
+            "name": "Qwen3.8-27B 官方版",
+            "kind": "llm",
+            "engine": "vllm",
+            "served_name": "qwen3.8-27b-official",
+            "vram_gib": 65.0,
+            "disk_gib": 31.0,
+            "repo": "Qwen/Qwen3.8-27B-FP8",
+            "revision": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",
+            "engine_args": {
+              "max_model_len": 1000000,
+              "env": {
+                "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1"
+              },
+              "extra_args": [
+                "--hf-overrides",
+                "{\"text_config\": {\"rope_parameters\": {\"mrope_interleaved\": true, \"mrope_section\": [11, 11, 10], \"rope_type\": \"yarn\", \"rope_theta\": 10000000, \"partial_rotary_factor\": 0.25, \"factor\": 4.0, \"original_max_position_embeddings\": 262144}}}",
+                "--kv-cache-dtype",
+                "fp8",
+                "--enable-prefix-caching",
+                "--max-num-seqs",
+                "4",
+                "--language-model-only",
+                "--reasoning-parser",
+                "qwen3",
+                "--enable-auto-tool-choice",
+                "--tool-call-parser",
+                "qwen3_coder",
+                "--speculative-config",
+                "{\"method\": \"mtp\", \"num_speculative_tokens\": 3}"
+              ]
+            },
+            "deploy_deadline_minutes": null
+          }
+        }
+      ]
+    },
+    "qwen3-8b-fp8": {
+      "deployment_id": "golden0000000000",
+      "machine_id": "golden-m1",
+      "idle_minutes": 30,
+      "deploy_deadline_s": 1800,
+      "gpu": {
+        "id": "G4",
+        "vram_gib": 96.0
+      },
+      "engines_disk_gib": {
+        "vllm": 12.0
+      },
+      "disk_need_gib": 22.0,
+      "instances": [
+        {
+          "entry_id": "qwen3-8b-fp8",
+          "served_name": "qwen3-8b",
+          "kind": "llm",
+          "engine": "vllm",
+          "vram_share": 0.92,
+          "entry": {
+            "id": "qwen3-8b-fp8",
+            "name": "Qwen3-8B FP8",
+            "kind": "llm",
+            "engine": "vllm",
+            "served_name": "qwen3-8b",
+            "vram_gib": 18.0,
+            "disk_gib": 10.0,
+            "repo": "Qwen/Qwen3-8B-FP8",
+            "revision": "220b46e3b2180893580a4454f21f22d3ebb187d3",
+            "engine_args": {
+              "max_model_len": 32768,
+              "env": {},
+              "extra_args": [
+                "--kv-cache-dtype",
+                "fp8",
+                "--enable-prefix-caching",
+                "--max-num-seqs",
+                "4",
+                "--reasoning-parser",
+                "qwen3",
+                "--enable-auto-tool-choice",
+                "--tool-call-parser",
+                "hermes"
+              ]
+            },
+            "deploy_deadline_minutes": null
+          }
+        }
+      ]
+    },
+    "qwen-image-2.1-uc": {
+      "deployment_id": "golden0000000000",
+      "machine_id": "golden-m1",
+      "idle_minutes": 30,
+      "deploy_deadline_s": 3600,
+      "gpu": {
+        "id": "G4",
+        "vram_gib": 96.0
+      },
+      "engines_disk_gib": {
+        "comfyui": 8.0
+      },
+      "disk_need_gib": 74.0,
+      "instances": [
+        {
+          "entry_id": "qwen-image-2.1-uc",
+          "served_name": "qwen-image-2.1",
+          "kind": "image",
+          "engine": "comfyui",
+          "vram_share": 0.625,
+          "entry": {
+            "id": "qwen-image-2.1-uc",
+            "name": "Qwen-Image 2.1 无审查完整版",
+            "kind": "image",
+            "engine": "comfyui",
+            "served_name": "qwen-image-2.1",
+            "vram_gib": 60.0,
+            "disk_gib": 66.0,
+            "repo": null,
+            "revision": null,
+            "engine_args": {
+              "comfyui": {
+                "repo": "https://github.com/Comfy-Org/ComfyUI.git",
+                "ref": "da8bd08e48deee74d9f6c3bc00aed365b00ec209",
+                "extra_args": []
+              },
+              "python": "3.14",
+              "torch": {
+                "index": "https://download.pytorch.org/whl/cu130",
+                "packages": [
+                  "torch==2.14.1",
+                  "torchvision==0.29.1",
+                  "torchaudio==2.11.0"
+                ]
+              },
+              "extra_packages": [
+                "gguf==0.19.0",
+                "huggingface_hub[hf_xet]"
+              ],
+              "max_run_minutes": 60,
+              "files": [
+                {
+                  "role": "unet_gguf",
+                  "repo": "0xSojalSec/Qwen-Image-2.1-Uncensored-HF",
+                  "revision": "d94be5d7a09b47b0211b03d0f23d20bc18203358",
+                  "path": "qwen-image-2.1-UC-BF16.gguf",
+                  "sha256": "f151c683a8aed4b310777017ebbbe3f2180f1180f7867115171adb7d50b0762a",
+                  "bytes": 14230272800,
+                  "target": "gguf_src/qwen-image-2.1-UC-BF16.gguf"
+                },
+                {
+                  "role": "clip",
+                  "repo": "Comfy-Org/Qwen-Image-2.1",
+                  "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+                  "path": "text_encoders/qwen3vl_8b_bf16.safetensors",
+                  "sha256": "68bdc82bc1b66851162ae656225e7e2068166b603db19bd5d5a3b90eb12669a9",
+                  "bytes": 17534334616,
+                  "target": "text_encoders/qwen3vl_8b_bf16.safetensors"
+                },
+                {
+                  "role": "vae",
+                  "repo": "Comfy-Org/Qwen-Image-2.1",
+                  "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+                  "path": "vae/qwen_image_2.1_vae_bf16.safetensors",
+                  "sha256": "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9",
+                  "bytes": 675509688,
+                  "target": "vae/qwen_image_2.1_vae_bf16.safetensors"
+                },
+                {
+                  "role": "pe_t2i",
+                  "repo": "Comfy-Org/Qwen-Image-2.1",
+                  "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+                  "path": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors",
+                  "sha256": "9182abae56fe05459840a86d22abd21f972061c92fce032630af680c8c5178d3",
+                  "bytes": 9471072252,
+                  "target": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors"
+                },
+                {
+                  "role": "pe_i2i",
+                  "repo": "Comfy-Org/Qwen-Image-2.1",
+                  "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+                  "path": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors",
+                  "sha256": "32707d01b427e488af252b95c551989aad59f9fec611a694f5db6bde7f0f1f6c",
+                  "bytes": 9471072252,
+                  "target": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors"
+                },
+                {
+                  "role": "upscale_unet",
+                  "repo": "Comfy-Org/SeedVR2",
+                  "revision": "df48879708206a403d2a61acd55578c2e80fd233",
+                  "path": "diffusion_models/seedvr2_3b_int8_convrot.safetensors",
+                  "sha256": "c3dec8bcc5916843a8a858572970597462e1f2dc598d6dfd818f6cd40f53a157",
+                  "bytes": 3458259704,
+                  "target": "diffusion_models/seedvr2_3b_int8_convrot.safetensors"
+                },
+                {
+                  "role": "upscale_vae",
+                  "repo": "Comfy-Org/SeedVR2",
+                  "revision": "df48879708206a403d2a61acd55578c2e80fd233",
+                  "path": "vae/seedvr2_ema_vae_fp16.safetensors",
+                  "sha256": "20678548f420d98d26f11442d3528f8b8c94e57ee046ef93dbb7633da8612ca1",
+                  "bytes": 501324814,
+                  "target": "vae/seedvr2_ema_vae_fp16.safetensors"
+                }
+              ],
+              "convert": [
+                {
+                  "source": "unet_gguf",
+                  "target": "diffusion_models/qwen-image-2.1-UC-BF16.safetensors",
+                  "bytes": 14230284584,
+                  "sha256": "faa442cc1a1724dd1972aadbdad782e998053e97948f9dde4a4fc341bcb6b21f",
+                  "remove_source": true
+                }
+              ],
+              "smoke": {
+                "timeout_s": 900,
+                "graph": {
+                  "pe_clip": {
+                    "class_type": "CLIPLoader",
+                    "inputs": {
+                      "clip_name": "qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors",
+                      "type": "stable_diffusion",
+                      "device": "default"
+                    }
+                  },
+                  "pe_text": {
+                    "class_type": "TextGenerate",
+                    "inputs": {
+                      "clip": [
+                        "pe_clip",
+                        0
+                      ],
+                      "prompt": "a red apple on a wooden table",
+                      "system_prompt": "Describe the image in one short English sentence.",
+                      "max_length": 16,
+                      "sampling_mode": "off",
+                      "thinking": false,
+                      "use_default_template": true,
+                      "mtp": "auto"
+                    }
+                  },
+                  "unet": {
+                    "class_type": "UNETLoader",
+                    "inputs": {
+                      "unet_name": "qwen-image-2.1-UC-BF16.safetensors",
+                      "weight_dtype": "default"
+                    }
+                  },
+                  "clip": {
+                    "class_type": "CLIPLoader",
+                    "inputs": {
+                      "clip_name": "qwen3vl_8b_bf16.safetensors",
+                      "type": "qwen_image",
+                      "device": "default"
+                    }
+                  },
+                  "vae": {
+                    "class_type": "VAELoader",
+                    "inputs": {
+                      "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+                    }
+                  },
+                  "encode": {
+                    "class_type": "TextEncodeQwenImage21",
+                    "inputs": {
+                      "clip": [
+                        "clip",
+                        0
+                      ],
+                      "prompt": [
+                        "pe_text",
+                        0
+                      ],
+                      "negative_prompt": "",
+                      "vae": [
+                        "vae",
+                        0
+                      ],
+                      "resolution": 0
+                    }
+                  },
+                  "latent": {
+                    "class_type": "EmptyLatentImage",
+                    "inputs": {
+                      "width": 512,
+                      "height": 512,
+                      "batch_size": 1
+                    }
+                  },
+                  "sample": {
+                    "class_type": "KSampler",
+                    "inputs": {
+                      "model": [
+                        "unet",
+                        0
+                      ],
+                      "positive": [
+                        "encode",
+                        0
+                      ],
+                      "negative": [
+                        "encode",
+                        1
+                      ],
+                      "latent_image": [
+                        "latent",
+                        0
+                      ],
+                      "seed": 1,
+                      "steps": 2,
+                      "cfg": 1.0,
+                      "sampler_name": "euler",
+                      "scheduler": "simple",
+                      "denoise": 1.0
+                    }
+                  },
+                  "decode": {
+                    "class_type": "VAEDecode",
+                    "inputs": {
+                      "samples": [
+                        "sample",
+                        0
+                      ],
+                      "vae": [
+                        "vae",
+                        0
+                      ]
+                    }
+                  },
+                  "up_vae": {
+                    "class_type": "VAELoader",
+                    "inputs": {
+                      "vae_name": "seedvr2_ema_vae_fp16.safetensors"
+                    }
+                  },
+                  "up_unet": {
+                    "class_type": "UNETLoader",
+                    "inputs": {
+                      "unet_name": "seedvr2_3b_int8_convrot.safetensors",
+                      "weight_dtype": "default"
+                    }
+                  },
+                  "up_resize": {
+                    "class_type": "ResizeImageMaskNode",
+                    "inputs": {
+                      "input": [
+                        "decode",
+                        0
+                      ],
+                      "resize_type": "scale longer dimension",
+                      "resize_type.longer_size": 1024,
+                      "scale_method": "lanczos"
+                    }
+                  },
+                  "up_pre": {
+                    "class_type": "SeedVR2Preprocess",
+                    "inputs": {
+                      "resized_images": [
+                        "up_resize",
+                        0
+                      ]
+                    }
+                  },
+                  "up_enc": {
+                    "class_type": "VAEEncodeTiled",
+                    "inputs": {
+                      "pixels": [
+                        "up_pre",
+                        0
+                      ],
+                      "vae": [
+                        "up_vae",
+                        0
+                      ],
+                      "tile_size": 512,
+                      "overlap": 128,
+                      "temporal_size": 4096,
+                      "temporal_overlap": 8
+                    }
+                  },
+                  "up_cond": {
+                    "class_type": "SeedVR2Conditioning",
+                    "inputs": {
+                      "model": [
+                        "up_unet",
+                        0
+                      ],
+                      "vae_conditioning": [
+                        "up_enc",
+                        0
+                      ]
+                    }
+                  },
+                  "up_sample": {
+                    "class_type": "KSampler",
+                    "inputs": {
+                      "model": [
+                        "up_unet",
+                        0
+                      ],
+                      "positive": [
+                        "up_cond",
+                        0
+                      ],
+                      "negative": [
+                        "up_cond",
+                        1
+                      ],
+                      "latent_image": [
+                        "up_enc",
+                        0
+                      ],
+                      "seed": 1,
+                      "steps": 1,
+                      "cfg": 1.0,
+                      "sampler_name": "euler",
+                      "scheduler": "simple",
+                      "denoise": 1.0
+                    }
+                  },
+                  "up_dec": {
+                    "class_type": "VAEDecodeTiled",
+                    "inputs": {
+                      "samples": [
+                        "up_sample",
+                        0
+                      ],
+                      "vae": [
+                        "up_vae",
+                        0
+                      ],
+                      "tile_size": 512,
+                      "overlap": 128,
+                      "temporal_size": 4096,
+                      "temporal_overlap": 8
+                    }
+                  },
+                  "up_post": {
+                    "class_type": "SeedVR2PostProcessing",
+                    "inputs": {
+                      "images": [
+                        "up_dec",
+                        0
+                      ],
+                      "original_resized_images": [
+                        "up_resize",
+                        0
+                      ],
+                      "color_correction_method": "none"
+                    }
+                  },
+                  "save": {
+                    "class_type": "SaveImage",
+                    "inputs": {
+                      "images": [
+                        "up_post",
+                        0
+                      ],
+                      "filename_prefix": ""
+                    }
+                  }
+                }
+              }
+            },
+            "deploy_deadline_minutes": 60.0
+          }
+        }
+      ]
+    },
+    "minimax-h3": {
+      "deployment_id": "golden0000000000",
+      "machine_id": "golden-m1",
+      "idle_minutes": 30,
+      "deploy_deadline_s": 5400,
+      "gpu": {
+        "id": "G4",
+        "vram_gib": 96.0
+      },
+      "engines_disk_gib": {
+        "comfyui": 8.0
+      },
+      "disk_need_gib": 83.0,
+      "instances": [
+        {
+          "entry_id": "minimax-h3",
+          "served_name": "minimax-h3",
+          "kind": "video",
+          "engine": "comfyui",
+          "vram_share": 0.8333,
+          "entry": {
+            "id": "minimax-h3",
+            "name": "MiniMax H3 视频",
+            "kind": "video",
+            "engine": "comfyui",
+            "served_name": "minimax-h3",
+            "vram_gib": 80.0,
+            "disk_gib": 75.0,
+            "repo": null,
+            "revision": null,
+            "engine_args": {
+              "comfyui": {
+                "repo": "https://github.com/Comfy-Org/ComfyUI.git",
+                "ref": "da8bd08e48deee74d9f6c3bc00aed365b00ec209",
+                "extra_args": []
+              },
+              "python": "3.14",
+              "torch": {
+                "index": "https://download.pytorch.org/whl/cu130",
+                "packages": [
+                  "torch==2.14.1",
+                  "torchvision==0.29.1",
+                  "torchaudio==2.11.0"
+                ]
+              },
+              "extra_packages": [
+                "gguf==0.19.0",
+                "huggingface_hub[hf_xet]"
+              ],
+              "max_run_minutes": 60,
+              "custom_nodes": [
+                {
+                  "name": "h3_router",
+                  "source": "comfy_assets/custom_nodes/h3_router"
+                }
+              ],
+              "workflows": [
+                {
+                  "name": "h3_auto_api.json",
+                  "source": "comfy_assets/workflows/h3_auto_api.json"
+                }
+              ],
+              "files": [
+                {
+                  "role": "text_encoder",
+                  "repo": "Comfy-Org/MiniMax-H3",
+                  "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+                  "path": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+                  "sha256": "35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6",
+                  "bytes": 15687142551,
+                  "target": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+                },
+                {
+                  "role": "video_vae",
+                  "repo": "Comfy-Org/MiniMax-H3",
+                  "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+                  "path": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+                  "sha256": "52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e",
+                  "bytes": 2811065184,
+                  "target": "vae/minimax_h3_video_vae_int8_convrot.safetensors"
+                },
+                {
+                  "role": "sol_vae",
+                  "repo": "Comfy-Org/MiniMax-H3",
+                  "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+                  "path": "vae/minimax_h3_sol_vae_int8_convrot.safetensors",
+                  "sha256": "a742069ba173bc3aba64cf8d8289d073e0818f2753f2fc2768f0342645089682",
+                  "bytes": 1988306504,
+                  "target": "vae/minimax_h3_sol_vae_int8_convrot.safetensors"
+                },
+                {
+                  "role": "audio_vae",
+                  "repo": "Comfy-Org/MiniMax-H3",
+                  "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+                  "path": "vae/minimax_h3_audio_vae_fp32.safetensors",
+                  "sha256": "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48",
+                  "bytes": 605254808,
+                  "target": "vae/minimax_h3_audio_vae_fp32.safetensors"
+                },
+                {
+                  "role": "unet_fl2va",
+                  "repo": "Comfy-Org/MiniMax-H3",
+                  "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+                  "path": "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                  "sha256": "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a",
+                  "bytes": 20970379616,
+                  "target": "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+                },
+                {
+                  "role": "unet_ref2va",
+                  "repo": "Comfy-Org/MiniMax-H3",
+                  "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+                  "path": "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+                  "sha256": "9255f52b6677845ad238f20dfaafa94727053694127ab7f255c048f0f9365779",
+                  "bytes": 20970379616,
+                  "target": "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+                },
+                {
+                  "role": "controlnet",
+                  "repo": "Comfy-Org/MiniMax-H3",
+                  "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+                  "path": "model_patches/minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors",
+                  "sha256": "890af58bb350f0c2f6c409b1c67ea8f4196654297d037769b72de1e6f504c612",
+                  "bytes": 4531220608,
+                  "target": "model_patches/minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors"
+                },
+                {
+                  "role": "lora_fl2va",
+                  "repo": "lightx2v/Minimax-h3-Turbo",
+                  "revision": "ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e",
+                  "path": "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
+                  "sha256": "2d8e2235c2f24c44507ab762f7b48e6f80dcd6cca3d304b9eb80212be2d93fd2",
+                  "bytes": 2115772012,
+                  "target": "loras/minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors"
+                },
+                {
+                  "role": "lora_ref2va",
+                  "repo": "lightx2v/Minimax-h3-Turbo",
+                  "revision": "ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e",
+                  "path": "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
+                  "sha256": "e56863a7524e0300729cbb7b64cc8b548d90698c1abbf7d83898b0122fbe1e81",
+                  "bytes": 1956193000,
+                  "target": "loras/minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors"
+                },
+                {
+                  "role": "depth",
+                  "repo": "Comfy-Org/Depth-Anything-3",
+                  "revision": "8265be070134dc7459217308cdc03109bde199b0",
+                  "path": "geometry_estimation/depth_anything_3_mono_large.safetensors",
+                  "sha256": "9b44eda5bedba5b4e125686fdb79d1db309c1b9785277576eb930f885b008f96",
+                  "bytes": 1336748056,
+                  "target": "geometry_estimation/depth_anything_3_mono_large.safetensors"
+                },
+                {
+                  "role": "upscaler",
+                  "repo": "LBH-123-AI/Minimax_h3_latent_Upscaler",
+                  "revision": "85a0187096046badc0a71ab6bd6be182ab06c0f4",
+                  "path": "minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
+                  "sha256": "4f57821f5837f32f7142b67d815606dbd7550f194e5c769f7d6c3f83b146a5e6",
+                  "bytes": 690592992,
+                  "target": "latent_upscale_models/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
+                }
+              ],
+              "smoke": {
+                "timeout_s": 900,
+                "graph": {
+                  "router": {
+                    "class_type": "H3AutoRouter",
+                    "inputs": {
+                      "prompt": "a red ball rolling on a wooden table",
+                      "mode": "t2v",
+                      "images": "",
+                      "ref_videos": "",
+                      "ref_audios": "",
+                      "control_video": "",
+                      "control_type": "depth",
+                      "seconds": 0.0,
+                      "aspect_ratio": "16:9",
+                      "megapixels": 0.25,
+                      "upscale": 1.0,
+                      "turbo": true,
+                      "sparse_attn": true,
+                      "fast_decode": true,
+                      "steps": 2,
+                      "shift": 0.0,
+                      "seed": 1
+                    }
+                  },
+                  "clip": {
+                    "class_type": "CLIPLoader",
+                    "inputs": {
+                      "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+                      "type": "minimax",
+                      "device": "default"
+                    }
+                  },
+                  "vae": {
+                    "class_type": "VAELoader",
+                    "inputs": {
+                      "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+                    }
+                  },
+                  "sol_vae": {
+                    "class_type": "VAELoader",
+                    "inputs": {
+                      "vae_name": "minimax_h3_sol_vae_int8_convrot.safetensors"
+                    }
+                  },
+                  "audio_vae": {
+                    "class_type": "VAELoader",
+                    "inputs": {
+                      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+                    }
+                  },
+                  "unet": {
+                    "class_type": "UNETLoader",
+                    "inputs": {
+                      "unet_name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                      "weight_dtype": "default"
+                    }
+                  },
+                  "lora": {
+                    "class_type": "LoraLoaderModelOnly",
+                    "inputs": {
+                      "model": [
+                        "unet",
+                        0
+                      ],
+                      "lora_name": "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
+                      "strength_model": [
+                        "router",
+                        15
+                      ]
+                    }
+                  },
+                  "shift": {
+                    "class_type": "MiniMaxH3SigmaShift",
+                    "inputs": {
+                      "model": [
+                        "lora",
+                        0
+                      ],
+                      "shift_video": [
+                        "router",
+                        14
+                      ],
+                      "shift_audio": 3.0
+                    }
+                  },
+                  "sparse_attn": {
+                    "class_type": "BlockSparseAttention",
+                    "inputs": {
+                      "model": [
+                        "shift",
+                        0
+                      ],
+                      "selection": "sol-attn",
+                      "selection.tau": 1.3,
+                      "start_percent": 0.2,
+                      "end_percent": 1.0,
+                      "dense_blocks": "",
+                      "min_tokens": 12288,
+                      "extra_tokens": 256,
+                      "sink_conditioning": "exact_kv_and_rows",
+                      "verbose": false
+                    }
+                  },
+                  "i2v": {
+                    "class_type": "MiniMaxH3ImageToVideo",
+                    "inputs": {
+                      "clip": [
+                        "clip",
+                        0
+                      ],
+                      "vae": [
+                        "vae",
+                        0
+                      ],
+                      "prompt": [
+                        "router",
+                        7
+                      ],
+                      "width": 672,
+                      "height": 384,
+                      "length": 22
+                    }
+                  },
+                  "noise": {
+                    "class_type": "RandomNoise",
+                    "inputs": {
+                      "noise_seed": [
+                        "router",
+                        16
+                      ]
+                    }
+                  },
+                  "sampler": {
+                    "class_type": "KSamplerSelect",
+                    "inputs": {
+                      "sampler_name": "euler"
+                    }
+                  },
+                  "scheduler": {
+                    "class_type": "BasicScheduler",
+                    "inputs": {
+                      "model": [
+                        "sparse_attn",
+                        0
+                      ],
+                      "scheduler": "simple",
+                      "steps": [
+                        "router",
+                        13
+                      ],
+                      "denoise": 1.0
+                    }
+                  },
+                  "guider": {
+                    "class_type": "BasicGuider",
+                    "inputs": {
+                      "model": [
+                        "sparse_attn",
+                        0
+                      ],
+                      "conditioning": [
+                        "i2v",
+                        0
+                      ]
+                    }
+                  },
+                  "sample": {
+                    "class_type": "SamplerCustomAdvanced",
+                    "inputs": {
+                      "noise": [
+                        "noise",
+                        0
+                      ],
+                      "guider": [
+                        "guider",
+                        0
+                      ],
+                      "sampler": [
+                        "sampler",
+                        0
+                      ],
+                      "sigmas": [
+                        "scheduler",
+                        0
+                      ],
+                      "latent_image": [
+                        "i2v",
+                        1
+                      ]
+                    }
+                  },
+                  "decode": {
+                    "class_type": "VAEDecode",
+                    "inputs": {
+                      "samples": [
+                        "sample",
+                        0
+                      ],
+                      "vae": [
+                        "sol_vae",
+                        0
+                      ]
+                    }
+                  },
+                  "decode_audio": {
+                    "class_type": "VAEDecodeAudio",
+                    "inputs": {
+                      "samples": [
+                        "sample",
+                        0
+                      ],
+                      "vae": [
+                        "audio_vae",
+                        0
+                      ]
+                    }
+                  },
+                  "video": {
+                    "class_type": "CreateVideo",
+                    "inputs": {
+                      "images": [
+                        "decode",
+                        0
+                      ],
+                      "audio": [
+                        "decode_audio",
+                        0
+                      ],
+                      "fps": 24.0
+                    }
+                  },
+                  "save": {
+                    "class_type": "SaveVideo",
+                    "inputs": {
+                      "video": [
+                        "video",
+                        0
+                      ],
+                      "filename_prefix": "",
+                      "format": "mp4",
+                      "format.codec": "h264"
+                    }
+                  }
+                }
+              }
+            },
+            "deploy_deadline_minutes": 90.0
+          }
+        }
+      ]
+    }
+  }
+}

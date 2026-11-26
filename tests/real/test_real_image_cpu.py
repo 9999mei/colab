@@ -18,7 +18,6 @@ import shutil
 import struct
 import subprocess
 import threading
-import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -32,7 +31,8 @@ from manager.colab_lib import CcuSnapshot
 from manager.contract import AuthStatus, InstanceState, MachinePhase, PresetDraft, PresetMachineDraft
 from manager.server import ManagerServer
 from scripts.gate import comfy_cpu
-from tests.real import PROJECT_ROOT, build_real_app, isolated_real_dir, make_isolated_config
+from tests.real import PROJECT_ROOT, build_real_app, isolated_real_dir, make_isolated_config, say
+from tests.real.generate_jobs import submit_job, wait_job
 from tests.real.test_real_comfy_cpu import _SimpleWsClient, _UnixToTcpBridge, _http_call, _make_solid_rgb_png, _multipart_png
 from tests.real.test_real_video_cpu import _calls_by_node, _read_fake_calls, _start_comfy_cpu, _stop_proc, _unpack_bundle_extra
 
@@ -146,10 +146,11 @@ class TestRealImageCpu(unittest.TestCase):
                                             body=b'{"free_memory": true, "unload_models": true}')
                     self.assertEqual(st_free, 200)  # drop ComfyUI's cache: every branch runs its own nodes
                     fake_log.write_text("", encoding="utf-8")
-                    st_sub, sub = call("POST", base + "/jobs", {"client_id": "rt-d-tab", "params": {**defaults, **params}})
-                    self.assertEqual(st_sub, 200, f"{case}: {sub}")
-                    job = self._wait_job(call, base, sub["prompt_id"], case, work)
-                    return job, _read_fake_calls(fake_log), frames.executed_nodes(sub["prompt_id"])
+                    body = {"client_id": "rt-d-tab", "params": {**defaults, **params}}
+                    prompt_id = submit_job(call, base, body, case, timeout_s=600, poll_s=0.2, log=say)
+                    job = wait_job(call, base, prompt_id, case, timeout_s=600, poll_s=0.2, log=say)
+                    self.assertEqual(job["status"], "completed", f"{case}: {job['error']}\n{(work / 'comfy.log').read_text()[-3000:]}")
+                    return job, _read_fake_calls(fake_log), frames.executed_nodes(prompt_id)
 
                 # 1. Text-to-image, prompt enhancer on (the node's default): the t2i enhancer runs.
                 job, calls, executed = run("t2i", prompt="雨后江南古镇", aspect_ratio="16:9", seed=7, steps=3)
@@ -219,18 +220,6 @@ class TestRealImageCpu(unittest.TestCase):
             app.deploy._persist_locked()
             app.deploy._republish_routes()
         return mid
-
-    def _wait_job(self, call: Any, base: str, prompt_id: str, case: str, work: Path) -> dict[str, Any]:
-        deadline = time.monotonic() + 600
-        while time.monotonic() < deadline:
-            st, jobs = call("GET", base + "/jobs")
-            self.assertEqual(st, 200, jobs)
-            job = next((j for j in jobs["jobs"] if j["id"] == prompt_id), None)
-            if job is not None and job["status"] in ("completed", "failed", "cancelled"):
-                self.assertEqual(job["status"], "completed", f"{case}: {job['error']}\n{(work / 'comfy.log').read_text()[-3000:]}")
-                return job
-            time.sleep(0.2)  # polling the instance's job list until the condition holds
-        self.fail(f"{case}: job {prompt_id} did not finish in 600 s")
 
     def _media_size(self, call: Any, job: dict[str, Any]) -> tuple[int, int]:
         self.assertEqual(job["media"]["kind"], "image")

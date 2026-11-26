@@ -44,14 +44,14 @@ class _FakeSequentialEngine(Engine):
         self.events.append(f"start:{inst.entry_id}")
         return type("_Proc", (), {"poll": lambda self: None, "returncode": None})()
 
-    def is_healthy(self, inst: InstancePlan) -> bool:
+    def probe_health(self, inst: InstancePlan) -> str | None:
         n = self.health_calls.get(inst.entry_id, 0) + 1
         self.health_calls[inst.entry_id] = n
         # First check is before start(), then wait loop polls until healthy_after_polls.
         ready = n > self.healthy_after_polls
         if ready:
             self.events.append(f"healthy:{inst.entry_id}")
-        return ready
+        return None if ready else "ConnectionRefusedError: not listening yet"
 
     def measure(self, inst: InstancePlan) -> dict[str, Any]:
         return {"busy": False, "activity": "idle", "view": {}}
@@ -166,8 +166,8 @@ class TestAgentPlan(unittest.TestCase):
                 clock.advance(50.0)  # Total 110s > 100s deploy_deadline_s!
                 return Path("/tmp_unused") / inst.entry_id
 
-            def is_healthy(self, inst: InstancePlan) -> bool:
-                return False
+            def probe_health(self, inst: InstancePlan) -> str | None:
+                return "ConnectionRefusedError: not listening"
 
         eng = _SlowPrepareEngine([], healthy_after_polls=999)
         with tempfile.TemporaryDirectory() as td:

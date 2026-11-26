@@ -151,6 +151,7 @@ class ErrorCode(StrEnum):
     unsupported_media_type = "unsupported_media_type"
     internal = "internal"
     upstream = "upstream"
+    upstream_timeout = "upstream_timeout"  # the instance did not answer within the manager's bound
     vm_unreachable = "vm_unreachable"
     catalog_changed = "catalog_changed"
     catalog_unavailable = "catalog_unavailable"
@@ -176,6 +177,7 @@ ERROR_STATUS: dict[ErrorCode, int] = {
     ErrorCode.unsupported_media_type: 415,
     ErrorCode.internal: 500,
     ErrorCode.upstream: 502,
+    ErrorCode.upstream_timeout: 504,
     ErrorCode.vm_unreachable: 503,
     ErrorCode.catalog_changed: 409,
     ErrorCode.catalog_unavailable: 409,

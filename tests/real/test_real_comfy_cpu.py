@@ -9,6 +9,8 @@ and verifies live:
   4. Management API `POST /api/gateway/test` returning 64x48 `ImageTestResult` + `consolesmoke_*` cleanup
   5. `ComfyEngine.measure()` against real `/api/jobs` (`busy`, `images_done` excluding smoke)
   6. Decision #13 `ComfyEngine.can_reuse()` reusing matching live ComfyUI & rejecting mismatch
+  7. The watch loop's health rule (agent/health.py) on the real process: frozen (SIGSTOP) -> a logged,
+     tolerated miss; resumed -> recovery; killed (SIGKILL) -> failed at once, naming the signal
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import json
 import os
 import select
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -33,6 +36,7 @@ from typing import Any
 from unittest.mock import patch
 
 from agent.engines.comfy import ComfyEngine
+from agent.health import InstanceHealth
 from agent.plan import InstancePlan
 from manager import vm
 from manager.colab_lib import CcuSnapshot
@@ -350,7 +354,7 @@ def main() -> int:
                 pass
             time.sleep(0.5)
         assert ready, f"ComfyUI --cpu did not become ready within 90s"
-        print(f"[CPU-REAL 1/6] ComfyUI --cpu ready on 127.0.0.1:{comfy_port} in {time.monotonic() - t0:.1f}s")
+        print(f"[CPU-REAL 1/7] ComfyUI --cpu ready on 127.0.0.1:{comfy_port} in {time.monotonic() - t0:.1f}s")
 
         # 2. Bridge AF_UNIX socket -> 127.0.0.1:<comfy_port> & test verify_comfyui_identity
         sock_path = REAL_CPU_TMP / "comfy.sock"
@@ -361,7 +365,7 @@ def main() -> int:
         ):
             assert verify_comfyui_identity(sock_path, dep_id, entry_id), "identity check should PASS"
             assert not verify_comfyui_identity(sock_path, "dep-forged", entry_id), "forged dep must FAIL"
-        print("[CPU-REAL 2/6] verify_comfyui_identity PASS (matching dir=True, forged=False)")
+        print("[CPU-REAL 2/7] verify_comfyui_identity PASS (matching dir=True, forged=False)")
 
         # 3. Boot isolated real ManagerApp + GatewayServer + ManagerServer on ephemeral ports
         base_cfg = Config.from_env(project_root=PROJECT_ROOT)
@@ -459,7 +463,7 @@ def main() -> int:
             gw_port, "GET", f"/image/{served_name}/system_stats", headers={"x-api-key": api_key}
         )
         assert st_bearer == 200 and st_xkey == 200
-        print("[CPU-REAL 3/6] Gateway auth PASS (Bearer=200, x-api-key=200, HTTP/WS no-key=401)")
+        print("[CPU-REAL 3/7] Gateway auth PASS (Bearer=200, x-api-key=200, HTTP/WS no-key=401)")
 
         # 5. Real WS server-first + multipart /upload/image + /prompt + live frames + inverted /view PNG
         client_id = f"real-cpu-{uuid.uuid4().hex[:8]}"
@@ -547,7 +551,7 @@ def main() -> int:
                 f"expected inverted RGB ~(245,235,15), got {rgb}"
             )
             print(
-                f"[CPU-REAL 4/6] Upload+Prompt+WS+View PASS (ws_events={seen_types}, out={w}x{h} rgb={rgb})"
+                f"[CPU-REAL 4/7] Upload+Prompt+WS+View PASS (ws_events={seen_types}, out={w}x{h} rgb={rgb})"
             )
         finally:
             ws.close()
@@ -573,7 +577,7 @@ def main() -> int:
         assert leftover_smoke == [], f"smoke outputs leaked: {leftover_smoke}"
         assert list(output_dir.glob("realuser_*")), "user render output should remain"
         print(
-            f"[CPU-REAL 5/6] POST /api/gateway/test PASS (64x48 in {test_res.elapsed_s}s, 0 consolesmoke_ leftovers)"
+            f"[CPU-REAL 5/7] POST /api/gateway/test PASS (64x48 in {test_res.elapsed_s}s, 0 consolesmoke_ leftovers)"
         )
 
         # 7. ComfyEngine.measure() against real /api/jobs + Decision #13 can_reuse()
@@ -614,8 +618,31 @@ def main() -> int:
             assert "其他 ComfyUI" in str(exc)
 
         print(
-            f"[CPU-REAL 6/6] ComfyEngine.measure + Decision #13 can_reuse PASS (images_done={metrics['view']['images_done']})"
+            f"[CPU-REAL 6/7] ComfyEngine.measure + Decision #13 can_reuse PASS (images_done={metrics['view']['images_done']})"
         )
+
+        # 8. The health rule on the real process: a frozen server keeps its process but does not answer.
+        health = InstanceHealth(entry_id, answered_at=time.monotonic())
+
+        def observe() -> Any:
+            return health.observe(now=time.monotonic(), exit_code=comfy_proc.poll(), probe=lambda: eng.probe_health(inst))
+
+        first = observe()
+        assert first.answered and first.failed is None, first
+        os.kill(comfy_proc.pid, signal.SIGSTOP)
+        try:
+            frozen = observe()
+        finally:
+            os.kill(comfy_proc.pid, signal.SIGCONT)
+        assert frozen.failed is None and "健康检查未响应（第 1 次" in (frozen.note or ""), frozen
+        assert "timed out" in (frozen.note or ""), frozen
+        resumed = observe()
+        assert resumed.answered and "健康检查恢复" in (resumed.note or ""), resumed
+        comfy_proc.kill()
+        comfy_proc.wait(timeout=5.0)
+        killed = observe()
+        assert "SIGKILL（9）" in (killed.failed or ""), killed
+        print(f"[CPU-REAL 7/7] health rule PASS (frozen: {frozen.note}; killed: {killed.failed})")
         print("REAL_COMFY_CPU_ALL_PASSED")
         return 0
     finally:

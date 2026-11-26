@@ -13,7 +13,7 @@ from typing import Any
 from comfy_assets.custom_nodes.colab_routers import NODE_CLASS_MAPPINGS
 from comfy_assets.workflows import build_qwen_image_workflow
 from manager.catalog import load_catalog
-from manager.comfy_api import ComfyApiError, PromptRejected, SubmitResult
+from manager.comfy_api import ComfyApiError, InstanceTimeout, PromptRejected, SubmitResult
 from manager.contract import ApiError, ErrorCode, InstanceState, MachinePhase, MachineAlert, ModelKind
 from manager.deploy_models import MachineInstanceRecord, MachineRecord
 from manager.generate import (
@@ -238,6 +238,15 @@ class TestGenerate(unittest.TestCase):
         with self.assertRaises(ApiError) as ctx:
             _service(deploy, instance).jobs("m1", "qwen-image-2.1-uc")
         self.assertEqual(ctx.exception.code, ErrorCode.upstream)
+
+        def busy(*_a: Any, **_k: Any) -> Any:
+            raise InstanceTimeout("实例 15 秒内未应答（GET /api/jobs）")
+
+        instance.list_jobs = busy  # type: ignore[method-assign]
+        with self.assertRaises(ApiError) as ctx:
+            _service(deploy, instance).jobs("m1", "qwen-image-2.1-uc")
+        self.assertEqual((ctx.exception.code, ctx.exception.status), (ErrorCode.upstream_timeout, 504))
+        self.assertEqual(ctx.exception.message, "读取实例任务列表失败：实例 15 秒内未应答（GET /api/jobs）")
 
 
 def render_changed() -> str:

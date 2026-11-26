@@ -21,7 +21,7 @@ from typing import Any, Protocol
 from comfy_assets.workflows.workflow_format import EntryRef, WorkflowFormatError, find_entry
 from manager import comfy_api, vm
 from manager.catalog_comfy import WORKFLOWS_PREFIX, resolve_asset_path
-from manager.comfy_api import ComfyApiError, PromptRejected
+from manager.comfy_api import ComfyApiError, InstanceTimeout, PromptRejected
 from manager.contract import (
     ActionView,
     ApiError,
@@ -114,6 +114,13 @@ def job_views(jobs: list[dict[str, Any]], media_url: Callable[[Mapping[str, str]
             )
         )
     return views
+
+
+def _upstream_error(what: str, exc: Exception) -> ApiError:
+    """A failed call to the instance; one it did not answer in time has its own code (upstream_timeout,
+    504), so a caller can tell a busy instance from a broken answer and ask again."""
+    code = ErrorCode.upstream_timeout if isinstance(exc, InstanceTimeout) else ErrorCode.upstream
+    return ApiError(code, f"{what}：{exc}")
 
 
 class GenerateService:
@@ -210,7 +217,7 @@ class GenerateService:
             info = self._object_info(offer.sock_path, offer.entry.class_type)
             return build_schema(offer.workflow_name, offer.workflow, info, offer.plan_entry or {})
         except (ComfyApiError, WorkflowSchemaError) as exc:
-            raise ApiError(ErrorCode.upstream, f"读取实例的入口节点定义失败：{exc}") from exc
+            raise _upstream_error("读取实例的入口节点定义失败", exc) from exc
 
     def submit(self, machine_id: str, entry_id: str, client_id: str, params: dict[str, Any]) -> GenerateSubmitView:
         offer = self._require(machine_id, entry_id, offered=True)  # re-checks the recorded hash
@@ -225,7 +232,7 @@ class GenerateService:
         except PromptRejected as exc:
             raise ApiError(ErrorCode.upstream_rejected, "实例拒绝了这次生成", details={"reasons": exc.reasons}) from exc
         except ComfyApiError as exc:
-            raise ApiError(ErrorCode.upstream, f"提交到实例失败：{exc.message}") from exc
+            raise _upstream_error("提交到实例失败", exc) from exc
         return GenerateSubmitView(prompt_id=result.prompt_id, number=result.number)
 
     def jobs(self, machine_id: str, entry_id: str) -> GenerateJobsView:
@@ -234,6 +241,6 @@ class GenerateService:
         try:
             jobs = self._list_jobs(offer.sock_path, limit=JOB_LIST_LIMIT)
         except ComfyApiError as exc:
-            raise ApiError(ErrorCode.upstream, f"读取实例任务列表失败：{exc.message}") from exc
+            raise _upstream_error("读取实例任务列表失败", exc) from exc
         base = media_path(machine_id, entry_id)
         return GenerateJobsView(jobs=job_views(jobs, lambda ref: f"{base}?{urllib.parse.urlencode(dict(ref))}"))

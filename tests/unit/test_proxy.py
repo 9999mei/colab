@@ -12,8 +12,8 @@ import threading
 import unittest
 from pathlib import Path
 
-from manager.proxy import ProxyRequest, UpstreamUnreachableError, forward
-from tests.fixtures.fakes import start_unix_http_server
+from manager.proxy import ProxyRequest, UnixHTTPConnection, UpstreamUnreachableError, forward
+from tests.fixtures.fakes import start_silent_unix_server, start_unix_http_server
 
 
 class _ProxyTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -21,7 +21,7 @@ class _ProxyTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
-def _start_proxy_server(sock_path: Path, drop_headers: set[str]):
+def _start_proxy_server(sock_path: Path, drop_headers: set[str], connect_timeout: float = 10.0):
     class _Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -41,7 +41,7 @@ def _start_proxy_server(sock_path: Path, drop_headers: set[str]):
                 chunked_request="chunked" in te,
             )
             try:
-                forward(sock_path, req, self, drop_headers=drop_headers)
+                forward(sock_path, req, self, drop_headers=drop_headers, connect_timeout=connect_timeout)
             except UpstreamUnreachableError as exc:
                 body = json.dumps({"error": str(exc)}).encode("utf-8")
                 self.send_response(502)
@@ -60,6 +60,54 @@ def _start_proxy_server(sock_path: Path, drop_headers: set[str]):
 
 
 class TestProxy(unittest.TestCase):
+    def test_a_bounded_request_to_an_instance_that_never_answers_ends_at_its_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            silent = start_silent_unix_server(Path(td) / "busy.sock")
+            conn = UnixHTTPConnection(silent.server.sock_path, timeout=0.2)
+            try:
+                conn.request("GET", "/system_stats", headers={"Host": "localhost"})
+                with self.assertRaises(TimeoutError):
+                    conn.getresponse()
+            finally:
+                conn.close()
+                silent.close()
+
+    def test_a_streaming_forward_outlasts_its_connect_bound(self) -> None:
+        quiet = threading.Event()
+
+        class _SlowStream(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"1\r\na\r\n")
+                self.wfile.flush()
+                # Silent for well past the forward's 0.1 s connect bound, as a long render is.
+                quiet.wait(timeout=0.5)
+                self.wfile.write(b"1\r\nb\r\n0\r\n\r\n")
+                self.wfile.flush()
+
+        with tempfile.TemporaryDirectory() as td:
+            sock = Path(td) / "up.sock"
+            up = start_unix_http_server(sock, _SlowStream)
+            psrv, port, pt = _start_proxy_server(sock, drop_headers=set(), connect_timeout=0.1)
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/view")
+                resp = conn.getresponse()
+                self.assertEqual((resp.status, resp.read()), (200, b"ab"))
+                conn.close()
+            finally:
+                psrv.shutdown()
+                psrv.server_close()
+                pt.join(timeout=3)
+                up.close()
+
     def test_sse_first_chunk_arrives_before_upstream_finishes(self) -> None:
         release_second = threading.Event()
 

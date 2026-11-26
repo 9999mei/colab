@@ -22,7 +22,7 @@ from agent.convert import (
     sha256_marker_path,
     write_sha256_marker,
 )
-from agent.engines import DeterministicFailure, Engine, register_engine
+from agent.engines import DeterministicFailure, Engine, probe_http_health, register_engine
 from agent.engines.comfy_assets import (
     argv_has_flag_value,
     check_started_assets_match,
@@ -520,14 +520,8 @@ class ComfyEngine(Engine):
                 snippet = str(exc.reason)
             raise RuntimeError(f"HTTP {exc.code} from {url}: {snippet}") from exc
 
-    def is_healthy(self, inst: InstancePlan) -> bool:
-        try:
-            with self._urlopen_fn(
-                f"http://127.0.0.1:{inst.port}/system_stats", timeout=3
-            ) as resp:
-                return resp.status == 200
-        except OSError:
-            return False
+    def probe_health(self, inst: InstancePlan) -> str | None:
+        return probe_http_health(self._urlopen_fn, f"http://127.0.0.1:{inst.port}/system_stats")
 
     def can_reuse(
         self,
@@ -577,7 +571,7 @@ class ComfyEngine(Engine):
             pid=started_pid,
             expected_user_dir=str(dirs["user"]),
             port=inst.port,
-            is_healthy_fn=lambda: self.is_healthy(inst),
+            is_healthy_fn=lambda: self.probe_health(inst) is None,
             read_cmdline_fn=self._read_proc_cmdline_fn,
             kill_fn=self._kill_pid_fn,
             clock_fn=self._clock_fn,

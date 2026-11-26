@@ -27,6 +27,10 @@ class ComfyApiError(Exception):
         self.message = message
 
 
+class InstanceTimeout(ComfyApiError):
+    """The instance did not answer within the call's bound (busy, not necessarily gone)."""
+
+
 class PromptRejected(ComfyApiError):
     """ComfyUI refused the prompt (HTTP 400); `reasons` lists its error and every node error."""
 
@@ -54,6 +58,9 @@ def _request(
             conn.request(method, path, body=payload, headers=headers)
             resp = conn.getresponse()
             raw = resp.read().decode("utf-8", errors="replace")
+        except TimeoutError as exc:
+            sent = "；若请求已送达，任务仍可能排队，请先看任务列表再重试" if payload is not None else ""
+            raise InstanceTimeout(f"实例 {timeout:g} 秒内未应答（{method} {path}）{sent}") from exc
         except (OSError, http.client.HTTPException) as exc:
             raise ComfyApiError(f"实例不可达（{method} {path}）：{exc}") from exc
         try:

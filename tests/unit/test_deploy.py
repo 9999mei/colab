@@ -95,7 +95,7 @@ class _Env:
         self.oauth = OAuthManager(clock_fn=self.clock.monotonic)
         self.accounts = AccountManager(self.cfg, self.store, self.oauth, clock_fn=self.clock.now)
         self.presets = PresetManager(self.store)
-        self.ssh_runner = ssh_runner or FakeRunner()
+        self.ssh_runner = ssh_runner or FakeRunner(handler=lambda call: self.agent_status(call) or CommandResult())
         self.ssh = SshLink(self.ssh_runner)
         self.adopted: list[tuple[str, str]] = []
         self.notified: list[tuple[str, str]] = []
@@ -106,7 +106,8 @@ class _Env:
 
         def _default_popen(argv, **_kw):
             self.popen_calls.append(list(argv))
-            return _FakePopen(rc=0)
+            # A launch (`colab exec`) runs for as long as its agent does; anything else ends at once.
+            return _FakePopen(rc=0, block_on=threading.Event() if "exec" in argv else None)
 
         self.deploy = DeployManager(
             config=self.cfg,
@@ -125,7 +126,33 @@ class _Env:
             verify_identity_fn=lambda _s, _n, _m: True,
             on_notify=lambda t, b: self.notified.append((t, b)),
             spawn_workers=spawn_workers,
+            wait_fn=self._wait,
         )
+
+    def _wait(self, stop_event: threading.Event, seconds: float) -> bool:
+        self.clock.advance(seconds)
+        return stop_event.is_set()
+
+    def agent_status(self, call: Any) -> CommandResult | None:
+        """The probed machine's status.json as its freshly started agent writes it; None for other commands."""
+        if "cat /content/colab-agent/status.json" not in call.argv[-1]:
+            return None
+        sock = call.argv[call.argv.index("-S") + 1]
+        rec = next(r for r in self.deploy.list_records() if str(self.cfg.master_socket(r.id)) == sock)
+        doc = {
+            "deployment_id": rec.deployment_id,
+            "updated_at": self.clock.now(),
+            "phase": "preparing",
+            "steps": [],
+            "instances": [],
+            "resources": None,
+            "idle": None,
+            "error": None,
+            "deterministic": False,
+            "release_reason": None,
+            "release_error": None,
+        }
+        return CommandResult(stdout=json.dumps(doc))
 
     def add_ready_account(
         self,
@@ -1074,14 +1101,50 @@ class TestDeploy(unittest.TestCase):
             assert mv4.failure is not None
             self.assertIsNone(mv4.failure.auto_release_at)
 
+    def test_an_identity_check_that_times_out_leaves_the_instance_ready_and_retries_at_the_next_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td))
+            answers: list[Any] = [TimeoutError("timed out"), True]
+
+            def verify(_sock: Path, _name: str, _max_len: int | None) -> bool:
+                answer = answers.pop(0)
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+            env.deploy._verify_identity = verify
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(name="慢", idle_minutes=30, machines=[PresetMachineDraft(account="a1@example.test", gpu="L4", models=["qwen3-8b-fp8"])])
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            env.deploy.apply_allocation_result(
+                mid, allocation.AllocationResult(ok=True, assignment=ServerAssignment("m-s-slow", "L4", "GPU", "STANDARD", "t", "u"))
+            )
+            dep_id = env.deploy.get_record(mid).deployment_id
+
+            env.deploy.observe_probe(mid, _vm_status(dep_id, "qwen3-8b-fp8", updated_at=env.clock.now()))
+            rec = env.deploy.get_record(mid)
+            self.assertEqual((rec.phase, rec.failure, rec.instances[0].state), (MachinePhase.deploying, None, InstanceState.ready))
+            self.assertFalse(rec.instances[0].forward_ready)
+            lines = [ln.text for ln in env.deploy.logbook(mid).read(after=0).lines]
+            self.assertIn("qwen3-8b 的身份核对 5 秒内未应答，暂不转发，下次探测时重试", lines)
+            self.assertFalse(any("核对未通过" in ln for ln in lines))  # not reported as a wrong instance
+
+            env.deploy.observe_probe(mid, _vm_status(dep_id, "qwen3-8b-fp8", updated_at=env.clock.now()))
+            rec = env.deploy.get_record(mid)
+            self.assertTrue(rec.instances[0].forward_ready)
+            self.assertEqual(rec.phase, MachinePhase.running)
+
     def test_phase2_comfyui_identity_view_persistence_and_step_labels(self) -> None:
         import http.server
         from manager.deploy_models import (
             MachineInstanceRecord,
             format_step_label,
             verify_comfyui_identity,
+            verify_llm_identity,
         )
-        from tests.fixtures.fakes import start_unix_http_server
+        from tests.fixtures.fakes import start_silent_unix_server, start_unix_http_server
 
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -1117,6 +1180,16 @@ class TestDeploy(unittest.TestCase):
                 self.assertFalse(verify_comfyui_identity(sock, dep_id, entry_id))
             finally:
                 srv.close()
+
+            # An instance that accepts and never answers is not a mismatch: the check ends at its bound.
+            silent = start_silent_unix_server(base / "busy.sock")
+            try:
+                with self.assertRaises(TimeoutError):
+                    verify_comfyui_identity(silent.server.sock_path, dep_id, entry_id, timeout=0.2)
+                with self.assertRaises(TimeoutError):
+                    verify_llm_identity(silent.server.sock_path, "qwen3-8b", None, timeout=0.2)
+            finally:
+                silent.close()
 
             # Backward-compatible load of old Phase 1 MachineInstanceRecord lacking "view".
             legacy = MachineInstanceRecord.from_dict(
@@ -1389,7 +1462,7 @@ class TestDeploy(unittest.TestCase):
                     finally:
                         with guard:
                             active_open_master -= 1
-                return CommandResult(returncode=0)
+                return env.agent_status(call) or CommandResult(returncode=0)
 
             env = _Env(
                 Path(td),
@@ -1464,11 +1537,19 @@ class TestDeploy(unittest.TestCase):
             mon._poll_probes()
             self.assertEqual(probe_calls, [mid])
 
-            # Failure during _bootstrap_vm also clears _bootstrapping in finally:.
+            # Failure during _bootstrap_vm also clears _bootstrapping in finally:. No agent runs, so the
+            # machine takes the stop path (this test's server list still shows it: release unconfirmed).
             fail_open_master[0] = True
             env.deploy._bootstrap_vm(mid)
             self.assertFalse(env.deploy.is_bootstrapping(mid))
-            self.assertEqual(env.deploy.get_record(mid).phase, MachinePhase.failed)
+            rec = env.deploy.get_record(mid)
+            self.assertEqual(rec.phase, MachinePhase.release_failed)
+            self.assertIn("初始化 VM 失败：", rec.failure["message"])
+            self.assertIn("open_master failed", rec.failure["message"])
+            # The text says what the release did, from its own result: here it was not confirmed.
+            self.assertIn(f"释放未完成：{rec.release_error}", rec.failure["message"])
+            self.assertNotIn("已通过停止流程释放机器", rec.failure["message"])
+            self.assertFalse(rec.failure["deterministic"])
 
     def test_ended_at_all_five_terminal_paths_and_clear_ended_machines(self) -> None:
         """ST-2: all 5 terminal transitions stamp ended_at; clear_ended cleans files & skips disk write at 0."""
@@ -1857,6 +1938,97 @@ class TestDeploy(unittest.TestCase):
                 self.assertEqual(len(env.popen_calls), 1)  # the agent still starts
                 self.assertEqual(env.store.read()["machines"][mid]["workflow_sha256"], expected)  # persisted
 
+    def test_bootstrap_repeats_a_launch_until_its_agent_runs_and_fails_loudly_when_it_never_does(self) -> None:
+        for shows_on, idle_minutes in ((2, 30), (None, 30), (None, 0)):
+            with self.subTest(shows_on=shows_on, idle=idle_minutes), tempfile.TemporaryDirectory() as td:
+                launches: list[int] = []
+                unassigned: list[str] = []
+
+                def popen(argv: list[str], **_kw: Any) -> _FakePopen:
+                    if "exec" not in argv:
+                        return _FakePopen(rc=0)
+                    launches.append(50001 + len(launches))
+                    return _FakePopen(pid=launches[-1], block_on=threading.Event())  # alive, its agent never sent
+
+                def ssh(call: Any) -> CommandResult:
+                    if shows_on is not None and len(launches) >= shows_on:
+                        return env.agent_status(call) or CommandResult()
+                    if "cat /content/colab-agent/status.json" in call.argv[-1]:
+                        return CommandResult(returncode=1, stderr="cat: /content/colab-agent/status.json: No such file or directory")
+                    return CommandResult()
+
+                env = _Env(
+                    Path(td),
+                    popen_fn=popen,
+                    ssh_runner=FakeRunner(handler=ssh),
+                    unassign_fn=lambda _p, endpoint: unassigned.append(endpoint),
+                )
+                env.add_ready_account("a1@example.test")
+                pid = env.presets.create(
+                    PresetDraft(name="启动", idle_minutes=idle_minutes, machines=[PresetMachineDraft(account="a1@example.test", gpu="L4", models=["qwen3-8b-fp8"])])
+                )
+                mid = env.deploy.start_preset(pid)[0]
+                env.deploy.apply_allocation_result(
+                    mid, allocation.AllocationResult(ok=True, assignment=ServerAssignment("m-s-launch", "L4", "GPU", "STANDARD", "t", "u"))
+                )
+                env.deploy._bootstrap_vm(mid)
+
+                rec = env.deploy.get_record(mid)
+                lines = [ln.text for ln in env.deploy.logbook(mid).read(after=0).lines]
+                if shows_on is not None:
+                    self.assertEqual(rec.phase, MachinePhase.deploying)
+                    self.assertEqual(rec.exec_pid, launches[-1])  # the launch the stop path will end
+                    self.assertEqual(len(launches), shows_on)
+                    self.assertIn("远端 agent 已运行（第 2 次启动）", lines)
+                    self.assertEqual(unassigned, [])
+                    continue
+                self.assertEqual(len(launches), 3)
+                if idle_minutes == 0:  # no automatic release of any kind
+                    self.assertEqual(rec.phase, MachinePhase.failed)
+                    self.assertEqual(unassigned, [])
+                    self.assertIn("空闲释放为 0，机器保留并持续计费，请手动停止", rec.failure["message"])
+                else:  # released under the agent's own name for a deployment that will not serve
+                    self.assertEqual((rec.phase, rec.ended_reason), (MachinePhase.ended, "not_serving"))
+                    self.assertEqual(unassigned, ["m-s-launch"])
+                    self.assertIn("已通过停止流程释放机器", rec.failure["message"])
+                self.assertIn("远端 agent 3 次启动均未运行", rec.failure["message"])
+                self.assertIn("No such file or directory", rec.failure["message"])
+                self.assertFalse(rec.failure["deterministic"])  # a lost connection is not deterministic
+
+    def test_a_lost_ssh_master_during_the_launch_wait_is_reopened_and_the_running_agent_found(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            masters: list[list[str]] = []
+            probes: list[int] = []
+
+            def ssh(call: Any) -> CommandResult:
+                if "-M" in call.argv:
+                    masters.append(call.argv)
+                    return CommandResult()
+                if "cat /content/colab-agent/status.json" in call.argv[-1]:
+                    probes.append(len(masters))
+                    if len(masters) < 2:  # the bootstrap's master dropped right after the launch
+                        return CommandResult(returncode=255, stderr="Control socket connect: No such file or directory")
+                    return env.agent_status(call) or CommandResult()
+                return CommandResult()
+
+            env = _Env(Path(td), ssh_runner=FakeRunner(handler=ssh))
+            env.add_ready_account("a1@example.test")
+            pid = env.presets.create(
+                PresetDraft(name="断线", idle_minutes=30, machines=[PresetMachineDraft(account="a1@example.test", gpu="L4", models=["qwen3-8b-fp8"])])
+            )
+            mid = env.deploy.start_preset(pid)[0]
+            env.deploy.apply_allocation_result(
+                mid, allocation.AllocationResult(ok=True, assignment=ServerAssignment("m-s-drop", "L4", "GPU", "STANDARD", "t", "u"))
+            )
+            env.deploy._bootstrap_vm(mid)
+
+            rec = env.deploy.get_record(mid)
+            self.assertEqual((rec.phase, rec.failure), (MachinePhase.deploying, None))
+            self.assertEqual(len([c for c in env.popen_calls if "exec" in c]), 1)  # no second launch
+            self.assertEqual((len(masters), probes), (2, [1, 2]))  # reopened as the bootstrap opened it
+            lines = [ln.text for ln in env.deploy.logbook(mid).read(after=0).lines]
+            self.assertIn("远端 agent 已运行（第 1 次启动）", lines)
+
     def test_asset_less_comfyui_model_is_offered_no_entry_reason_once_forwardable(self) -> None:
         def strip_assets(d: dict) -> None:
             for m in d["models"]:
@@ -1937,7 +2109,7 @@ class TestDeploy(unittest.TestCase):
             def _handler(call):
                 if isinstance(call.input_data, bytes):
                     uploaded_tars.append(call.input_data)
-                return CommandResult()
+                return env.agent_status(call) or CommandResult()
 
             env = _Env(base, ssh_runner=FakeRunner(handler=_handler))
             env.add_ready_account("a1@example.test", balance=100.0)

@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TypeVar
 
-from manager import allocation, colab_cmd, colab_lib, deploy_models, placement, release, vm
+from manager import agent_launch, allocation, colab_cmd, colab_lib, deploy_models, placement, procs, release, vm
 from manager.accounts import AccountManager
 from manager.catalog import CatalogStore
 from manager.colab_lib import AuthExpiredError, CcuSnapshot, ServerAssignment
@@ -33,6 +33,7 @@ from manager.contract import (
     TERMINAL_PHASES,
 )
 from manager.deploy_models import (
+    IDENTITY_TIMEOUT_S,
     MachineInstanceRecord,
     MachineRecord,
     format_step_label,
@@ -96,6 +97,7 @@ class DeployManager:
         verify_comfyui_identity_fn: Callable[[Path, str, str], bool] = verify_comfyui_identity,
         on_notify: Callable[[str, str], None] | None = None,
         spawn_workers: bool = True,
+        wait_fn: Callable[[threading.Event, float], bool] = threading.Event.wait,
     ) -> None:
         self._config = config
         self._store = store
@@ -114,6 +116,7 @@ class DeployManager:
         self._verify_comfyui_identity = verify_comfyui_identity_fn
         self._notify = on_notify or (lambda _t, _b: None)
         self._spawn_workers = spawn_workers
+        self._wait_fn = wait_fn  # waits on a machine's stop event; True when it was set
         self._on_routes_published: Callable[[RoutesSnapshot], None] = lambda _snap: None
 
         self._lock = threading.RLock()
@@ -725,9 +728,13 @@ class DeployManager:
                 fresh_list=True,
             )
             connect_lock = self._machine_lock(self._connect_locks, machine_id)
-            try:
+
+            def open_master() -> None:
                 with connect_lock:
                     self._ssh.open_master(target, proof)
+
+            try:
+                open_master()
                 vm.upload_bundle(
                     self._ssh,
                     target,
@@ -736,31 +743,14 @@ class DeployManager:
                     extra_files=extra_files or None,
                 )
                 self._record_workflow_hashes(machine_id, extra_files)
-                exec_log = self._config.logs_dir / f"{rec.id}.exec.log"
-                proc = colab_cmd.start_exec(
-                    self._config.colab_bin,
-                    target.cred_path,
-                    target.sessions_path,
-                    session_name=rec.session_name,
-                    script_path=self._config.project_root / "agent" / "launch.py",
-                    log_path=exec_log,
-                    popen_fn=self._popen_fn,
-                )
-                with self._lock:
-                    m = self._machines.get(machine_id)
-                    if m is not None and m.phase not in TERMINAL_PHASES:
-                        m.exec_pid = int(proc.pid) if getattr(proc, "pid", None) else None
-                        self._persist_locked()
-                self.append_log(machine_id, LogSource.local, "本机", "已上传代理包并启动远端 agent")
+                self.append_log(machine_id, LogSource.local, "本机", "已上传代理包")
+                launched = self._launch_agent(rec, target, open_master)
             except Exception as exc:  # noqa: BLE001
                 self.append_log(machine_id, LogSource.local, "本机", f"初始化 VM 失败：{exc}")
-                with self._lock:
-                    m = self._machines.get(machine_id)
-                    if m is not None and m.phase not in TERMINAL_PHASES:
-                        m.phase = MachinePhase.failed
-                        m.failure = {"message": str(exc), "deterministic": False, "auto_release_at": None}
-                        self._persist_locked()
-                        self._republish_routes()
+                self._fail_before_agent(machine_id, f"初始化 VM 失败：{exc}", deterministic=False)
+                return
+            if launched.error is not None:
+                self._fail_before_agent(machine_id, launched.error, deterministic=False)
         finally:
             with self._lock:
                 self._bootstrapping.discard(machine_id)
@@ -776,27 +766,112 @@ class DeployManager:
                 m.workflow_sha256 = hashes
                 self._persist_locked()
 
+    def _launch_agent(
+        self, rec: MachineRecord, target: MachineSshTarget, open_master: Callable[[], None]
+    ) -> agent_launch.LaunchResult:
+        """Start the agent and confirm it runs (agent_launch); each launch is recorded as the exec to end.
+        `open_master` is how the bootstrap opened its SSH connection; the monitor skips a bootstrapping
+        machine, so a lost connection is reopened here, the same way, before it is looked through again."""
+        machine_id = rec.id
+        cancel_ev = self._cancel_events.setdefault(machine_id, threading.Event())
+        exec_log = self._config.logs_dir / f"{rec.id}.exec.log"
+
+        def start() -> Any:
+            return colab_cmd.start_exec(
+                self._config.colab_bin,
+                target.cred_path,
+                target.sessions_path,
+                session_name=rec.session_name,
+                script_path=self._config.project_root / "agent" / "launch.py",
+                log_path=exec_log,
+                popen_fn=self._popen_fn,
+            )
+
+        def keep(proc: Any) -> bool:
+            # Recorded under the lock, so a stop either finds this launch or is seen here first.
+            with self._lock:
+                m = self._machines.get(machine_id)
+                if m is None or m.phase != MachinePhase.deploying:
+                    return False
+                m.exec_pid = int(proc.pid) if getattr(proc, "pid", None) else None
+                self._persist_locked()
+                return True
+
+        def stop(proc: Any) -> None:
+            if getattr(proc, "pid", None):
+                procs.terminate_verified(int(proc.pid), ["exec", rec.session_name], kill_pg=True)
+
+        def look() -> VmStatus:
+            # Only a look is evidence about the agent; a connection that is gone is reopened, not judged.
+            try:
+                return vm.probe(self._ssh, target)
+            except MasterMissing:
+                pass
+            except subprocess.TimeoutExpired as exc:
+                raise agent_launch.CannotLook(f"读取状态文件超时：{exc}") from exc
+            try:
+                open_master()
+            except Exception as exc:  # noqa: BLE001 - reported as the reason nothing could be looked at
+                raise agent_launch.CannotLook(f"SSH 主连接已断开，重新建立失败：{exc}") from exc
+            try:
+                return vm.probe(self._ssh, target)
+            except (MasterMissing, subprocess.TimeoutExpired) as exc:
+                raise agent_launch.CannotLook(f"重新建立 SSH 主连接后仍无法读取状态文件：{exc}") from exc
+
+        return agent_launch.launch_agent(
+            deployment_id=rec.deployment_id,
+            exec_log=exec_log,
+            start_fn=start,
+            keep_fn=keep,
+            stop_fn=stop,
+            probe_fn=look,
+            log_fn=lambda msg: self.append_log(machine_id, LogSource.local, "本机", msg),
+            wait_fn=lambda s: self._wait_fn(cancel_ev, s),
+            clock_fn=self._clock,
+        )
+
     def _fail_unbuildable_plan(self, machine_id: str, exc: Exception) -> None:
-        """A deterministic failure decided before any upload: released at once through the stop path,
-        except with idle release 0, which means no automatic release of any kind (README)."""
         self.append_log(machine_id, LogSource.local, "本机", f"无法从保存的部署计划打包内置节点与工作流：{exc}")
+        self._fail_before_agent(machine_id, unbuildable_plan_message(exc), deterministic=True)
+
+    def _fail_before_agent(self, machine_id: str, message: str, *, deterministic: bool) -> None:
+        """A final failure decided while no agent runs on the VM, so nothing there will ever release it:
+        released at once through the stop path, except with idle release 0, which means no automatic
+        release of any kind (README). `deterministic` keeps the agent's meaning: the same deployment would
+        fail again (an unbuildable plan), released as deterministic_failure; any other cause (a launch, an
+        upload, an SSH connection) is released as not_serving, the agent's own name for a deployment that
+        will not serve. The failure text ends with what became of the machine, from the release's result."""
         with self._lock:
             m = self._machines.get(machine_id)
-            if m is None or m.phase in TERMINAL_PHASES:
+            if m is None or m.phase != MachinePhase.deploying:
                 return
-            m.failure = {
-                "message": unbuildable_plan_message(exc),
-                "deterministic": True,
-                "auto_release_at": None,
-            }
             if m.idle_minutes == 0:
+                outcome = "VM 上没有运行中的代理；空闲释放为 0，机器保留并持续计费，请手动停止"
+                m.failure = {"message": f"{message}（{outcome}）", "deterministic": deterministic, "auto_release_at": None}
                 m.phase = MachinePhase.failed
                 self._persist_locked()
                 self._republish_routes()
                 return
+            m.failure = {
+                "message": f"{message}（VM 上没有运行中的代理，正在通过停止流程释放机器）",
+                "deterministic": deterministic,
+                "auto_release_at": None,
+            }
             self._persist_locked()
         # The release makes network calls, so it runs only after the lock is left.
-        self.stop_machine(machine_id, reason="deterministic_failure", async_run=False)
+        reason = "deterministic_failure" if deterministic else "not_serving"
+        self.stop_machine(machine_id, reason=reason, async_run=False)
+        with self._lock:
+            m = self._machines.get(machine_id)
+            if m is None or m.failure is None:
+                return
+            outcome = (
+                "VM 上没有运行中的代理，已通过停止流程释放机器"
+                if m.phase == MachinePhase.ended
+                else f"VM 上没有运行中的代理，释放未完成：{m.release_error or '原因未知'}"
+            )
+            m.failure = {**m.failure, "message": f"{message}（{outcome}）"}
+            self._persist_locked()
 
     def _ensure_forwards(self, machine_id: str) -> None:
         rec = self.get_record(machine_id)
@@ -824,6 +899,16 @@ class DeployManager:
             except MasterMissing:
                 self.reconnect_machine(machine_id)
                 return
+            except TimeoutError:
+                # A busy instance is not a wrong one: it stays ready, unforwarded, and is checked again
+                # at the next probe.
+                self.append_log(
+                    machine_id,
+                    LogSource.local,
+                    "本机",
+                    f"{inst.served_name} 的身份核对 {IDENTITY_TIMEOUT_S:g} 秒内未应答，暂不转发，下次探测时重试",
+                )
+                continue
             except Exception as exc:  # noqa: BLE001
                 self.append_log(machine_id, LogSource.local, "本机", f"建立转发失败：{exc}")
                 continue

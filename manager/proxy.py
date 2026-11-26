@@ -43,11 +43,17 @@ class UpstreamProtocolError(UpstreamUnreachableError):
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
-    """HTTPConnection speaking over a local AF_UNIX stream socket."""
+    """HTTPConnection speaking over a local AF_UNIX stream socket.
 
-    def __init__(self, sock_path: Path, timeout: float = DEFAULT_CONNECT_TIMEOUT_S) -> None:
+    `timeout` bounds the connect and every read, as http.client's own timeout does, so a check that asks
+    for a bound gets it. Only a streaming forward passes stream=True: after the connect its reads have no
+    bound, because an SSE stream or a long render may stay silent for minutes.
+    """
+
+    def __init__(self, sock_path: Path, timeout: float, *, stream: bool = False) -> None:
         super().__init__("localhost", timeout=timeout)
         self._sock_path = str(sock_path)
+        self._stream = stream
 
     def connect(self) -> None:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -57,8 +63,8 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         except OSError:
             sock.close()
             raise
-        # After connect succeeds, disable read timeout so long SSE streams never time out.
-        sock.settimeout(None)
+        if self._stream:
+            sock.settimeout(None)
         self.sock = sock
 
 
@@ -175,7 +181,7 @@ def forward(
     be reached before response headers are written to the client.
     """
     drop_lower = frozenset(h.lower() for h in drop_headers)
-    conn = UnixHTTPConnection(sock_path, timeout=connect_timeout)
+    conn = UnixHTTPConnection(sock_path, timeout=connect_timeout, stream=True)
     try:
         try:
             resp = _send_upstream_request(conn, req, drop_lower)

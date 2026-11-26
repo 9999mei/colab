@@ -11,7 +11,9 @@ from pathlib import Path
 from typing import Any, Callable, IO
 
 from agent.engines import DeterministicFailure, Engine, get_engine
+from agent.health import InstanceHealth
 from agent.plan import InstancePlan, MachinePlan, PlanError, load_plan
+from agent.proc_exit import describe_exit
 from agent.protocol import (
     AGENT_DIR,
     AGENT_LOG_FILENAME,
@@ -222,10 +224,10 @@ def deploy_instances(
                     raise TimeoutError(f"实例 {inst.entry_id} 在部署截止时间内未就绪")
                 proc = eng.start(inst, model_dirs[inst.entry_id], eng_log, popen_fn)
                 procs[inst.entry_id] = proc
-                while not eng.is_healthy(inst):
+                while eng.probe_health(inst) is not None:
                     if proc.poll() is not None:
                         raise RuntimeError(
-                            f"实例 {inst.entry_id} 进程提前退出（code {proc.returncode}）"
+                            f"实例 {inst.entry_id} 进程提前退出（{describe_exit(proc.returncode)}）"
                         )
                     if clock_fn() > deadline:
                         raise TimeoutError(f"实例 {inst.entry_id} 在部署截止时间内未就绪")
@@ -479,11 +481,21 @@ def run_agent(
             return 1
 
         failed_logged: set[str] = set()
+        ready_at = clock_fn()
+        health = {inst.entry_id: InstanceHealth(inst.entry_id, answered_at=ready_at) for inst in plan.instances}
         while not stop.is_set():
             for inst in plan.instances:
                 eng = engines[inst.engine]
-                if not eng.is_healthy(inst):
-                    err = f"实例 {inst.entry_id} 健康检查失败"
+                proc = procs.get(inst.entry_id)  # None for an instance reused from an earlier start
+                verdict = health[inst.entry_id].observe(
+                    now=clock_fn(),
+                    exit_code=None if proc is None else proc.poll(),
+                    probe=lambda eng=eng, inst=inst: eng.probe_health(inst),
+                )
+                if verdict.note is not None:
+                    log(verdict.note)
+                if verdict.failed is not None:
+                    err = verdict.failed
                     if inst.entry_id not in failed_logged:
                         log(err)
                         failed_logged.add(inst.entry_id)
@@ -493,7 +505,7 @@ def run_agent(
                             st.update({"phase": "failed", "error": e}),
                         )
                     )
-                else:
+                elif verdict.answered:
                     try:
                         m = eng.measure(inst)
                         if m.get("failed"):

@@ -398,7 +398,7 @@ class _Manager:
 
     def __init__(self, facts_after_s: float, refuse_with: list[dict[str, str]] | None = None,
                  allocation: list[tuple[float, int, bool]] | None = None, deploying_s: float = 0.0,
-                 alloc_failure: str | None = None) -> None:
+                 alloc_failure: str | None = None, ends_as: dict[str, Any] | None = None) -> None:
         self.base = json.loads((STATES / "unmanaged.json").read_text(encoding="utf-8"))
         self.running = json.loads((STATES / "run.json").read_text(encoding="utf-8"))["machines"][0]
         self.started = time.monotonic()
@@ -409,6 +409,7 @@ class _Manager:
         self.allocation = allocation or []
         self.deploying_s = deploying_s  # after the allocation: deploying this long, then running
         self.alloc_failure = alloc_failure  # after the allocation: alloc_failed with this message instead
+        self.ends_as = ends_as  # after deploying: these machine fields instead of running
         self.deployed = False
         self.refusals = 0
         self.deploy_at: float | None = None
@@ -450,6 +451,8 @@ class _Manager:
             machine["phase"], machine["failure"] = "alloc_failed", {"message": self.alloc_failure}
         elif elapsed < self.deploying_s:
             machine["phase"] = "deploying"
+        elif self.ends_as is not None:
+            machine.update(self.ends_as)
         return machine
 
     def stop(self) -> tuple[int, dict[str, Any]]:
@@ -571,6 +574,20 @@ class TestDeployAndWait(unittest.TestCase):
         with self.assertRaises(AssertionError) as failed:
             self._deploy(manager, max_alloc_attempts=None, poll_s=0.05)
         self.assertIn("412", str(failed.exception))
+
+    def test_a_deployment_whose_release_failed_ends_the_wait_with_both_reasons(self) -> None:
+        # A launch that never ran is released at once; that release failing is the end, not more deploying.
+        ends = {"phase": "release_failed", "failure": {"message": "远端 agent 3 次启动均未运行", "deterministic": True},
+                "release_error": "会话 m-s-1 仍在服务器列表中，未确认释放"}
+        manager = _Manager(facts_after_s=0.0, allocation=[(0.1, 1, False)], deploying_s=0.2, ends_as=ends)
+        t0 = time.monotonic()
+        with redirect_stdout(io.StringIO()), self.assertRaises(AssertionError) as failed:
+            self._deploy(manager, plan_deadline_s=3.0, boot_allowance_s=3.0, poll_s=0.05)
+        self.assertLess(time.monotonic() - t0, 3.0)  # at once, not at the plan's deadline plus the boot allowance
+        text = str(failed.exception)
+        self.assertIn("ended in release_failed", text)
+        self.assertIn("failure: 远端 agent 3 次启动均未运行", text)
+        self.assertIn("release error: 会话 m-s-1 仍在服务器列表中，未确认释放", text)
 
     def test_a_refusal_is_reported_in_full_readably_and_without_the_address(self) -> None:
         reasons = [

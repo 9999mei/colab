@@ -27,7 +27,9 @@ What it does, in order (the manager started as production starts it, its gateway
      16:9 with the prompt enhancer (planned 2720x1536), reference edit with three uploaded images
      (enhancer off; image 1's 2368x1760 canvas), and 4K upscale 1:1 (enhancer off; at least 3840 px).
   4. Through the manager's 生成 endpoints (the page's path: schema, upload, event stream, jobs, media):
-     text-to-image, reference edit with the enhancer on, and 4K upscale; each PNG is checked.
+     text-to-image, reference edit with the enhancer on, and 4K upscale; each PNG is checked. A job list
+     the instance did not answer in time is waited through and logged with its silence, as the page does;
+     a submit it did not answer in time is looked for in the job list, never sent twice (generate_jobs).
   5. The manager page in headless Chrome shows a real result from the instance (screenshot saved).
   6. 打开 ComfyUI from the page at 127.0.0.1 and at localhost: the native interface loads through the
      listener, a job queued there runs, and requests from the manager page's origin are refused.
@@ -65,6 +67,7 @@ from manager import colab_lib, netinfo, vm
 from manager.contract import ImageTestResult, PresetDraft, PresetMachineDraft
 from scripts.gate.ui_shots import DESKTOP_WIDTH, _CdpClient, _HeadlessChrome
 from tests.real import say, seed_keyring_account
+from tests.real.generate_jobs import submit_job, wait_job
 from tests.real.native_ui import check_native_interface
 from tests.real.paid import (
     IDLE_MINUTES,
@@ -175,9 +178,10 @@ def _through_generate_endpoints(session: PaidSession, mport: int, mid: str, out:
         )
         for case, params in cases:
             t0 = time.monotonic()
-            st, sub = call("POST", base + "/jobs", {"client_id": "rt-b-page", "params": {**defaults, "steps": STEPS, **params}})
-            assert st == 200, f"生成 {case}: HTTP {st} {sub}"
-            job = _wait_job(call, base, sub["prompt_id"], case)
+            body = {"client_id": "rt-b-page", "params": {**defaults, "steps": STEPS, **params}}
+            prompt_id = submit_job(call, base, body, case, timeout_s=JOB_TIMEOUT_S, poll_s=2.0, log=session.log)
+            job = wait_job(call, base, prompt_id, case, timeout_s=JOB_TIMEOUT_S, poll_s=2.0, log=session.log)
+            assert job["status"] == "completed" and job["media"], f"生成 {case}: {job['status']}: {job['error']}"
             st, png = call("GET", job["media"]["url"])
             assert st == 200 and job["media"]["kind"] == "image", f"生成 {case} media: HTTP {st}"
             (out / f"{case}.png").write_bytes(png)
@@ -186,19 +190,6 @@ def _through_generate_endpoints(session: PaidSession, mport: int, mid: str, out:
             session.log(f"生成 {case}: {size[0]}x{size[1]} PNG in {time.monotonic() - t0:.0f}s")
     finally:
         ws.close()
-
-
-def _wait_job(call: Any, base: str, prompt_id: str, case: str) -> dict[str, Any]:
-    deadline = time.monotonic() + JOB_TIMEOUT_S
-    while time.monotonic() < deadline:
-        st, jobs = call("GET", base + "/jobs")
-        assert st == 200, f"job list: HTTP {st} {jobs}"
-        job = next((j for j in jobs["jobs"] if j["id"] == prompt_id), None)
-        if job is not None and job["status"] in ("completed", "failed", "cancelled"):
-            assert job["status"] == "completed" and job["media"], f"生成 {case}: {job['status']}: {job['error']}"
-            return job
-        time.sleep(2.0)  # polling the instance's job list until the job is final
-    raise AssertionError(f"生成 {case}: job {prompt_id} did not finish in {JOB_TIMEOUT_S}s")
 
 
 def _page_shows_a_real_result(session: PaidSession, cdp: _CdpClient, mport: int, mid: str, shot: Path) -> None:

@@ -16,10 +16,13 @@ from agent.protocol import AGENT_LOG_FILENAME, STATUS_FILENAME
 
 
 class _DummyProc:
-    def __init__(self) -> None:
+    def __init__(self, exit_code: int | None = None) -> None:
         self.stopped = False
+        self.exit_code = exit_code  # set: the process has already ended with this returncode
 
     def poll(self) -> int | None:
+        if self.exit_code is not None:
+            return self.exit_code
         return 0 if self.stopped else None
 
     def terminate(self) -> None:
@@ -39,10 +42,15 @@ class _ScriptedEngine(Engine):
         smoke_fails: bool = False,
         reuse_running: bool = False,
         stuck_after: int | None = None,
+        probe_results: tuple[str | None, ...] = (),
+        exit_code: int | None = None,
     ) -> None:
         self.smoke_fails = smoke_fails
         self.reuse_running = reuse_running
         self.stuck_after = stuck_after
+        self.probe_results = list(probe_results)  # one per probe, in order; then the endpoint answers
+        self.probe_calls = 0
+        self.exit_code = exit_code
         self.events: list[str] = []
         self.smoke_timeout_seen: float | None = None
         self.stop_calls = 0
@@ -77,10 +85,11 @@ class _ScriptedEngine(Engine):
 
     def start(self, inst: InstancePlan, model_dir: Path, log_path: Path, popen_fn: Any) -> Any:
         self.events.append("start")
-        return _DummyProc()
+        return _DummyProc(self.exit_code)
 
-    def is_healthy(self, inst: InstancePlan) -> bool:
-        return True
+    def probe_health(self, inst: InstancePlan) -> str | None:
+        self.probe_calls += 1
+        return self.probe_results.pop(0) if self.probe_results else None
 
     def smoke(
         self,
@@ -252,6 +261,58 @@ class TestAgentMainPhase2(unittest.TestCase):
             st = json.loads((agent_dir / STATUS_FILENAME).read_text(encoding="utf-8"))
             self.assertEqual(st["phase"], "failed")
             self.assertEqual(st["instances"][0]["state"], "failed")
+
+    def _watch(self, eng: _ScriptedEngine, rounds: int) -> tuple[dict[str, Any], str]:
+        """Deploy to READY, run `rounds` watch rounds, and return the status file and the agent log."""
+        with tempfile.TemporaryDirectory() as td:
+            agent_dir = Path(td)
+            plan_p = agent_dir / "plan.json"
+            _write_plan(plan_p)
+            stop_ev = threading.Event()
+            heartbeat_s = 0.01
+            ticks = 0
+
+            def _sleep(s: float) -> None:
+                nonlocal ticks
+                # Count the watch loop's own sleeps only (the CPU sampler sleeps once on Linux too).
+                if s == heartbeat_s:
+                    ticks += 1
+                if ticks >= rounds:
+                    stop_ev.set()
+
+            rc = run_agent(
+                plan_p,
+                agent_dir=agent_dir,
+                engine_factory=lambda _n: eng,
+                disk_fn=lambda: (200.0, 50.0, 150.0),
+                vram_fn=lambda: (0.0, 0.0),
+                clock_fn=lambda: 1000.0,
+                sleep_fn=_sleep,
+                stop_event=stop_ev,
+                heartbeat_interval_s=heartbeat_s,
+            )
+            self.assertEqual(rc, 0)
+            st = json.loads((agent_dir / STATUS_FILENAME).read_text(encoding="utf-8"))
+            return st, (agent_dir / AGENT_LOG_FILENAME).read_text(encoding="utf-8")
+
+    def test_a_ready_instance_survives_a_missed_health_probe_and_is_measured_again(self) -> None:
+        # The first probe is the start wait (answered); the first watch round misses.
+        eng = _ScriptedEngine(probe_results=(None, "TimeoutError: timed out"))
+        st, log_text = self._watch(eng, rounds=2)
+        self.assertEqual((st["phase"], st["instances"][0]["state"]), ("ready", "ready"))
+        self.assertIn("健康检查未响应（第 1 次", log_text)
+        self.assertIn("TimeoutError: timed out", log_text)
+        self.assertIn("健康检查恢复", log_text)
+        self.assertEqual(eng.measure_calls, 1)  # measured only in the round that answered
+
+    def test_a_ready_instance_whose_process_was_killed_fails_with_the_signal(self) -> None:
+        eng = _ScriptedEngine(exit_code=-9)
+        st, log_text = self._watch(eng, rounds=2)
+        self.assertEqual((st["phase"], st["instances"][0]["state"]), ("failed", "failed"))
+        self.assertIn("进程已退出（被信号 SIGKILL（9）终止", st["error"])
+        self.assertEqual(log_text.count("进程已退出"), 1)
+        self.assertEqual(eng.probe_calls, 1)  # the start wait only; an ended process is not probed
+        self.assertEqual(eng.measure_calls, 0)
 
     def test_reused_instance_skips_start_and_does_not_kill_reused_process_on_exit(self) -> None:
         with tempfile.TemporaryDirectory() as td:

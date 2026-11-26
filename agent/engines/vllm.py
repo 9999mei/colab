@@ -10,7 +10,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from agent.engines import Engine, register_engine
+from agent.engines import Engine, probe_http_health, register_engine
 from agent.plan import InstancePlan
 from agent.protocol import VLLM_MODELS_ROOT
 
@@ -202,21 +202,15 @@ class VllmEngine(Engine):
         finally:
             log_fp.close()
 
-    def is_healthy(self, inst: InstancePlan) -> bool:
-        try:
-            with self._urlopen_fn(
-                f"http://127.0.0.1:{inst.port}/health", timeout=3
-            ) as resp:
-                return resp.status == 200
-        except OSError:
-            return False
+    def probe_health(self, inst: InstancePlan) -> str | None:
+        return probe_http_health(self._urlopen_fn, f"http://127.0.0.1:{inst.port}/health")
 
     def can_reuse(
         self,
         inst: InstancePlan,
         log_fn: Callable[[str], None] = lambda _m: None,
     ) -> bool:
-        if not self.is_healthy(inst):
+        if self.probe_health(inst) is not None:
             return False
         try:
             with self._urlopen_fn(

@@ -139,3 +139,37 @@ def start_unix_http_server(
     t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     t.start()
     return UnixHttpTestServer(sock_path=sock_path, server=srv, thread=t)
+
+
+SILENT_CEILING_S = 5.0
+
+
+@dataclass
+class SilentUnixServer:
+    """A Unix socket server that accepts every request and does not answer it (a busy instance).
+
+    After SILENT_CEILING_S it closes the connection still without an answer, so a client that has no
+    bound fails instead of hanging the test.
+    """
+
+    server: UnixHttpTestServer
+    release: threading.Event
+
+    def close(self) -> None:
+        self.release.set()
+        self.server.close()
+
+
+def start_silent_unix_server(sock_path: Path) -> SilentUnixServer:
+    release = threading.Event()
+
+    class _Silent(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            release.wait(timeout=SILENT_CEILING_S)
+
+        do_POST = do_GET
+
+    return SilentUnixServer(server=start_unix_http_server(sock_path, _Silent), release=release)

@@ -15,8 +15,8 @@
     },
     "L4": {
       "vram_gib": 22,
-      "disk_gib": 166,
-      "disk_estimated": true
+      "disk_gib": 235,
+      "disk_estimated": false
     },
     "T4": {
       "vram_gib": 15,

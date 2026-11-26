@@ -12,13 +12,14 @@ from urllib.parse import parse_qs, urlsplit
 
 from manager.comfy_api import (
     ComfyApiError,
+    InstanceTimeout,
     PromptRejected,
     SubmitResult,
     list_jobs,
     object_info,
     submit_prompt,
 )
-from tests.fixtures.fakes import start_unix_http_server
+from tests.fixtures.fakes import start_silent_unix_server, start_unix_http_server
 
 ROUTER_INFO = {"input": {"required": {"prompt": ["STRING", {"multiline": True, "display_name": "提示词"}]}}, "name": "QwenImageRouter"}
 REJECTION = {
@@ -114,6 +115,16 @@ class TestComfyApi(unittest.TestCase):
         self.assertEqual(list_jobs(self.sock, limit=3), [{"id": "b", "status": "pending"}, {"id": "a", "status": "completed"}])
         query = parse_qs(urlsplit(_FakeComfy.seen[-1][1]).query)
         self.assertEqual(query, {"sort_by": ["created_at"], "sort_order": ["desc"], "limit": ["3"]})
+
+    def test_an_instance_that_does_not_answer_in_time_is_an_error_that_says_so(self) -> None:
+        silent = start_silent_unix_server(Path(self._td.name) / "busy.sock")
+        try:
+            with self.assertRaises(InstanceTimeout) as ctx:
+                submit_prompt(silent.server.sock_path, {}, "tab-1", timeout=0.2)
+        finally:
+            silent.close()
+        self.assertIn("实例 0.2 秒内未应答（POST /prompt）", ctx.exception.message)
+        self.assertIn("任务仍可能排队", ctx.exception.message)
 
     def test_unreachable_instance_is_an_error(self) -> None:
         with self.assertRaises(ComfyApiError) as ctx:

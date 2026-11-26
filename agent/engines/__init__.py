@@ -9,8 +9,23 @@ from typing import Any, Callable
 from agent.plan import InstancePlan
 
 
+HEALTH_PROBE_TIMEOUT_S = 3.0
+
+
 class DeterministicFailure(RuntimeError):
     """Non-recoverable VM failure triggering 30s grace + immediate unassign()."""
+
+
+def probe_http_health(urlopen_fn: Callable[..., Any], url: str) -> str | None:
+    """One GET of an engine's health URL: None on 200, else what was seen (timeout, refusal, status).
+
+    The same probe for every engine; what a miss means is decided by agent.health, not here.
+    """
+    try:
+        with urlopen_fn(url, timeout=HEALTH_PROBE_TIMEOUT_S) as resp:
+            return None if resp.status == 200 else f"HTTP {resp.status}"
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
 
 
 class Engine(ABC):
@@ -46,8 +61,8 @@ class Engine(ABC):
         """Launch engine server process for inst."""
 
     @abstractmethod
-    def is_healthy(self, inst: InstancePlan) -> bool:
-        """Return True if instance HTTP health endpoint responds 200."""
+    def probe_health(self, inst: InstancePlan) -> str | None:
+        """None when the instance's health endpoint answered 200, else what the probe saw."""
 
     @abstractmethod
     def measure(self, inst: InstancePlan) -> dict[str, Any]:
@@ -99,7 +114,7 @@ class Engine(ABC):
         different model/instance instead of silently adopting or spawning a duplicate.
         """
         del log_fn
-        return self.is_healthy(inst)
+        return self.probe_health(inst) is None
 
     def smoke(
         self,

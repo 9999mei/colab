@@ -30,6 +30,10 @@ from manager.contract import (
 )
 from manager.proxy import UnixHTTPConnection
 
+# A forwarded instance's identity is checked in the monitor thread, so this also bounds how long one
+# slow instance can hold every probe, balance poll, and low-balance release (one probe cadence, 5 s).
+IDENTITY_TIMEOUT_S = 5.0
+
 
 @dataclass
 class MachineInstanceRecord:
@@ -204,27 +208,37 @@ class MachineRecord:
         )
 
 
-def verify_llm_identity(
-    sock_path: Path, served_name: str, expected_max_len: int | None
-) -> bool:
-    """Verify forwarded /v1/models matches the planned model id and max_model_len."""
-    conn = UnixHTTPConnection(sock_path, timeout=5.0)
+def _get_identity_doc(sock_path: Path, path: str, timeout: float) -> dict[str, Any] | None:
+    """The instance's JSON answer to one GET, or None when it answered something else (not this
+    identity). An instance that does not answer within `timeout` raises TimeoutError, and an unreachable
+    one OSError: neither is an answer, so neither may count as a mismatch."""
+    conn = UnixHTTPConnection(sock_path, timeout=timeout)
     try:
-        conn.request("GET", "/v1/models", headers={"Host": "localhost"})
+        conn.request("GET", path, headers={"Host": "localhost"})
         resp = conn.getresponse()
+        raw = resp.read()
         if resp.status != 200:
-            return False
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        for item in data.get("data") or []:
-            if item.get("id") == served_name:
-                if expected_max_len is not None and item.get("max_model_len") != expected_max_len:
-                    return False
-                return True
-        return False
-    except Exception:  # noqa: BLE001
-        return False
+            return None
+        try:
+            doc = json.loads(raw.decode("utf-8", errors="replace"))
+        except ValueError:
+            return None
+        return doc if isinstance(doc, dict) else None
     finally:
         conn.close()
+
+
+def verify_llm_identity(
+    sock_path: Path, served_name: str, expected_max_len: int | None, *, timeout: float = IDENTITY_TIMEOUT_S
+) -> bool:
+    """Verify forwarded /v1/models matches the planned model id and max_model_len."""
+    data = _get_identity_doc(sock_path, "/v1/models", timeout)
+    if data is None:
+        return False
+    for item in data.get("data") or []:
+        if isinstance(item, dict) and item.get("id") == served_name:
+            return expected_max_len is None or item.get("max_model_len") == expected_max_len
+    return False
 
 
 def _argv_matches_user_dir(argv: list[str], expected_user_dir: str) -> bool:
@@ -237,28 +251,19 @@ def _argv_matches_user_dir(argv: list[str], expected_user_dir: str) -> bool:
 
 
 def verify_comfyui_identity(
-    sock_path: Path, deployment_id: str, entry_id: str
+    sock_path: Path, deployment_id: str, entry_id: str, *, timeout: float = IDENTITY_TIMEOUT_S
 ) -> bool:
     """Verify forwarded /system_stats 200 and system.argv carries exact --user-directory (B2)."""
     try:
         expected_user_dir = vm.comfy_user_dir(deployment_id, entry_id)
     except ValueError:
         return False
-    conn = UnixHTTPConnection(sock_path, timeout=5.0)
-    try:
-        conn.request("GET", "/system_stats", headers={"Host": "localhost"})
-        resp = conn.getresponse()
-        if resp.status != 200:
-            return False
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        argv = (data.get("system") or {}).get("argv")
-        if not isinstance(argv, list):
-            return False
-        return _argv_matches_user_dir([str(x) for x in argv], expected_user_dir)
-    except Exception:  # noqa: BLE001
+    data = _get_identity_doc(sock_path, "/system_stats", timeout)
+    system = data.get("system") if data is not None else None
+    argv = system.get("argv") if isinstance(system, dict) else None
+    if not isinstance(argv, list):
         return False
-    finally:
-        conn.close()
+    return _argv_matches_user_dir([str(x) for x in argv], expected_user_dir)
 
 
 def format_step_label(key: str, model_names: dict[str, str]) -> str:

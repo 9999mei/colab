@@ -650,6 +650,8 @@ def _first_failure(m: Any, log_tail: list[str]) -> str:
     parts = [f"machine {m.id} ended in {m.phase.value}"]
     if m.failure is not None:
         parts.append(f"failure: {m.failure.message}")
+    if m.release_error:
+        parts.append(f"release error: {m.release_error}")
     parts += [f"step {s.label}: {s.progress or s.state.value}" for s in m.steps if s.state.value == "failed"]
     parts += [f"instance {i.served_name}: {i.error}" for i in m.instances if i.error]
     if m.ended is not None:
@@ -687,7 +689,8 @@ def deploy_and_wait(
     time. It stops as out of stock (RunStopped, code 3) after `max_alloc_attempts` attempts all out of stock,
     or, with None, when the manager's own allocation window (`alloc_window_s`, the manager's two hours)
     ends with no assignment. Once assigned, the machine must be running within its plan's deploy deadline
-    plus `boot_allowance_s`. A refused, failed, or ended deployment raises with what failed first."""
+    plus `boot_allowance_s`. A refused, failed, ended, or release-failed deployment raises with what failed
+    first."""
     pid = app.presets.create(draft)
     wait_for_account_facts(session, mport, pid, wait_s=facts_wait_s)
     st, raw = http_req("127.0.0.1", mport, "POST", f"/api/presets/{pid}/deploy", headers=page_headers(mport), body={})
@@ -748,7 +751,9 @@ def deploy_and_wait(
                 f"{draft.machines[0].gpu} out of stock through the manager's whole allocation window ({len(attempts)} attempts "
                 f"over {elapsed:.0f}s): {m.failure.message if m.failure else 'no assignment'}", 3,
             )
-        if m.phase in (MachinePhase.failed, MachinePhase.alloc_failed, MachinePhase.ended):
+        # release_failed too: a failure before the agent runs goes from deploying through releasing to
+        # ended or release_failed, never through failed (manager/deploy.py _fail_before_agent).
+        if m.phase in (MachinePhase.failed, MachinePhase.alloc_failed, MachinePhase.ended, MachinePhase.release_failed):
             raise AssertionError(session.mask(_first_failure(m, log_tail)))
         if deadline_at is not None and time.monotonic() > deadline_at:
             raise AssertionError(session.mask(f"not running by the plan's deadline plus {boot_allowance_s:.0f}s; last: {summary}\n" + "\n".join(log_tail[-20:])))

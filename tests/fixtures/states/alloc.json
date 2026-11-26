@@ -333,7 +333,8 @@
       "allocating": {
         "attempt": 3,
         "next_retry_at": 1795420961.0,
-        "deadline_at": 1795427400.0
+        "deadline_at": 1795427400.0,
+        "wait_reason": "no_capacity"
       },
       "steps": [],
       "instances": [],

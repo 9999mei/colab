@@ -157,6 +157,17 @@ class TestContractFixtures(unittest.TestCase):
         self.assertEqual(seen_todos, set(TodoKind))
         self.assertEqual(seen_preset_statuses, set(PresetStatus))
 
+    def test_an_allocation_names_its_wait_reason_exactly_while_it_waits(self) -> None:
+        from pydantic import ValidationError
+
+        from manager.contract import AllocatingView, AllocationWaitReason
+
+        AllocatingView(attempt=1, deadline_at=1.0)  # an attempt in flight
+        AllocatingView(attempt=1, next_retry_at=2.0, deadline_at=9.0, wait_reason=AllocationWaitReason.network)
+        for bad in ({"next_retry_at": 2.0}, {"wait_reason": AllocationWaitReason.no_capacity}):
+            with self.subTest(bad), self.assertRaises(ValidationError):
+                AllocatingView(attempt=1, deadline_at=9.0, **bad)
+
     def test_vm_protocol_keys_and_enums_align_with_contract(self) -> None:
         keys = vm.protocol_keys()
         self.assertEqual(keys["status"], protocol.STATUS_KEYS)

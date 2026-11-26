@@ -1,0 +1,49 @@
+exit=1
+[colab] Creating session 'cm-recorded'...
+Traceback (most recent call last):
+  File "<string>", line 76, in <module>
+    main()
+    ~~~~^^
+  File "<site-packages>/colab_cli/cli.py", line 157, in main
+    app()
+    ~~~^^
+  File "<site-packages>/typer/main.py", line 1143, in __call__
+    raise e
+  File "<site-packages>/typer/main.py", line 1126, in __call__
+    return get_command(self)(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "<site-packages>/typer/_click/core.py", line 809, in __call__
+    return self.main(*args, **kwargs)
+           ~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "<site-packages>/typer/core.py", line 1305, in main
+    return _main(
+        self,
+    ...<6 lines>...
+        **extra,
+    )
+  File "<site-packages>/typer/core.py", line 332, in _main
+    rv = self.invoke(ctx)
+  File "<site-packages>/typer/core.py", line 1227, in invoke
+    return _process_result(sub_ctx.command.invoke(sub_ctx))
+                           ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^
+  File "<site-packages>/typer/_click/core.py", line 748, in invoke
+    return ctx.invoke(self.callback, **ctx.params)
+           ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<site-packages>/typer/_click/core.py", line 490, in invoke
+    return callback(*args, **kwargs)
+  File "<site-packages>/typer/main.py", line 1445, in wrapper
+    return callback(**use_params)
+  File "<site-packages>/colab_cli/commands/session.py", line 167, in new
+    res = state.client.assign(
+        uuid.uuid4(), variant=variant, accelerator=accelerator, shape=shape
+    )
+  File "<site-packages>/colab_cli/client.py", line 281, in assign
+    assignment = self._get_assignment(notebook_hash, variant, accelerator, shape)
+  File "<site-packages>/colab_cli/client.py", line 346, in _get_assignment
+    return self._issue_request(url, schema=Union[GetAssignmentResponse, Assignment])
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<site-packages>/colab_cli/client.py", line 238, in _issue_request
+    raise ColabRequestError(
+    ...<4 lines>...
+    )
+colab_cli.client.ColabRequestError: Failed to issue request GET https://colab.research.google.com/tun/m/assign?nbh=7702b120_bedd_48b3_987a_f070f1d18200........&variant=GPU&accelerator=G4: Precondition Failed

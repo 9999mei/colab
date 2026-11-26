@@ -1,0 +1,94 @@
+exit=1
+[colab] Creating session 'cm-recorded'...
+Traceback (most recent call last):
+  File "<site-packages>/urllib3/connectionpool.py", line 793, in urlopen
+    response = self._make_request(
+        conn,
+    ...<10 lines>...
+        **response_kw,
+    )
+  File "<string>", line 69, in make_request
+    raise INJECTED[end](self)
+urllib3.exceptions.NameResolutionError: None: Failed to resolve 'colab.research.google.com' ([Errno 8] nodename nor servname provided, or not known)
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "<site-packages>/requests/adapters.py", line 696, in send
+    resp = conn.urlopen(
+        method=request.method,
+    ...<9 lines>...
+        chunked=chunked,
+    )
+  File "<site-packages>/urllib3/connectionpool.py", line 847, in urlopen
+    retries = retries.increment(
+        method, url, error=new_e, _pool=self, _stacktrace=sys.exc_info()[2]
+    )
+  File "<site-packages>/urllib3/util/retry.py", line 555, in increment
+    raise MaxRetryError(_pool, url, reason) from reason  # type: ignore[arg-type]
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+urllib3.exceptions.MaxRetryError: HTTPSConnectionPool(host='colab.research.google.com', port=443): Max retries exceeded with url: /tun/m/assign?nbh=4196a4a4_8158_401b_b5bc_b9d0b8ef74c7........&variant=GPU&accelerator=G4&authuser=0 (Caused by NameResolutionError("None: Failed to resolve 'colab.research.google.com' ([Errno 8] nodename nor servname provided, or not known)"))
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "<string>", line 76, in <module>
+    main()
+    ~~~~^^
+  File "<site-packages>/colab_cli/cli.py", line 157, in main
+    app()
+    ~~~^^
+  File "<site-packages>/typer/main.py", line 1143, in __call__
+    raise e
+  File "<site-packages>/typer/main.py", line 1126, in __call__
+    return get_command(self)(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "<site-packages>/typer/_click/core.py", line 809, in __call__
+    return self.main(*args, **kwargs)
+           ~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "<site-packages>/typer/core.py", line 1305, in main
+    return _main(
+        self,
+    ...<6 lines>...
+        **extra,
+    )
+  File "<site-packages>/typer/core.py", line 332, in _main
+    rv = self.invoke(ctx)
+  File "<site-packages>/typer/core.py", line 1227, in invoke
+    return _process_result(sub_ctx.command.invoke(sub_ctx))
+                           ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^
+  File "<site-packages>/typer/_click/core.py", line 748, in invoke
+    return ctx.invoke(self.callback, **ctx.params)
+           ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<site-packages>/typer/_click/core.py", line 490, in invoke
+    return callback(*args, **kwargs)
+  File "<site-packages>/typer/main.py", line 1445, in wrapper
+    return callback(**use_params)
+  File "<site-packages>/colab_cli/commands/session.py", line 167, in new
+    res = state.client.assign(
+        uuid.uuid4(), variant=variant, accelerator=accelerator, shape=shape
+    )
+  File "<site-packages>/colab_cli/client.py", line 281, in assign
+    assignment = self._get_assignment(notebook_hash, variant, accelerator, shape)
+  File "<site-packages>/colab_cli/client.py", line 346, in _get_assignment
+    return self._issue_request(url, schema=Union[GetAssignmentResponse, Assignment])
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<site-packages>/colab_cli/client.py", line 229, in _issue_request
+    response = self.session.request(
+        method, endpoint, headers=request_headers, params=params, **kwargs
+    )
+  File "<site-packages>/google/auth/transport/requests.py", line 749, in request
+    response = super(AuthorizedSession, self).request(
+        method,
+    ...<4 lines>...
+        **kwargs,
+    )
+  File "<site-packages>/requests/sessions.py", line 651, in request
+    resp = self.send(prep, **send_kwargs)
+  File "<site-packages>/requests/sessions.py", line 784, in send
+    r = adapter.send(request, **kwargs)
+  File "<string>", line 51, in send
+    return _send(self, request, **kwargs)
+  File "<site-packages>/requests/adapters.py", line 729, in send
+    raise ConnectionError(e, request=request)
+requests.exceptions.ConnectionError: HTTPSConnectionPool(host='colab.research.google.com', port=443): Max retries exceeded with url: /tun/m/assign?nbh=4196a4a4_8158_401b_b5bc_b9d0b8ef74c7........&variant=GPU&accelerator=G4&authuser=0 (Caused by NameResolutionError("None: Failed to resolve 'colab.research.google.com' ([Errno 8] nodename nor servname provided, or not known)"))

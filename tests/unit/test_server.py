@@ -1541,6 +1541,27 @@ class TestManagerServer(unittest.TestCase):
             self.assertIn("lan_access", err.getvalue())
             self.assertNotIn("Traceback", err.getvalue())
 
+    def test_cli_entry_names_a_machine_record_that_cannot_be_read(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            state = _make_config(base / "app").state_path
+            state.parent.mkdir(parents=True, exist_ok=True)
+            record = {"id": "m-unreadable", "allocating": {"attempt": 1, "next_retry_at": 5.0, "deadline_at": 9.0, "wait_reason": "rain"}}
+            state.write_text(json.dumps({"machines": {"m-unreadable": record}}), encoding="utf-8")
+            err = io.StringIO()
+            rc = cli_main.main(
+                [],
+                config=_make_config(base / "cli"),
+                app_factory=lambda _c: _build_app(base / "app")[0],  # reads the state file
+                server_factory=lambda a: ManagerServer(a, port=0),
+                stderr=err,
+                install_signals=False,
+            )
+            self.assertEqual(rc, 1)
+            self.assertTrue(err.getvalue().startswith("启动失败："), err.getvalue())
+            self.assertIn(f"{state} 中的机器记录 m-unreadable 无法读取：", err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

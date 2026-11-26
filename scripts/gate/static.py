@@ -6,11 +6,13 @@ import ast
 import compileall
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from scripts.gate import ui_fixtures
+from manager.colab_cmd import classify_new_error, new_error_evidence
+from scripts.gate import colab_new_outputs, ui_fixtures
 
 COLAB_CLI_ALLOWED: frozenset[str] = frozenset({"manager/colab_lib.py"})
 SCAN_EXCLUDE_DIRS: frozenset[str] = frozenset(
@@ -170,6 +172,38 @@ def check_ui_fixtures(project_root: Path) -> CheckResult:
     return CheckResult("ui_fixtures", True, f"fixtures match the contract ({summary})")
 
 
+def _decided(recording: str) -> tuple[int, str, str]:
+    """What manager/colab_cmd.py decides from one recording: (exit code, kind, evidence)."""
+    rc, output = colab_new_outputs.split_recording(recording)
+    return rc, classify_new_error(rc, output).value, new_error_evidence(output) if rc else ""
+
+
+def check_colab_new_recordings(project_root: Path) -> CheckResult:
+    """Re-record every `colab new` case with the installed CLI and compare what the classifier decides from
+    (exit code, kind, evidence) with tests/fixtures/colab_new, so a CLI upgrade cannot leave the classifier and
+    its tests on outputs the CLI no longer prints. The full texts are not compared: they differ between runs
+    and platforms (local ports, object addresses, errno numbers, library line numbers)."""
+    out_dir = colab_new_outputs.OUT_DIR
+    expected = sorted([*colab_new_outputs.CASES, colab_new_outputs.RICH_PREFIX_CASE])
+    stored = sorted(p.stem for p in out_dir.glob("*.txt"))
+    regenerate = f"regenerate: {colab_new_outputs.REGENERATE}"
+    if stored != expected:
+        return CheckResult("colab_new_outputs", False, f"recorded cases {stored} are not the recorder's {expected}; {regenerate}")
+    tmp_root = project_root / ".pp" / "gate" / "colab_new"
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        fresh = dict(zip(colab_new_outputs.CASES, pool.map(
+            lambda case: colab_new_outputs.record(case, tmp_root=tmp_root), colab_new_outputs.CASES
+        )))
+    differ = []
+    for case, text in fresh.items():
+        was, now = _decided((out_dir / f"{case}.txt").read_text(encoding="utf-8")), _decided(text)
+        if was != now:
+            differ.append(f"{case}: recorded {was}, installed CLI {now}")
+    if differ:
+        return CheckResult("colab_new_outputs", False, "; ".join(differ) + f"; {regenerate}")
+    return CheckResult("colab_new_outputs", True, f"{len(fresh)} cases re-recorded; exit code, kind and evidence match")
+
+
 def run_static_checks(project_root: Path) -> list[dict[str, Any]]:
     """Run all static checks and return JSON-serializable results."""
     compile_dirs = ["manager", "scripts"]
@@ -182,5 +216,6 @@ def run_static_checks(project_root: Path) -> list[dict[str, Any]]:
         check_bash_syntax(project_root),
         check_colab_cli_boundary(project_root),
         check_ui_fixtures(project_root),
+        check_colab_new_recordings(project_root),
     ]
     return [{"name": r.name, "ok": r.ok, "detail": r.detail} for r in results]

@@ -14,7 +14,10 @@ from manager.colab_cmd import (
     build_new_cmd,
     build_proxy_command,
     classify_new_error,
+    new_error_cause,
+    new_error_evidence,
 )
+from tests.fixtures.colab_new_outputs import recorded_cases, recorded_new
 
 
 class TestColabCmd(unittest.TestCase):
@@ -84,47 +87,95 @@ class TestColabCmd(unittest.TestCase):
             self.assertIn("ssh --proxy-mode -s cm-p1-m1-1234", proxy_str)
             self.assertEqual(p_env["GOOGLE_APPLICATION_CREDENTIALS"], str(cred.resolve()))
 
-    def test_classify_503_unavailable(self) -> None:
-        self.assertEqual(
-            classify_new_error(1, "ColabRequestError: 503 Service Unavailable"),
-            NewErrorKind.unavailable_503,
-        )
-        self.assertEqual(classify_new_error(0, "ok"), NewErrorKind.ok)
+    def test_new_prints_uncaught_errors_as_a_plain_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cred = Path(td) / "acct.json"
+            cred.write_text("{}", encoding="utf-8")
+            _argv, env = build_new_cmd(Path(td) / "colab", cred, Path(td) / "s.json", session_name="s", gpu="G4", high_mem=False)
+        self.assertEqual(env["TYPER_STANDARD_TRACEBACK"], "1")
 
-    def test_classify_the_clis_last_503_after_its_own_retries(self) -> None:
-        """colab CLI 0.8.0 re-raises its last POST error once its own retries are spent (client.py:285-305);
-        `colab new` exits with the traceback, whose last line is the CLI's own message (client.py:238-239)."""
-        output = (
-            "[colab] Creating session 'cm-p1-m1-abcd1234'...\n"
-            "Assignment request failed; retrying in 10s\nAssignment request failed; retrying in 20s\n"
-            "Assignment request failed; retrying in 40s\nTraceback (most recent call last):\n  ...\n"
-            "colab_cli.client.ColabRequestError: Failed to issue request POST https://colab.research.google.com"
-            "/tun/m/assign?authuser=0&nbh=AbC&variant=GPU&accelerator=G4&shape=hm: Service Unavailable\n"
-        )
-        self.assertEqual(classify_new_error(1, output), NewErrorKind.unavailable_503)
 
-    def test_classify_412_too_many_assignments(self) -> None:
-        self.assertEqual(
-            classify_new_error(
-                1, "[colab] Allocation refused (precondition failed). Too many active sessions."
-            ),
-            NewErrorKind.too_many_412,
-        )
-        self.assertEqual(
-            classify_new_error(1, "TooManyAssignmentsError: HTTP 412"),
-            NewErrorKind.too_many_412,
-        )
+class TestClassifyNewError(unittest.TestCase):
+    """Over what the installed CLI printed (tests/fixtures/colab_new, recorded by scripts/gate/colab_new_outputs.py)."""
 
-    def test_classify_400_rejected_accelerator_and_auth(self) -> None:
+    EXPECTED = {
+        "ok": NewErrorKind.ok,
+        "post_503": NewErrorKind.unavailable_503,
+        "get_503": NewErrorKind.unavailable_503,
+        "post_412": NewErrorKind.too_many_412,
+        "get_412": NewErrorKind.too_many_412,
+        "post_400": NewErrorKind.rejected_400,
+        "post_401": NewErrorKind.auth_error,
+        "post_502": NewErrorKind.server_error,
+        "post_504": NewErrorKind.server_error,
+        "post_401_refresh_reset": NewErrorKind.network,
+        "post_401_refresh_refused": NewErrorKind.auth_unconfirmed,
+        "post_401_refresh_unavailable": NewErrorKind.auth_unconfirmed,
+        "post_connection_reset": NewErrorKind.network,
+        "post_connection_reset_rich": NewErrorKind.network,
+        "post_connection_reset_rich_prefix": NewErrorKind.network,
+        "post_read_timeout": NewErrorKind.network,
+        "get_connection_refused": NewErrorKind.network,
+        "get_dns_failure": NewErrorKind.network,
+        "post_tls_interrupted": NewErrorKind.network,
+        "start_refresh_reset": NewErrorKind.auth_unconfirmed,
+        "start_refresh_refused": NewErrorKind.auth_unconfirmed,
+    }
+
+    def test_every_recorded_output_has_its_kind(self) -> None:
+        self.assertEqual(sorted(self.EXPECTED), recorded_cases())
+        for case, kind in self.EXPECTED.items():
+            with self.subTest(case):
+                self.assertEqual(classify_new_error(*recorded_new(case)), kind)
+
+    def test_a_boxed_traceback_of_a_connection_reset_is_not_read_as_412(self) -> None:
+        """The CLI's default traceback prints the source around each frame: for an error out of
+        `state.client.assign(...)` that includes `except TooManyAssignmentsError:` (commands/session.py:170),
+        and its paths and line numbers may hold 412, 400, 401 and 503. None of that is the cause."""
+        _rc, rich = recorded_new("post_connection_reset_rich")
+        self.assertIn("except TooManyAssignmentsError:", rich)
+        _rc, prefixed = recorded_new("post_connection_reset_rich_prefix")
+        for digits in ("412", "400", "401", "503"):
+            self.assertIn(digits, prefixed)
+        for output in (rich, prefixed):
+            self.assertEqual(classify_new_error(1, output), NewErrorKind.network)
+            self.assertEqual(
+                new_error_cause(output), "ConnectionError: ('Connection aborted.', ConnectionResetError(54, 'Connection reset by peer'))"
+            )
+
+    def test_the_cause_is_the_last_error_line(self) -> None:
         self.assertEqual(
-            classify_new_error(1, "[colab] Backend rejected accelerator 'H100'."),
-            NewErrorKind.rejected_400,
+            new_error_cause(recorded_new("post_connection_reset")[1]),
+            "requests.exceptions.ConnectionError: ('Connection aborted.', ConnectionResetError(54, 'Connection reset by peer'))",
         )
-        self.assertEqual(
-            classify_new_error(1, "google.auth.exceptions.RefreshError: token expired"),
-            NewErrorKind.auth_error,
-        )
-        self.assertEqual(classify_new_error(1, "unexpected crash"), NewErrorKind.other)
+        self.assertTrue(new_error_cause(recorded_new("post_503")[1]).endswith(": Service Unavailable"))
+        self.assertTrue(new_error_cause(recorded_new("post_412")[1]).startswith("[colab] Allocation refused (precondition failed)."))
+
+    def test_a_failed_refresh_reads_the_same_whatever_failed(self) -> None:
+        """The output cannot tell a refusal from Google unreachable or failing: the manager checks itself."""
+        reset, refused = recorded_new("start_refresh_reset"), recorded_new("start_refresh_refused")
+        self.assertEqual(reset, refused)
+        self.assertEqual(new_error_evidence(reset[1]), "No valid default credentials found. To authenticate, run:")
+        refused, unavailable = recorded_new("post_401_refresh_refused")[1], recorded_new("post_401_refresh_unavailable")[1]
+        self.assertEqual(new_error_cause(refused), new_error_cause(unavailable))
+        self.assertEqual(new_error_evidence(refused), "google.auth.exceptions.RefreshError")
+
+    def test_a_refusal_of_the_assignment_call_is_an_authorization_answer(self) -> None:
+        for reason in ("Unauthorized", "Forbidden"):
+            output = f"colab_cli.client.ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign?nbh=x: {reason}"
+            self.assertEqual(classify_new_error(1, output), NewErrorKind.auth_error, reason)
+
+    def test_anything_else_stays_other(self) -> None:
+        for output in (
+            "unexpected crash",
+            "Traceback (most recent call last):\n  File \"x.py\", line 412, in f\n    raise ValueError(503)\nValueError: 503 Service Unavailable 412",
+            # an HTTP error of another call than the assignment
+            "colab_cli.client.ColabRequestError: Failed to issue request GET https://colab.research.google.com/tun/m/ccu-info: Service Unavailable",
+            # a status the classifier does not give a meaning
+            "colab_cli.client.ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign?nbh=x: Internal Server Error",
+        ):
+            with self.subTest(output=output[:40]):
+                self.assertEqual(classify_new_error(1, output), NewErrorKind.other)
 
 
 if __name__ == "__main__":

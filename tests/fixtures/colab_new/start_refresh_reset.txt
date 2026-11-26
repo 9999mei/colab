@@ -1,0 +1,7 @@
+exit=1
+[colab] Creating session 'cm-recorded'...
+No valid default credentials found. To authenticate, run:
+
+  gcloud auth application-default login \
+      --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
+

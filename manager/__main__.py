@@ -16,6 +16,7 @@ from manager import procs
 from manager.app import ManagerApp
 from manager.colab_lib import ColabLibIncompatibleError
 from manager.config import Config
+from manager.deploy import PersistedRecordError
 from manager.gateway import GatewayKeyStore, PortCheckError, PortInUseError
 from manager.page_access import StoredSettingError
 from manager.server import ManagerServer
@@ -150,13 +151,15 @@ def main(
         prev_term = signal.signal(signal.SIGTERM, _handle_sig)
 
     try:
-        app = app_factory(cfg)
-        srv = server_factory(app)
         try:
+            app = app_factory(cfg)  # reads the state file's machine records
+            srv = server_factory(app)
             app.startup(start_gateway=True, start_monitor=False)
             srv.start()
             app.monitor.start()
-        except (PortInUseError, PortCheckError, StoredSettingError, ColabLibIncompatibleError) as exc:
+        except (
+            PortInUseError, PortCheckError, StoredSettingError, PersistedRecordError, ColabLibIncompatibleError
+        ) as exc:
             print(f"启动失败：{exc}", file=err, flush=True)
             return 1
 

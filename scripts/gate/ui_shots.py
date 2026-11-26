@@ -653,6 +653,28 @@ def _check_page_access_row(cdp: _CdpClient, label: str, *, checked: bool, url: s
     return row
 
 
+# What the page says for each reason the allocation is waiting for (contract.AllocationWaitReason).
+WAIT_REASON_TEXTS = {
+    "no_capacity": "暂时没货",
+    "network": "申请时网络出错",
+    "server_error": "Colab 服务器暂时出错（502/504）",
+}
+
+
+def _check_wait_reason_texts(cdp: _CdpClient, label: str, reason: str) -> None:
+    """The machine row and the drawer name the wait's reason, and only that one."""
+    texts = cdp.eval_js(
+        '({ row: document.querySelector(\'#m-p1-m1 [data-slot="mr-sub"]\').textContent,'
+        ' drawer: document.querySelector(\'[data-slot="dr-alloc-text"]\').textContent })'
+    )
+    for where, text in texts.items():
+        if WAIT_REASON_TEXTS[reason] not in text:
+            raise AssertionError(f"[{label}] the {where} should say {WAIT_REASON_TEXTS[reason]!r} while waiting: {text!r}")
+        others = [w for r, w in WAIT_REASON_TEXTS.items() if r != reason and w in text]
+        if others:
+            raise AssertionError(f"[{label}] the {where} names another wait reason {others}: {text!r}")
+
+
 def _capture_shot(
     cdp: _CdpClient,
     out_dir: Path,
@@ -715,13 +737,15 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path, chrome: _HeadlessChrome) -
                 if not cdp.eval_js('document.querySelector(\'[data-slot="btn-open-deploy"]\').disabled'):
                     raise AssertionError("[empty] + 部署设备 must be disabled with 0 accounts")
 
-            elif name == "alloc":
+            elif name in ("alloc", "alloc_network"):
+                reason = fixtures[name]["machines"][0]["allocating"]["wait_reason"]
                 cdp.eval_js('document.querySelector(\'#m-p1-m1 [data-action="open-machine-log"]\').click()')
                 cdp.wait_until(
                     '!document.getElementById("log-drawer").hidden && document.querySelector(\'[data-slot="dr-log-pre"]\').textContent.includes("已连接机器并启动代理")',
-                    desc="[alloc] right drawer opened and fetched log",
+                    desc=f"[{name}] right drawer opened and fetched log",
                 )
-                _capture_shot(cdp, out_dir, "alloc-drawer", DESKTOP_WIDTH, records)
+                _check_wait_reason_texts(cdp, name, reason)
+                _capture_shot(cdp, out_dir, f"{name}-drawer", DESKTOP_WIDTH, records)
 
             elif name == "deploy":
                 cdp.eval_js('document.querySelector(\'#m-p1-m1 [data-action="open-machine-log"]\').click()')

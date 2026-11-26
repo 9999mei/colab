@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 IdleMinutes = Literal[0, 15, 30, 60]
 ALLOWED_IDLE_MINUTES: tuple[int, ...] = (0, 15, 30, 60)
@@ -630,10 +630,25 @@ class MachineAlertView(ContractModel):
     message: str
 
 
+class AllocationWaitReason(StrEnum):
+    """Why the allocation is waiting for its next attempt (manager/allocation.py run_allocation)."""
+
+    no_capacity = "no_capacity"  # the last attempt was answered 503: no machine of that kind free
+    network = "network"  # the last attempt failed underneath HTTP (reset, refused, DNS, TLS, timeout)
+    server_error = "server_error"  # the last attempt was answered 502 or 504: the server's "try again later"
+
+
 class AllocatingView(ContractModel):
     attempt: int
-    next_retry_at: float | None = None  # Unix timestamp (seconds)
+    next_retry_at: float | None = None  # Unix timestamp (seconds); set while waiting for the next attempt
     deadline_at: float  # Unix timestamp (seconds)
+    wait_reason: AllocationWaitReason | None = None  # set exactly while waiting (next_retry_at set)
+
+    @model_validator(mode="after")
+    def _reason_while_waiting(self) -> AllocatingView:
+        if (self.next_retry_at is None) != (self.wait_reason is None):
+            raise ValueError("wait_reason is set exactly while next_retry_at is (waiting for the next attempt)")
+        return self
 
 
 class StepView(ContractModel):

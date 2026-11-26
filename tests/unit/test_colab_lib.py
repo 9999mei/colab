@@ -166,5 +166,58 @@ class TestColabLib(unittest.TestCase):
         self.assertEqual(exported["type"], "authorized_user")
 
 
+    def test_only_a_refusal_means_the_credentials_are_invalid(self) -> None:
+        """The one place that decides it (manager/colab_lib.py _load_credentials): a refresh google-auth refuses
+        for good is AuthExpiredError; Google not reached, or a refusal it marks retryable, is not."""
+        from google.auth.exceptions import RefreshError, TransportError
+
+        payload = {"type": "authorized_user", "client_id": "cid", "client_secret": "cs", "refresh_token": "rt"}
+        outcomes = {
+            "refused": (RefreshError("invalid_grant: Token has been expired or revoked.", {}, retryable=False), colab_lib.AuthExpiredError),
+            "server busy": (RefreshError("temporarily_unavailable", {}, retryable=True), colab_lib.CredentialsUnreachableError),
+            "network": (TransportError("('Connection aborted.', ConnectionResetError(54, 'Connection reset by peer'))"), colab_lib.CredentialsUnreachableError),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            cred_path = Path(td) / "acct.json"
+            cred_path.write_text(json.dumps(payload), encoding="utf-8")
+            for case, (raised, expected) in outcomes.items():
+                with self.subTest(case), patch.object(colab_lib.Credentials, "refresh", autospec=True, side_effect=raised):
+                    with self.assertRaises(expected):
+                        colab_lib.check_credentials(cred_path)
+                    with self.assertRaises(expected):
+                        colab_lib.list_assignments(cred_path)  # the monitor's and the loop's own calls decide the same
+            self.assertNotIsInstance(colab_lib.CredentialsUnreachableError("x"), colab_lib.AuthExpiredError)
+
+    def test_check_credentials_refreshes_even_a_token_that_still_looks_valid(self) -> None:
+        payload = {
+            "type": "authorized_user", "client_id": "cid", "client_secret": "cs", "refresh_token": "rt",
+            "token": "still-valid", "expiry": "2099-01-01T00:00:00Z",
+        }
+        refreshed: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            cred_path = Path(td) / "acct.json"
+            cred_path.write_text(json.dumps(payload), encoding="utf-8")
+            with patch.object(colab_lib.Credentials, "refresh", autospec=True, side_effect=lambda c, _r: refreshed.append(c.token)):
+                colab_lib._build_client(cred_path)
+                self.assertEqual(refreshed, [])  # a valid stored token is used as is
+                colab_lib.check_credentials(cred_path)
+        self.assertEqual(refreshed, ["still-valid"])
+
+    def test_a_refusal_in_the_middle_of_a_request_follows_the_same_rule(self) -> None:
+        from google.auth.exceptions import RefreshError
+
+        class Refusing(_FakeColabClient):
+            def __init__(self, exc: Exception) -> None:
+                super().__init__()
+                self.exc = exc
+
+            def list_assignments(self):
+                raise self.exc
+
+        with self.assertRaises(colab_lib.AuthExpiredError):
+            colab_lib.list_assignments(Path("/unused"), client=Refusing(RefreshError("invalid_grant", {}, retryable=False)))
+        with self.assertRaises(colab_lib.CredentialsUnreachableError):
+            colab_lib.list_assignments(Path("/unused"), client=Refusing(RefreshError("server_error", {}, retryable=True)))
+
 if __name__ == "__main__":
     unittest.main()

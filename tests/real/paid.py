@@ -43,7 +43,7 @@ from manager.allocation import MAX_ALLOC_WINDOW_S, RETRY_INTERVAL_S
 from manager.catalog import load_catalog
 from manager.colab_lib import CcuSnapshot
 from manager.config import Config
-from manager.contract import TERMINAL_PHASES, FitReasonCode, MachinePhase, PresetDraft, StateView
+from manager.contract import TERMINAL_PHASES, AllocationWaitReason, FitReasonCode, MachinePhase, PresetDraft, StateView
 from manager.server import ManagerServer
 from manager.ssh_link import MasterMissing
 from tests.real import PROJECT_ROOT, build_real_app, format_ccu, make_isolated_config, run_only_catalog, safe_account_label, say
@@ -110,8 +110,9 @@ class Timing:
 
     Allocation (deploy_and_wait): an out-of-stock answer on the first assignment POSTs is often transient,
     so the run lets the manager's own retry run as a user's deployment would: after each out-of-stock
-    attempt it waits RETRY_INTERVAL_S (180 s) and tries again. The run stops as out of stock once
-    MAX_ALLOC_ATTEMPTS (12) attempts all came back out of stock. One attempt is one `colab new` with the
+    attempt it waits RETRY_INTERVAL_S (180 s) and tries again (so it does after a network error or a 502 / 504,
+    each logged as what it was). The run stops once MAX_ALLOC_ATTEMPTS (12) attempts all ended in such a wait,
+    saying how many were out of stock and how many were not. One attempt is one `colab new` with the
     CLI's own retry: up to four POSTs under one notebook ID, each held by the server about 30 s before a
     503, with the CLI's 10, 20 and 40 s pauses between them = about 3.2 minutes. So 11 waits x 180 s =
     33 minutes plus twelve attempts x about 3.2 minutes = about 72 minutes, at no cost (nothing is
@@ -713,6 +714,19 @@ def wait_for_account_facts(session: PaidSession, mport: int, preset_id: str, *, 
         time.sleep(1.0)  # polling the page's state until the monitor's first fetches are in
 
 
+# What each reason the manager's allocation waits for is called in the run's log (contract.AllocationWaitReason).
+WAIT_OUTCOMES: dict[AllocationWaitReason, str] = {
+    AllocationWaitReason.no_capacity: "out of stock",
+    AllocationWaitReason.network: "network error",
+    AllocationWaitReason.server_error: "server error (502/504)",
+}
+
+
+def _attempt_outcomes(attempts: dict[int, str]) -> str:
+    counts = {o: sum(v == o for v in attempts.values()) for o in WAIT_OUTCOMES.values()}
+    return ", ".join(f"{n} {o}" for o, n in counts.items() if n) or "no attempt ended"
+
+
 def deploy_and_wait(
     session: PaidSession, app: Any, mport: int, draft: PresetDraft, *, max_alloc_attempts: int | None = MAX_ALLOC_ATTEMPTS,
     boot_allowance_s: float = BOOT_ALLOWANCE_S, alloc_window_s: float = MAX_ALLOC_WINDOW_S,
@@ -720,9 +734,9 @@ def deploy_and_wait(
 ) -> str:
     """One deployment through the page's API once the account's facts are in, followed until running. The
     test never redeploys; the manager's own allocation retry runs, each attempt logged with its outcome and
-    time. It stops as out of stock (RunStopped, code 3) after `max_alloc_attempts` attempts all out of stock,
-    or, with None, when the manager's own allocation window (`alloc_window_s`, the manager's two hours)
-    ends with no assignment. Once assigned, the machine must be running within its plan's deploy deadline
+    time (out of stock, network error, or server error, as the manager's wait reason says). It stops
+    (RunStopped, code 3) after `max_alloc_attempts` attempts that all ended in a wait, or, with None, when
+    the manager's own allocation window (`alloc_window_s`, the manager's two hours) ends with no assignment. Once assigned, the machine must be running within its plan's deploy deadline
     plus `boot_allowance_s`. A refused, failed, ended, or release-failed deployment raises with what failed
     first."""
     pid = app.presets.create(draft)
@@ -757,17 +771,19 @@ def deploy_and_wait(
             if m.allocating.next_retry_at is None and n not in attempts:
                 attempts[n] = "in flight"
                 session.log(f"allocation attempt {n}: started at +{elapsed:.0f}s")
-            elif m.allocating.next_retry_at is not None and attempts.get(n) != "out of stock":
-                attempts[n] = "out of stock"
+            elif m.allocating.next_retry_at is not None and attempts.get(n) in (None, "in flight"):
+                assert m.allocating.wait_reason is not None  # the contract sets it exactly while waiting
+                outcome = WAIT_OUTCOMES[m.allocating.wait_reason]
+                attempts[n] = outcome
                 if max_alloc_attempts is not None and n >= max_alloc_attempts:
-                    session.log(f"allocation attempt {n}: out of stock at +{elapsed:.0f}s; stopping")
+                    session.log(f"allocation attempt {n}: {outcome} at +{elapsed:.0f}s; stopping")
                     http_req("127.0.0.1", mport, "POST", f"/api/machines/{mid}/stop", headers=page_headers(mport), body={})
                     raise RunStopped(
-                        f"{draft.machines[0].gpu} out of stock on {n} of the manager's attempts over {elapsed:.0f}s "
-                        f"(it retries every {RETRY_INTERVAL_S:.0f}s); the run stopped there", 3,
+                        f"{draft.machines[0].gpu} not assigned in {n} of the manager's attempts over {elapsed:.0f}s "
+                        f"({_attempt_outcomes(attempts)}; it retries every {RETRY_INTERVAL_S:.0f}s); the run stopped there", 3,
                     )
                 wait = max(0.0, m.allocating.next_retry_at - time.time())
-                session.log(f"allocation attempt {n}: out of stock at +{elapsed:.0f}s; the manager tries again in {wait:.0f}s")
+                session.log(f"allocation attempt {n}: {outcome} at +{elapsed:.0f}s; the manager tries again in {wait:.0f}s")
         elif m.phase not in (MachinePhase.allocating, MachinePhase.alloc_failed) and deadline_at is None:
             if attempts:
                 attempts[max(attempts)] = "assigned"
@@ -782,8 +798,8 @@ def deploy_and_wait(
         if m.phase == MachinePhase.alloc_failed and "assigned" not in attempts.values() and elapsed >= alloc_window_s - RETRY_INTERVAL_S:
             # The manager ends its window only when its next retry would pass it (manager/allocation.py).
             raise RunStopped(
-                f"{draft.machines[0].gpu} out of stock through the manager's whole allocation window ({len(attempts)} attempts "
-                f"over {elapsed:.0f}s): {m.failure.message if m.failure else 'no assignment'}", 3,
+                f"{draft.machines[0].gpu} not assigned through the manager's whole allocation window ({len(attempts)} attempts "
+                f"over {elapsed:.0f}s; {_attempt_outcomes(attempts)}): {m.failure.message if m.failure else 'no assignment'}", 3,
             )
         # release_failed too: a failure before the agent runs goes from deploying through releasing to
         # ended or release_failed, never through failed (manager/deploy.py _fail_before_agent).

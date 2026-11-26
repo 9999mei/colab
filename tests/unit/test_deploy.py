@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import itertools
 import json
 import shlex
 import tempfile
@@ -14,8 +16,9 @@ from typing import Any
 from manager import allocation
 from manager.accounts import AccountManager
 from manager.catalog import CatalogStore
-from manager.colab_lib import AuthExpiredError, CcuSnapshot, ServerAssignment
+from manager.colab_lib import AuthExpiredError, CcuSnapshot, CredentialsUnreachableError, ServerAssignment
 from manager.contract import (
+    AllocationWaitReason,
     ApiError,
     AuthStatus,
     ErrorCode,
@@ -28,7 +31,7 @@ from manager.contract import (
     PresetMachineDraft,
     RouteState,
 )
-from manager.deploy import DeployManager, HEARTBEAT_STALE_S
+from manager.deploy import DeployManager, HEARTBEAT_STALE_S, PersistedRecordError
 from manager.generate import NO_ENTRY_WORKFLOW, GenerateService
 from manager.routes import not_ready_text
 from manager.monitor import Monitor
@@ -38,6 +41,7 @@ from manager.ssh_link import MasterMissing, SshLink
 from manager.store import JsonStore
 from manager.vm import VmStatus
 from tests.fixtures.catalog import write_catalog_copy
+from tests.fixtures.colab_new_outputs import recorded_new
 from tests.fixtures.fakes import CommandResult, FakeClock, FakeRunner, make_test_config
 
 
@@ -69,6 +73,49 @@ class _FakePopen:
         return self._out, ""
 
 
+class _OneAccount:
+    """One Colab account shared by the allocations of several machines: each session's `colab new` answers its
+    recorded outcomes in turn; an outcome naming an endpoint puts that G4 machine on the account as the call
+    starts (after `on_new`), and the outcome "blocked" runs until it is ended."""
+
+    def __init__(self) -> None:
+        self.outcomes: dict[str, list[tuple[str, str | None]]] = {}
+        self.live: list[ServerAssignment] = []
+        self.started: list[str] = []  # the session of each `colab new`, in order
+        self.unassigned: list[str] = []
+        self.unassign_error: Exception | None = None
+        self.on_new: Any = lambda _session: None
+        self.on_list: Any = lambda: None
+        self._lock = threading.Lock()
+
+    def list_fn(self, _cred: Path) -> list[ServerAssignment]:
+        self.on_list()
+        with self._lock:
+            return list(self.live)
+
+    def popen(self, argv: list[str], **_kw: Any) -> _FakePopen:
+        if "new" not in argv:  # a launch runs for as long as its agent does
+            return _FakePopen(rc=0, block_on=threading.Event() if "exec" in argv else None)
+        session = argv[argv.index("-s") + 1]
+        case, endpoint = self.outcomes[session].pop(0)
+        self.on_new(session)
+        with self._lock:
+            self.started.append(session)
+            if endpoint is not None:
+                self.live.append(ServerAssignment(endpoint, "G4", "GPU", "STANDARD", "t", "u"))
+        if case == "blocked":
+            return _FakePopen(rc=0, block_on=threading.Event())
+        rc, out = recorded_new(case)
+        return _FakePopen(rc=rc, out=out)
+
+    def unassign(self, _cred: Path, endpoint: str) -> None:
+        self.unassigned.append(endpoint)
+        if self.unassign_error is not None:
+            raise self.unassign_error
+        with self._lock:
+            self.live = [a for a in self.live if a.endpoint != endpoint]
+
+
 class _Env:
     """Reusable isolated harness wiring real AccountManager, PresetManager, CatalogStore, DeployManager."""
 
@@ -84,6 +131,7 @@ class _Env:
         spawn_workers: bool = False,
         catalog_mutate=None,
         unassign_fn=None,
+        remove_local_fn=None,
     ) -> None:
         self.td = td
         self.cfg = make_test_config(td)
@@ -100,6 +148,7 @@ class _Env:
         self.adopted: list[tuple[str, str]] = []
         self.notified: list[tuple[str, str]] = []
         self.popen_calls: list[list[str]] = []
+        self.on_wait: Any = None  # called at each wait of a worker (the stop event, the seconds), on its thread
 
         def _default_adopt(sp: Path, name: str, assign: ServerAssignment) -> None:
             self.adopted.append((name, assign.endpoint))
@@ -120,7 +169,7 @@ class _Env:
             list_fn=list_fn or (lambda _p: []),
             adopt_fn=adopt_fn or _default_adopt,
             get_local_fn=get_local_fn or (lambda _p, _n: None),
-            remove_local_fn=lambda _p, _n: None,
+            remove_local_fn=remove_local_fn or (lambda _p, _n: None),
             unassign_fn=unassign_fn or (lambda _p, _ep: None),
             popen_fn=popen_fn or _default_popen,
             verify_identity_fn=lambda _s, _n, _m: True,
@@ -130,6 +179,8 @@ class _Env:
         )
 
     def _wait(self, stop_event: threading.Event, seconds: float) -> bool:
+        if self.on_wait is not None:
+            self.on_wait(stop_event, seconds)
         self.clock.advance(seconds)
         return stop_event.is_set()
 
@@ -421,9 +472,10 @@ class TestDeploy(unittest.TestCase):
             attempts: list[tuple[int, float | None]] = []
 
             def fake_popen(_argv, **_kw):
-                return _FakePopen(rc=1, out="503 Service Unavailable")
+                rc, out = recorded_new("post_503")
+                return _FakePopen(rc=rc, out=out)
 
-            def on_attempt(n: int, next_at: float | None, _dl: float) -> None:
+            def on_attempt(n: int, next_at: float | None, _dl: float, _reason: object) -> None:
                 attempts.append((n, next_at))
                 if next_at is not None and n == 2:
                     cancel.set()
@@ -466,12 +518,14 @@ class TestDeploy(unittest.TestCase):
             base = Path(td)
             cred = base / "a.json"
             cred.write_text("{}", encoding="utf-8")
-            for out_msg, high_mem, expect_substr in (
-                ("412 precondition failed", False, "412"),
-                ("Backend rejected accelerator 'H100'", False, "400 后端拒绝所选 GPU："),
+            for case, high_mem, expect_substr in (
+                ("post_412", False, "412"),
+                ("get_412", False, "412"),
+                ("post_400", False, "400 后端拒绝所选 GPU："),
                 # the high-memory shape asked for and refused (seen for G4 on an account without it)
-                ("Backend rejected accelerator 'G4'. You may not have quota or entitlement", True, "以高内存规格申请"),
+                ("post_400", True, "以高内存规格申请"),
             ):
+                rc, out_msg = recorded_new(case)
                 res = allocation.run_allocation(
                     colab_bin=base / "fake-colab",
                     cred_path=cred,
@@ -482,40 +536,526 @@ class TestDeploy(unittest.TestCase):
                     cancel_event=threading.Event(),
                     list_fn=lambda _p: [],
                     adopt_fn=lambda _p, _n, _a: None,
-                    popen_fn=lambda _a, **_kw: _FakePopen(rc=1, out=out_msg),
+                    popen_fn=lambda _a, _rc=rc, _out=out_msg, **_kw: _FakePopen(rc=_rc, out=_out),
                 )
                 self.assertFalse(res.ok)
                 self.assertFalse(res.cancelled)
                 self.assertIn(expect_substr, res.error or "")
 
-    def test_snapshot_adopt_single_and_reject_ambiguous_two(self) -> None:
+    def _allocate_through(
+        self, base: Path, outcomes: list[str], *, assignments: Any, max_window_s: float = 60.0,
+        clock_fn: Any = None, logs: list[str] | None = None, check_credentials: Any = None,
+        waits: list[tuple[int, Any]] | None = None, cancel: threading.Event | None = None,
+    ) -> tuple[allocation.AllocationResult, list[str], list[str]]:
+        """run_allocation with `colab new` answering the recorded `outcomes` in turn; `assignments(n)` is the
+        account's list at its n-th reading (0: before the first attempt). Returns the result, the attempts
+        started, and the endpoints adopted."""
+        cred = base / "a.json"
+        cred.write_text("{}", encoding="utf-8")
+        started: list[str] = []
+        adopted: list[str] = []
+        readings = iter(range(1000))
+
+        def popen(argv: list[str], **_kw: Any) -> _FakePopen:
+            rc, out = recorded_new(outcomes[len(started)])
+            started.append(outcomes[len(started)])
+            return _FakePopen(rc=rc, out=out)
+
+        res = allocation.run_allocation(
+            colab_bin=base / "fake-colab", cred_path=cred, sessions_path=base / "s.json",
+            session_name="cm-p1-m1-feedf00d", gpu="G4", high_mem=False, cancel_event=cancel or threading.Event(),
+            list_fn=lambda _p: assignments(next(readings)),
+            adopt_fn=lambda _p, _n, a: adopted.append(a.endpoint),
+            popen_fn=popen, retry_interval_s=0.01, max_window_s=max_window_s,
+            **({"clock_fn": clock_fn} if clock_fn is not None else {}),
+            check_credentials_fn=check_credentials or self._no_credential_check,
+            on_attempt=(lambda n, next_at, _dl, reason: waits.append((n, reason)) if next_at is not None else None)
+            if waits is not None else None,
+            on_log=(logs.append if logs is not None else None),
+        )
+        return res, started, adopted
+
+    @staticmethod
+    def _no_credential_check(_cred_path: Path) -> None:
+        raise AssertionError("the credentials are checked only for an authorization report that needs confirming")
+
+    def test_allocation_continues_after_a_network_error_and_then_succeeds(self) -> None:
+        mine = ServerAssignment("m-s-new", "G4", "GPU", "STANDARD", "t", "u")
+        logs: list[str] = []
         with tempfile.TemporaryDirectory() as td:
-            sp = Path(td) / "s.json"
-            adopted: list[str] = []
-            a0 = ServerAssignment("m-old", "T4", "GPU", "STANDARD", "t", "u")
-            a1 = ServerAssignment("m-new-1", "G4", "GPU", "STANDARD", "t", "u")
-            a2 = ServerAssignment("m-new-2", "G4", "GPU", "STANDARD", "t", "u")
-
-            r_ok = allocation.reconcile_snapshot(
-                {"m-old"},
-                [a0, a1],
-                sessions_path=sp,
-                session_name="cm-1",
-                adopt_fn=lambda _p, _n, a: adopted.append(a.endpoint),
+            res, started, adopted = self._allocate_through(
+                Path(td), ["post_connection_reset_rich", "post_503", "ok"],
+                assignments=lambda n: [mine] if n >= 3 else [], logs=logs,
             )
-            self.assertTrue(r_ok.ok)
-            self.assertEqual(adopted, ["m-new-1"])
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual(started, ["post_connection_reset_rich", "post_503", "ok"])
+        self.assertEqual(adopted, ["m-s-new"])
+        self.assertIn("第 1 次申请遇到网络错误：ConnectionError: ('Connection aborted.', ConnectionResetError(54, 'Connection reset by peer'))，0 秒后第 2 次重试（先查看账号下是否已有本次申请的机器）", logs)
 
-            adopted.clear()
-            r_amb = allocation.reconcile_snapshot(
-                {"m-old"},
-                [a0, a1, a2],
-                sessions_path=sp,
-                session_name="cm-1",
-                adopt_fn=lambda _p, _n, a: adopted.append(a.endpoint),
+    def test_allocation_adopts_the_machine_an_attempt_lost_the_answer_for(self) -> None:
+        """The reset came after the server had assigned: the next look finds it and no second `colab new` runs."""
+        mine = ServerAssignment("m-s-lost-answer", "G4", "GPU", "STANDARD", "t", "u")
+        other = ServerAssignment("m-s-before", "T4", "GPU", "STANDARD", "t", "u")
+        logs: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            res, started, adopted = self._allocate_through(
+                Path(td), ["post_read_timeout"], assignments=lambda n: [other] if n == 0 else [other, mine], logs=logs,
             )
-            self.assertFalse(r_amb.ok)
-            self.assertEqual(adopted, [])  # Neither machine touched!
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual(res.assignment, mine)
+        self.assertEqual(started, ["post_read_timeout"])
+        self.assertEqual(adopted, ["m-s-lost-answer"])
+        self.assertIn("账号下已有分配给本次申请的机器 m-s-lost-answer，直接接管", logs)
+
+    def test_no_new_attempt_starts_before_the_account_could_be_looked_at(self) -> None:
+        def assignments(n: int) -> list[ServerAssignment]:
+            if n in (1, 2):
+                raise ConnectionError("network still down")
+            return []
+
+        logs: list[str] = []
+        waits: list[tuple[int, Any]] = []
+        with tempfile.TemporaryDirectory() as td:
+            res, started, _adopted = self._allocate_through(
+                Path(td), ["get_dns_failure", "ok"], assignments=assignments, logs=logs, waits=waits,
+            )
+        self.assertEqual(started, ["get_dns_failure", "ok"])  # the second attempt only after a list was read
+        self.assertEqual(sum("查询服务器列表失败（network still down），查清之前不发起新的申请" in m for m in logs), 2)
+        self.assertEqual(waits, [(1, AllocationWaitReason.network)] * 3)  # the unreadable list is a network wait too
+        self.assertFalse(res.ok)  # this fake's list never shows a machine, so the success has nothing to adopt
+        self.assertIn("服务器列表里没有属于本次申请的 G4 机器", res.error or "")
+
+    def test_the_window_ends_with_every_count_and_each_last_cause(self) -> None:
+        clock = iter(range(0, 10_000, 100))  # every reading of the clock is 100 s later; the window is 600 s
+        waits: list[tuple[int, Any]] = []
+        with tempfile.TemporaryDirectory() as td:
+            res, started, adopted = self._allocate_through(
+                Path(td), ["post_503", "post_connection_reset", "post_502", "post_tls_interrupted", "post_504", "get_503"],
+                assignments=lambda _n: [], max_window_s=600.0, clock_fn=lambda: float(next(clock)), waits=waits,
+            )
+        self.assertFalse(res.ok)
+        self.assertEqual(len(started), 6)
+        self.assertEqual(adopted, [])
+        error = res.error or ""
+        self.assertTrue(error.startswith("2 小时内未申请到 G4（共 6 次申请：2 次没货（503），2 次网络错误（最后一次：requests.exceptions.SSLError: "), error)
+        self.assertIn("，2 次服务器暂时出错（502/504）（最后一次：colab_cli.client.ColabRequestError: ", error)
+        self.assertTrue(error.endswith(": Gateway Timeout））"), error)  # the last cause's bracket, then the message's
+        R = AllocationWaitReason
+        self.assertEqual(waits, [(1, R.no_capacity), (2, R.network), (3, R.server_error), (4, R.network), (5, R.server_error)])
+
+    def test_an_authorization_refusal_of_the_assignment_call_ends_at_once_without_a_check(self) -> None:
+        """Colab refused fresh tokens: the account is marked at once, the credentials are not re-checked."""
+        with tempfile.TemporaryDirectory() as td:
+            res, started, adopted = self._allocate_through(Path(td), ["post_401", "ok"], assignments=lambda _n: [])
+        self.assertTrue(res.auth_expired)
+        self.assertEqual((started, adopted), (["post_401"], []))
+        self.assertIn("授权失效：", res.error or "")
+
+    def test_an_authorization_report_marks_the_account_only_when_the_refresh_refuses(self) -> None:
+        """The CLI's sentence at start, and a RefreshError ending the run, both go through the one check."""
+        mine = ServerAssignment("m-s-after-refresh", "G4", "GPU", "STANDARD", "t", "u")
+        checked: list[Path] = []
+
+        def refused(path: Path) -> None:
+            checked.append(path)
+            raise AuthExpiredError("刷新 Google 凭据失败：invalid_grant")
+
+        def unreachable(path: Path) -> None:
+            checked.append(path)
+            raise CredentialsUnreachableError("刷新 Google 凭据时网络出错：('Connection aborted.', ...)")
+
+        def works(path: Path) -> None:
+            checked.append(path)
+
+        for report, (case, check) in itertools.product(
+            ("start_refresh_reset", "post_401_refresh_unavailable"),
+            (("refused", refused), ("unreachable", unreachable), ("works", works)),
+        ):
+            checked.clear()
+            logs: list[str] = []
+            waits: list[tuple[int, Any]] = []
+            with self.subTest(report=report, check=case), tempfile.TemporaryDirectory() as td:
+                res, started, adopted = self._allocate_through(
+                    Path(td), [report, "ok"], assignments=lambda n: [mine] if n >= 2 else [],
+                    check_credentials=check, logs=logs, waits=waits,
+                )
+                self.assertEqual(checked, [Path(td) / "a.json"])
+                if case == "refused":
+                    self.assertFalse(res.ok)
+                    self.assertTrue(res.auth_expired)
+                    self.assertIn("刷新凭据确认：刷新 Google 凭据失败：invalid_grant", res.error or "")
+                    self.assertEqual(started, [report])
+                else:
+                    self.assertTrue(res.ok, res.error)
+                    self.assertFalse(res.auth_expired)
+                    self.assertEqual((started, adopted), ([report, "ok"], ["m-s-after-refresh"]))
+                    self.assertEqual(waits, [(1, AllocationWaitReason.network)])
+                    said = "刷新凭据时：刷新 Google 凭据时网络出错" if case == "unreachable" else "凭据刷新正常，按网络问题重试"
+                    self.assertTrue(any(said in m for m in logs), logs)
+
+
+    def test_a_machine_assigned_to_the_last_attempt_is_adopted_at_the_windows_end(self) -> None:
+        mine = ServerAssignment("m-s-last", "G4", "GPU", "STANDARD", "t", "u")
+        clock = iter(range(0, 10_000, 100))
+        with tempfile.TemporaryDirectory() as td:
+            res, started, adopted = self._allocate_through(
+                Path(td), ["post_503", "post_connection_reset"], assignments=lambda n: [mine] if n >= 2 else [],
+                max_window_s=150.0, clock_fn=lambda: float(next(clock)),  # the second wait would end past the window
+            )
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual((started, adopted), (["post_503", "post_connection_reset"], ["m-s-last"]))
+
+    def test_the_adoption_rule(self) -> None:
+        old = ServerAssignment("m-old", "G4", "GPU", "STANDARD", "t", "u")
+        held = ServerAssignment("m-held", "G4", "GPU", "STANDARD", "t", "u")
+        other_gpu = ServerAssignment("m-t4", "T4", "GPU", "STANDARD", "t", "u")
+        mine = ServerAssignment("m-mine", "G4", "GPU", "STANDARD", "t", "u")
+        found = allocation.adoptable(
+            [old, held, other_gpu, mine], before_endpoints=frozenset({"m-old"}), held_endpoints={"m-held"}, accelerator="G4"
+        )
+        self.assertEqual(found, [mine])
+
+    def test_two_adoptable_machines_end_the_allocation_naming_them_and_touch_neither(self) -> None:
+        a1 = ServerAssignment("m-new-1", "G4", "GPU", "STANDARD", "t", "u")
+        a2 = ServerAssignment("m-new-2", "G4", "GPU", "STANDARD", "t", "u")
+        with tempfile.TemporaryDirectory() as td:
+            res, _started, adopted = self._allocate_through(Path(td), ["ok"], assignments=lambda n: [a1, a2] if n else [])
+        self.assertFalse(res.ok)
+        self.assertEqual(adopted, [])
+        self.assertIn("m-new-1、m-new-2", res.error or "")
+
+    def test_a_machine_of_another_accelerator_appearing_is_not_taken(self) -> None:
+        t4 = ServerAssignment("m-t4-elsewhere", "T4", "GPU", "STANDARD", "t", "u")
+        mine = ServerAssignment("m-s-mine", "G4", "GPU", "STANDARD", "t", "u")
+        with tempfile.TemporaryDirectory() as td:
+            res, started, adopted = self._allocate_through(
+                Path(td), ["post_503", "ok"], assignments=lambda n: [] if n == 0 else [t4] if n == 1 else [t4, mine],
+            )
+        self.assertEqual((res.assignment, started, adopted), (mine, ["post_503", "ok"], ["m-s-mine"]))
+
+    def test_a_machine_the_server_assigned_before_a_hard_failure_is_taken_at_the_end(self) -> None:
+        mine = ServerAssignment("m-s-given-anyway", "G4", "GPU", "STANDARD", "t", "u")
+        with tempfile.TemporaryDirectory() as td:
+            res, started, adopted = self._allocate_through(
+                Path(td), ["post_412"], assignments=lambda n: [mine] if n else [],
+            )
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual((res.assignment, started, adopted), (mine, ["post_412"], ["m-s-given-anyway"]))
+
+    def test_an_end_that_cannot_read_the_account_says_a_machine_may_be_unmanaged(self) -> None:
+        def account(n: int) -> list[ServerAssignment]:
+            if n:
+                raise ConnectionError("network down")
+            return []
+
+        with tempfile.TemporaryDirectory() as td:
+            res, started, _adopted = self._allocate_through(Path(td), ["post_412"], assignments=account)
+        self.assertFalse(res.ok)
+        self.assertEqual(started, ["post_412"])
+        self.assertIn("；结束时无法查询账号（network down），账号下可能有一台未受管理的机器", res.error or "")
+
+    def test_a_cancel_during_the_look_hands_back_the_machine_found_to_be_released(self) -> None:
+        mine = ServerAssignment("m-s-found", "G4", "GPU", "STANDARD", "t", "u")
+        cancel = threading.Event()
+
+        def account(n: int) -> list[ServerAssignment]:
+            if n == 1:  # the look before the second attempt; the user cancels as it reads
+                cancel.set()
+                return [mine]
+            return []
+
+        with tempfile.TemporaryDirectory() as td:
+            res, started, adopted = self._allocate_through(Path(td), ["post_503"], assignments=account, cancel=cancel)
+        self.assertEqual((res.ok, res.cancelled, res.assignment), (False, True, mine))
+        self.assertEqual((started, adopted), (["post_503"], ["m-s-found"]))
+
+    def test_a_look_waits_while_another_allocation_of_the_account_is_attempting(self) -> None:
+        """Rule: one allocation of an account at a time inside "look, attempt, record". Y waits between its
+        attempts while X attempts; X's machine is on the account before X records it, and Y's look must not
+        see it then. X's attempt goes on once Y either waits for the account or has taken a machine."""
+        live: list[ServerAssignment] = []
+        held: set[str] = set()
+        section = threading.Lock()
+        progressed, x_attempting, y_waiting = threading.Event(), threading.Event(), threading.Event()
+
+        @contextlib.contextmanager
+        def exclusive() -> Any:
+            if not section.acquire(blocking=False):
+                progressed.set()
+                section.acquire()
+            try:
+                yield
+            finally:
+                section.release()
+
+        def claims(name: str) -> allocation.AccountClaims:
+            def claim(a: ServerAssignment) -> None:
+                held.add(a.endpoint)
+                if name == "Y":
+                    progressed.set()
+
+            return allocation.AccountClaims(exclusive=exclusive, held_endpoints=lambda: set(held), claim=claim)
+
+        outcomes = {"X": ["ok"], "Y": ["post_503", "ok"]}
+
+        def popen(_argv: list[str], **_kw: Any) -> _FakePopen:
+            name = threading.current_thread().name
+            case = outcomes[name].pop(0)
+            if case == "ok":
+                live.append(ServerAssignment(f"m-s-{name.lower()}", "G4", "GPU", "STANDARD", "t", "u"))
+            if name == "X":
+                x_attempting.set()
+                progressed.wait(10)
+            rc, out = recorded_new(case)
+            return _FakePopen(rc=rc, out=out)
+
+        def y_wait(_ev: threading.Event, _s: float) -> bool:
+            y_waiting.set()
+            x_attempting.wait(10)
+            return False
+
+        results: dict[str, allocation.AllocationResult] = {}
+        with tempfile.TemporaryDirectory() as td:
+            cred = Path(td) / "a.json"
+            cred.write_text("{}", encoding="utf-8")
+
+            def run(name: str) -> None:
+                results[name] = allocation.run_allocation(
+                    colab_bin=Path(td) / "fake-colab", cred_path=cred, sessions_path=Path(td) / "s.json",
+                    session_name=f"cm-{name}", gpu="G4", high_mem=False, cancel_event=threading.Event(),
+                    list_fn=lambda _p: list(live), adopt_fn=lambda _p, _n, _a: None, popen_fn=popen,
+                    check_credentials_fn=self._no_credential_check, retry_interval_s=0.01, max_window_s=60.0,
+                    wait_fn=y_wait if name == "Y" else (lambda _e, _s: False), claims=claims(name),
+                )
+
+            y = threading.Thread(target=run, args=("Y",), name="Y", daemon=True)
+            y.start()
+            self.assertTrue(y_waiting.wait(10))
+            x = threading.Thread(target=run, args=("X",), name="X", daemon=True)
+            x.start()
+            x.join(10)
+            y.join(10)
+        self.assertEqual(
+            {n: (r.assignment.endpoint if r.assignment else r.error) for n, r in results.items()},
+            {"X": "m-s-x", "Y": "m-s-y"},
+        )
+
+    @staticmethod
+    def _g4_machines(env: "_Env", count: int) -> list[tuple[str, str]]:
+        """`count` (1 or 2) G4 machines on one account, started; (id, session) of each."""
+        env.add_ready_account("a1@example.test")
+        pid = env.presets.create(
+            PresetDraft(
+                name="同账号", idle_minutes=30,
+                machines=[
+                    PresetMachineDraft(account="a1@example.test", gpu="G4", models=[model])
+                    for model in ("qwen3-8b-fp8", "qwen-image-2.1-uc")[:count]
+                ],
+            )
+        )
+        return [(m, env.deploy.get_record(m).session_name) for m in env.deploy.start_preset(pid)]
+
+    def test_a_machine_given_to_one_allocation_is_not_taken_by_another_of_the_account_waiting_meanwhile(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            acct = _OneAccount()
+            env = _Env(Path(td), list_fn=acct.list_fn, popen_fn=acct.popen)
+            (m1, s1), (m2, s2) = self._g4_machines(env, 2)
+            acct.outcomes = {s1: [("post_503", None), ("ok", "m-s-first")], s2: [("ok", "m-s-second")]}
+            second: list[threading.Thread] = []
+
+            def while_the_first_waits(_stop: threading.Event, _seconds: float) -> None:
+                if second:
+                    return
+                second.append(threading.Thread(target=env.deploy.run_machine_worker, args=(m2,), daemon=True))
+                second[0].start()
+                second[0].join(10)
+                self.assertFalse(second[0].is_alive(), "the second allocation could not go on while the first waited")
+
+            env.on_wait = while_the_first_waits
+            env.deploy.run_machine_worker(m1)
+            self.assertEqual(
+                (env.deploy.get_record(m1).endpoint, env.deploy.get_record(m2).endpoint), ("m-s-first", "m-s-second")
+            )
+            self.assertEqual((acct.started, env.adopted), ([s1, s2, s1], [(s2, "m-s-second"), (s1, "m-s-first")]))
+
+    def test_two_allocations_of_one_account_that_both_succeed_each_get_their_own_machine(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            acct = _OneAccount()
+            env = _Env(Path(td), list_fn=acct.list_fn, popen_fn=acct.popen)
+            (m1, s1), (m2, s2) = self._g4_machines(env, 2)
+            acct.outcomes = {s1: [("ok", "m-s-first")], s2: [("ok", "m-s-second")]}
+            first_listed, second_attempting = threading.Event(), threading.Event()
+            # The first takes its snapshot while the second attempts, before the second's machine is there.
+            acct.on_list = lambda: first_listed.set() if threading.current_thread().name == "first" else None
+
+            def on_new(session: str) -> None:
+                if session == s2:
+                    second_attempting.set()
+                    first_listed.wait(10)
+
+            acct.on_new = on_new
+            workers = {n: threading.Thread(target=env.deploy.run_machine_worker, args=(m,), name=n, daemon=True)
+                       for n, m in (("second", m2), ("first", m1))}
+            workers["second"].start()
+            self.assertTrue(second_attempting.wait(10))
+            workers["first"].start()
+            for w in workers.values():
+                w.join(10)
+                self.assertFalse(w.is_alive())
+            self.assertEqual(
+                (env.deploy.get_record(m1).endpoint, env.deploy.get_record(m2).endpoint), ("m-s-first", "m-s-second")
+            )
+            self.assertEqual(acct.started, [s2, s1])
+
+    def test_a_stopped_allocation_releases_the_machine_its_end_look_finds(self) -> None:
+        for release_works in (True, False):
+            with self.subTest(release_works=release_works), tempfile.TemporaryDirectory() as td:
+                acct = _OneAccount()
+                removed: list[str] = []
+                env = _Env(
+                    Path(td), list_fn=acct.list_fn, popen_fn=acct.popen, unassign_fn=acct.unassign,
+                    remove_local_fn=lambda _p, name: removed.append(name),
+                )
+                [(mid, session)] = self._g4_machines(env, 1)
+                acct.outcomes = {session: [("blocked", "m-s-given")]}
+                if not release_works:
+                    acct.unassign_error = RuntimeError("unassign refused")
+                attempting = threading.Event()
+                acct.on_new = lambda _s: attempting.set()
+                worker = threading.Thread(target=env.deploy.run_machine_worker, args=(mid,), daemon=True)
+                worker.start()
+                self.assertTrue(attempting.wait(10))
+                env.deploy.stop_machine(mid, reason="user_stop", async_run=False)
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+                rec = env.deploy.get_record(mid)
+                self.assertEqual((env.adopted, acct.unassigned), ([(session, "m-s-given")], ["m-s-given"]))
+                if release_works:  # one release, by the allocation's worker (the stop only cancelled it)
+                    self.assertEqual((rec.phase, rec.ended_reason, acct.live), (MachinePhase.ended, "cancelled", []))
+                    self.assertEqual(removed, [session])
+                else:  # the release's own outcome, and the machine still held so the stop can be retried
+                    self.assertEqual((rec.phase, rec.endpoint), (MachinePhase.release_failed, "m-s-given"))
+                    self.assertIn("unassign(m-s-given) 失败：unassign refused", rec.release_error or "")
+
+    def test_a_machine_stopped_before_its_worker_starts_is_not_allocated(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            acct = _OneAccount()
+            removed: list[str] = []
+            env = _Env(Path(td), list_fn=acct.list_fn, popen_fn=acct.popen, remove_local_fn=lambda _p, n: removed.append(n))
+            [(mid, session)] = self._g4_machines(env, 1)
+            env.deploy.stop_machine(mid, reason="user_stop", async_run=False)
+            env.deploy.run_machine_worker(mid)  # its thread starting only now
+            rec = env.deploy.get_record(mid)
+            self.assertEqual((acct.started, removed), ([], [session]))  # ended once, by the stop
+            self.assertEqual((rec.phase, rec.ended_reason), (MachinePhase.ended, "cancelled"))
+
+    def test_a_machine_whose_allocation_broke_can_still_be_stopped(self) -> None:
+        def adopt(_p: Path, _n: str, _a: ServerAssignment) -> None:
+            raise OSError(28, "No space left on device")
+
+        with tempfile.TemporaryDirectory() as td:
+            acct = _OneAccount()
+            env = _Env(Path(td), list_fn=acct.list_fn, popen_fn=acct.popen, adopt_fn=adopt)
+            [(mid, session)] = self._g4_machines(env, 1)
+            acct.outcomes = {session: [("ok", "m-s-given")]}
+            with self.assertRaisesRegex(OSError, "No space left on device"):  # the worker's error goes on
+                env.deploy.run_machine_worker(mid)
+            env.deploy.stop_machine(mid, reason="user_stop", async_run=False)
+            self.assertEqual(env.deploy.get_record(mid).phase, MachinePhase.ended)
+
+    def test_a_manager_restarting_on_a_waiting_82c8a14_record_takes_the_machine_given_to_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td))
+            [(mid, session)] = self._g4_machines(env, 1)
+            env.store.update(lambda d: d["machines"][mid].update(
+                allocating={"attempt": 4, "next_retry_at": 1_700_000_180.0, "deadline_at": 1_700_007_200.0},
+                alloc_pid=None, alloc_before_endpoints=["m-s-before"],
+            ))
+            acct = _OneAccount()
+            acct.live = [ServerAssignment(ep, gpu, "GPU", "STANDARD", "t", "u")
+                         for ep, gpu in (("m-s-before", "G4"), ("m-t4", "T4"), ("m-s-given", "G4"))]
+            again = _Env(Path(td), list_fn=acct.list_fn, popen_fn=acct.popen)
+            again.deploy.startup_adopt()
+            rec = again.deploy.get_record(mid)
+            self.assertEqual((rec.endpoint, again.adopted), ("m-s-given", [(session, "m-s-given")]))
+            self.assertNotEqual(rec.phase, MachinePhase.alloc_failed)
+
+    def test_the_reason_of_a_waiting_allocation_reaches_the_machine_view(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            acct = _OneAccount()
+            env = _Env(Path(td), list_fn=acct.list_fn, popen_fn=acct.popen)
+            [(mid, session)] = self._g4_machines(env, 1)
+            acct.outcomes = {session: [("post_503", None)]}
+            seen: list[Any] = []
+
+            def at_the_wait(_stop: threading.Event, _seconds: float) -> None:
+                view = next(v for v in env.deploy.build_machine_views(lambda _m, _i: (None, None)) if v.id == mid)
+                seen.append((view.phase, view.allocating.wait_reason if view.allocating else None))
+                env.deploy.stop_machine(mid, reason="user_stop", async_run=False)
+
+            env.on_wait = at_the_wait
+            env.deploy.run_machine_worker(mid)
+            self.assertEqual(seen, [(MachinePhase.allocating, AllocationWaitReason.no_capacity)])
+            self.assertEqual(env.deploy.get_record(mid).ended_reason, "cancelled")
+
+    def test_records_saved_by_82c8a14_load_and_a_record_that_cannot_be_read_is_named(self) -> None:
+        # 82c8a14 saved AllocatingView(attempt, next_retry_at, deadline_at) by model_dump(mode="json"), without
+        # wait_reason (git show 82c8a14:manager/contract.py, AllocatingView; deploy_models.py to_dict).
+        waiting = {"attempt": 4, "next_retry_at": 1_700_000_180.0, "deadline_at": 1_700_007_200.0}
+        attempting = {"attempt": 5, "next_retry_at": None, "deadline_at": 1_700_007_200.0}
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td))
+            (m1, _s1), (m2, _s2) = self._g4_machines(env, 2)
+
+            def save(doc: dict[str, Any]) -> None:
+                doc["machines"][m1]["allocating"] = waiting
+                doc["machines"][m2]["allocating"] = attempting
+
+            env.store.update(save)
+            again = _Env(Path(td))  # a manager starting on that state file
+            self.assertEqual(
+                again.deploy.get_record(m1).allocating.model_dump(mode="json"),
+                {**waiting, "wait_reason": "no_capacity"},  # the only reason 82c8a14 waited for
+            )
+            self.assertEqual(again.deploy.get_record(m2).allocating.model_dump(mode="json"), {**attempting, "wait_reason": None})
+
+            env.store.update(lambda d: d["machines"][m2].__setitem__("allocating", {**waiting, "wait_reason": "rain"}))
+            with self.assertRaises(PersistedRecordError) as caught:
+                _Env(Path(td))
+            self.assertIn(f"{env.cfg.state_path} 中的机器记录 {m2} 无法读取：", str(caught.exception))
+
+    def test_a_stop_during_an_allocation_ends_the_record_with_its_own_reason(self) -> None:
+        """Every source of a stop while allocating: the user (one machine, or its preset) cancels the request;
+        a low balance stops the account's machines as low_balance. With and without a machine found."""
+        stops = {
+            "user": (lambda env, mid, pid: env.deploy.stop_machine(mid, reason="user_stop"), "cancelled"),
+            "preset": (lambda env, mid, pid: env.deploy.stop_preset(pid), "cancelled"),
+            "low balance": (lambda env, mid, pid: env.deploy.stop_account_machines("a1@example.test"), "low_balance"),
+        }
+        for (name, (stop, reason)), found in itertools.product(stops.items(), (False, True)):
+            with self.subTest(stop=name, machine_found=found), tempfile.TemporaryDirectory() as td:
+                acct = _OneAccount()
+                env = _Env(Path(td), list_fn=acct.list_fn, popen_fn=acct.popen, unassign_fn=acct.unassign)
+                [(mid, session)] = self._g4_machines(env, 1)
+                pid = env.deploy.get_record(mid).preset_id
+                acct.outcomes = {session: [("post_503", "m-s-given" if found else None)]}
+                env.on_wait = lambda _stop, _s: stop(env, mid, pid)
+                env.deploy.run_machine_worker(mid)
+                rec = env.deploy.get_record(mid)
+                self.assertEqual((rec.phase, rec.ended_reason), (MachinePhase.ended, reason))
+                self.assertEqual(acct.unassigned, ["m-s-given"] if found else [])
+
+    def test_an_endpoint_another_record_holds_is_never_given_to_a_second_record(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            acct = _OneAccount()
+            env = _Env(Path(td), list_fn=acct.list_fn, popen_fn=acct.popen)
+            (m1, _s1), (m2, _s2) = self._g4_machines(env, 2)
+            taken = ServerAssignment("m-s-taken", "G4", "GPU", "STANDARD", "t", "u")
+            env.deploy.apply_allocation_result(m1, allocation.AllocationResult(ok=True, assignment=taken))
+            with self.assertRaisesRegex(RuntimeError, f"机器 m-s-taken 已属于记录 {m1}，不能再分给 {m2}"):
+                env.deploy.apply_allocation_result(m2, allocation.AllocationResult(ok=True, assignment=taken))
+            rec2 = env.deploy.get_record(m2)
+            self.assertEqual((rec2.phase, rec2.endpoint), (MachinePhase.allocating, None))  # untouched
 
     def test_restart_allocating_waits_for_live_pid_and_hides_alloc_window_from_unmanaged(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -546,6 +1086,7 @@ class TestDeploy(unittest.TestCase):
             res = allocation.wait_restarted_allocation(
                 pid=9999,
                 session_name="cm-p1-m1-abc",
+                gpu="G4",
                 before_endpoints=set(),
                 cred_path=env.cfg.account_cred_path("a1@example.test"),
                 sessions_path=env.cfg.account_sessions_path("a1@example.test"),

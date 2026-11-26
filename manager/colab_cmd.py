@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import subprocess
 from enum import StrEnum
@@ -15,7 +16,14 @@ class NewErrorKind(StrEnum):
     unavailable_503 = "unavailable_503"
     too_many_412 = "too_many_412"
     rejected_400 = "rejected_400"
-    auth_error = "auth_error"
+    auth_error = "auth_error"  # the assignment call was refused: HTTP 401 / 403
+    # A failed refresh of the credentials, reported without what failed: the CLI's "No valid default credentials
+    # found." (printed for any failure of its start-up refresh, Google refusing or not reached:
+    # colab_cli/auth.py:323-346), or a RefreshError ending the run (refused, or a retryable failure of Google's
+    # token endpoint: the printed form does not say which). An authorization report that needs confirming.
+    auth_unconfirmed = "auth_unconfirmed"
+    network = "network"  # the request failed underneath HTTP: connection reset or refused, DNS, TLS, timeout
+    server_error = "server_error"  # 502 / 504 after the CLI's own retries: the server's "try again later"
     other = "other"
 
 
@@ -57,8 +65,11 @@ def build_new_cmd(
     """Build `colab --auth adc --config <sessions> new -s <name> [--gpu <gpu>] [--high-mem]`.
 
     The CLI's own assignment retry is left on: within one invocation it re-posts the same request after a
-    503 or a timed-out POST, reconciling under the same notebook ID first, which a fresh invocation cannot."""
-    env = _base_env(cred_path)
+    503 or a timed-out POST, reconciling under the same notebook ID first, which a fresh invocation cannot.
+    TYPER_STANDARD_TRACEBACK makes an uncaught error print as a plain traceback, whose last line names the
+    exception and its message; the CLI's default boxed traceback wraps that line and prints the source lines
+    around every frame, which classify_new_error must never read as the cause."""
+    env = _base_env(cred_path, {"TYPER_STANDARD_TRACEBACK": "1"})
     argv = [*_base_argv(colab_bin, sessions_path), "new", "-s", session_name]
     if gpu:
         argv.extend(["--gpu", gpu])
@@ -138,32 +149,104 @@ def start_exec(
         log_fp.close()
 
 
+# What `colab new` of google-colab-cli 0.8.0 prints when an assignment does not succeed (the forms are recorded in
+# tests/fixtures/colab_new by scripts/gate/colab_new_outputs.py). Two kinds of evidence only:
+#  - a line the CLI writes itself, at the start of a line;
+#  - the final exception of the traceback: `<qualified name>: <message>` (TYPER_STANDARD_TRACEBACK, set by
+#    build_new_cmd), or `<name>: <message>` wrapped over the following lines (the CLI's default boxed form).
+# Source lines a traceback prints (indented, or inside the box) are never read.
+_CLI_LINES: tuple[tuple[str, NewErrorKind], ...] = (
+    ("[colab] Allocation refused (precondition failed).", NewErrorKind.too_many_412),  # commands/session.py:177
+    ("[colab] Backend rejected accelerator '", NewErrorKind.rejected_400),  # commands/session.py:191
+    ("No valid default credentials found.", NewErrorKind.auth_unconfirmed),  # auth.py:341
+)
+_EXCEPTION_LINE = re.compile(r"^(?P<name>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*): (?P<message>.*)$")
+# An HTTP error of the assignment call (client.py:236-242): the status appears only as its reason phrase.
+_ASSIGN_HTTP_ERROR = "colab_cli.client.ColabRequestError"
+_ASSIGN_REQUEST = re.compile(r"^Failed to issue request (?:GET|POST) \S*/tun/m/assign\?\S*: (?P<reason>.+)$")
+_REASON_KIND: dict[str, NewErrorKind] = {
+    "Service Unavailable": NewErrorKind.unavailable_503,
+    "Precondition Failed": NewErrorKind.too_many_412,
+    "Bad Request": NewErrorKind.rejected_400,
+    "Unauthorized": NewErrorKind.auth_error,
+    "Forbidden": NewErrorKind.auth_error,  # colab_lib._translate_request_error treats 401 and 403 alike
+    "Bad Gateway": NewErrorKind.server_error,
+    "Gateway Timeout": NewErrorKind.server_error,
+}
+_EXCEPTION_KIND: dict[str, NewErrorKind] = {
+    # requests' connection and timeout family (urllib3 failures arrive wrapped in these), and google-auth's
+    # wrapper for the same failures during a token refresh
+    "requests.exceptions.ConnectionError": NewErrorKind.network,
+    "requests.exceptions.ConnectTimeout": NewErrorKind.network,
+    "requests.exceptions.ReadTimeout": NewErrorKind.network,
+    "requests.exceptions.Timeout": NewErrorKind.network,
+    "requests.exceptions.SSLError": NewErrorKind.network,
+    "requests.exceptions.ProxyError": NewErrorKind.network,
+    "requests.exceptions.ChunkedEncodingError": NewErrorKind.network,
+    "google.auth.exceptions.TransportError": NewErrorKind.network,
+    "google.auth.exceptions.RefreshError": NewErrorKind.auth_unconfirmed,
+}
+# The boxed form prints the class name alone.
+_EXCEPTION_KIND.update({name.rsplit(".", 1)[1]: kind for name, kind in list(_EXCEPTION_KIND.items())})
+
+
+def _final_exception(output: str) -> tuple[str, str] | None:
+    """(name, message) of the last exception line, its message joined with any lines it was wrapped onto."""
+    lines = output.splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        m = _EXCEPTION_LINE.match(lines[i])
+        if m is not None:
+            return m["name"], "".join([m["message"], *lines[i + 1 :]]).strip()
+    return None
+
+
+def _cli_line(output: str) -> tuple[str, NewErrorKind] | None:
+    for line in output.splitlines():
+        for prefix, kind in _CLI_LINES:
+            if line.startswith(prefix):
+                return line, kind
+    return None
+
+
+def _decide(output: str) -> tuple[NewErrorKind, str]:
+    """The kind of a failed `colab new` and the evidence it was decided from (one line)."""
+    said = _cli_line(output)
+    if said is not None:
+        return said[1], said[0]
+    final = _final_exception(output)
+    if final is None:
+        return NewErrorKind.other, ""
+    name, message = final
+    if name in (_ASSIGN_HTTP_ERROR, _ASSIGN_HTTP_ERROR.rsplit(".", 1)[1]):
+        m = _ASSIGN_REQUEST.match(message)
+        if m is None:
+            return NewErrorKind.other, f"{name} (not the assignment call)"
+        reason = m["reason"].strip()
+        return _REASON_KIND.get(reason, NewErrorKind.other), f"{name}: {reason}"
+    return _EXCEPTION_KIND.get(name, NewErrorKind.other), name
+
+
 def classify_new_error(returncode: int, output: str) -> NewErrorKind:
-    """Classify `colab new` exit status and combined stdout/stderr output."""
+    """Classify `colab new` from its exit status and combined stdout/stderr, by the forms above only."""
     if returncode == 0:
         return NewErrorKind.ok
-    low = output.lower()
-    if "service unavailable" in low or " 503" in low or "http 503" in low or "503 " in low:
-        return NewErrorKind.unavailable_503
-    if (
-        "412" in low
-        or "precondition failed" in low
-        or "toomanyassignments" in low
-        or "too many active sessions" in low
-    ):
-        return NewErrorKind.too_many_412
-    if (
-        "backend rejected accelerator" in low
-        or " 400" in low
-        or "http 400" in low
-        or "400 bad request" in low
-    ):
-        return NewErrorKind.rejected_400
-    if (
-        "401" in low
-        or "unauthorized" in low
-        or "refresherror" in low
-        or "no valid default credentials" in low
-    ):
-        return NewErrorKind.auth_error
-    return NewErrorKind.other
+    return _decide(output)[0]
+
+
+def new_error_evidence(output: str) -> str:
+    """What classify_new_error decides from, without the parts that differ between runs: the CLI's own line,
+    the final exception's name, and for an HTTP error of the assignment call its reason phrase."""
+    return _decide(output)[1]
+
+
+def new_error_cause(output: str) -> str:
+    """The line that states why `colab new` failed: the CLI's own line, else the final exception with its
+    message, else the last non-empty line."""
+    said = _cli_line(output)
+    if said is not None:
+        return said[0]
+    final = _final_exception(output)
+    if final is not None:
+        return f"{final[0]}: {final[1]}"
+    rest = [line.strip() for line in output.splitlines() if line.strip()]
+    return rest[-1] if rest else ""

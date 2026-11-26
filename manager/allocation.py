@@ -1,73 +1,120 @@
-"""Stateless Colab VM allocation retries, snapshot adoption, and restart PID reconciliation.
+"""Colab VM allocation: the retried `colab new` loop, which machine on the account an allocation may take as
+its own, and reconciliation after a manager restart (logic layer).
 
-Never mutates deploy/machine state directly; returns AllocationResult for deploy.py to persist (N1).
+Never mutates deploy/machine state directly: the caller gives the account's exclusion, the endpoints its records
+hold, and the way to record an adopted endpoint (AccountClaims), and persists the AllocationResult (N1).
+
+Every `colab new` asks under a fresh notebook ID (colab_cli/commands/session.py:167-169) and reconciles only within
+its own run (colab_cli/client.py:286-313): an attempt whose answer was lost may still have been given a machine,
+and only the account's list shows it. So before every new attempt, and once more at every end, the account is
+looked at, and a machine found is taken by one rule (adoptable) inside the account's exclusion.
 """
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from manager import colab_cmd, colab_lib, procs
-from manager.colab_cmd import NewErrorKind, build_new_cmd, classify_new_error
-from manager.colab_lib import AuthExpiredError, ServerAssignment
+from manager import colab_lib, procs
+from manager.colab_cmd import NewErrorKind, build_new_cmd, classify_new_error, new_error_cause
+from manager.colab_lib import AuthExpiredError, CredentialsUnreachableError, ServerAssignment
+from manager.contract import AllocationWaitReason
 
 RETRY_INTERVAL_S = 180.0
 MAX_ALLOC_WINDOW_S = 7200.0
+# Attempts the wait continues after, and the reason the wait then shows.
+_RETRIED: dict[NewErrorKind, AllocationWaitReason] = {
+    NewErrorKind.unavailable_503: AllocationWaitReason.no_capacity,
+    NewErrorKind.network: AllocationWaitReason.network,
+    NewErrorKind.server_error: AllocationWaitReason.server_error,
+}
+# Said whenever the account could not be read after an attempt: that attempt may have been given a machine.
+_MAYBE_UNMANAGED = "，账号下可能有一台未受管理的机器"
+_RETRIED_NAMES: dict[NewErrorKind, str] = {
+    NewErrorKind.unavailable_503: "没货（503）",
+    NewErrorKind.network: "网络错误",
+    NewErrorKind.server_error: "服务器暂时出错（502/504）",
+}
 
 
 @dataclass(frozen=True)
 class AllocationResult:
     ok: bool
-    assignment: ServerAssignment | None = None
+    assignment: ServerAssignment | None = None  # with cancelled: a machine found at the end, to be released
     assignments_after: tuple[ServerAssignment, ...] | None = None
     error: str | None = None
     cancelled: bool = False
     auth_expired: bool = False
 
 
-def diff_new_assignments(
-    before_endpoints: set[str], after: Sequence[ServerAssignment]
+@dataclass(frozen=True)
+class AccountClaims:
+    """How allocations on one account stay out of each other's way (given by the deploy layer)."""
+
+    # At most one allocation of the account at a time inside "look, attempt, record what was adopted"; the
+    # waits between attempts are outside it.
+    exclusive: Callable[[], AbstractContextManager[Any]] = contextlib.nullcontext
+    # Endpoints held by any machine record of this manager.
+    held_endpoints: Callable[[], set[str]] = field(default=set)
+    # Records an adopted endpoint on this allocation's machine record (called inside `exclusive`).
+    claim: Callable[[ServerAssignment], None] = lambda _assignment: None
+
+
+def adoptable(
+    after: Sequence[ServerAssignment], *, before_endpoints: frozenset[str], held_endpoints: set[str], accelerator: str
 ) -> list[ServerAssignment]:
-    return [a for a in after if a.endpoint not in before_endpoints]
+    """The one rule for which listed machine an allocation may take as its own: not on the account when this
+    manager first looked for the allocation, held by no machine record of this manager, and of the accelerator
+    the allocation asked for (the account list carries it per entry)."""
+    return [
+        a for a in after
+        if a.endpoint not in before_endpoints and a.endpoint not in held_endpoints and a.accelerator == accelerator
+    ]
 
 
-def reconcile_snapshot(
-    before_endpoints: set[str],
+def _take(
     after: Sequence[ServerAssignment],
     *,
+    before_endpoints: frozenset[str],
+    accelerator: str,
+    claims: AccountClaims,
     sessions_path: Path,
     session_name: str,
-    adopt_fn: Callable[[Path, str, ServerAssignment], None] = colab_lib.adopt_session,
-) -> AllocationResult:
-    """Adopt exactly 1 newly appeared server assignment; leave >=2 untouched as unmanaged."""
-    added = diff_new_assignments(before_endpoints, after)
+    adopt_fn: Callable[[Path, str, ServerAssignment], None],
+    cancelled: bool,
+) -> AllocationResult | None:
+    """Inside the account's exclusion: one adoptable machine is adopted and claimed (and, for a cancelled
+    allocation, handed back to be released); several end the allocation naming them; none returns None."""
+    found = adoptable(
+        after, before_endpoints=before_endpoints, held_endpoints=claims.held_endpoints(), accelerator=accelerator
+    )
     after_tuple = tuple(after)
-    if len(added) == 1:
-        chosen = added[0]
-        adopt_fn(sessions_path, session_name, chosen)
-        return AllocationResult(
-            ok=True, assignment=chosen, assignments_after=after_tuple
-        )
-    if len(added) >= 2:
+    if not found:
+        return None
+    if len(found) > 1:
+        names = "、".join(a.endpoint for a in found)
         return AllocationResult(
             ok=False,
             assignments_after=after_tuple,
-            error=(
-                f"申请窗口内出现 {len(added)} 台新机器，无法唯一接管；"
-                "均保持不动，请在未受管理机器列表中检查并释放"
-            ),
+            error=f"账号下出现 {len(found)} 台可能属于本次申请的 {accelerator} 机器（{names}），无法确定哪一台；"
+            "均保持不动，请在未受管理机器列表中检查并释放",
         )
-    return AllocationResult(
-        ok=False,
-        assignments_after=after_tuple,
-        error="colab new 结束后服务器列表未出现新机器",
-    )
+    chosen = found[0]
+    adopt_fn(sessions_path, session_name, chosen)
+    claims.claim(chosen)
+    if cancelled:
+        return AllocationResult(
+            ok=False, cancelled=True, assignment=chosen, assignments_after=after_tuple,
+            error=f"用户取消申请；申请期间已分配的机器 {chosen.endpoint} 随即释放",
+        )
+    return AllocationResult(ok=True, assignment=chosen, assignments_after=after_tuple)
 
 
 def _wait_process_cancellable(
@@ -112,20 +159,29 @@ def run_allocation(
     cancel_event: threading.Event,
     list_fn: Callable[[Path], list[ServerAssignment]] = colab_lib.list_assignments,
     adopt_fn: Callable[[Path, str, ServerAssignment], None] = colab_lib.adopt_session,
+    check_credentials_fn: Callable[[Path], None] = colab_lib.check_credentials,
     popen_fn: Callable[..., Any] = subprocess.Popen,
     clock_fn: Callable[[], float] = time.time,
+    wait_fn: Callable[[threading.Event, float], bool] = threading.Event.wait,
     retry_interval_s: float = RETRY_INTERVAL_S,
     max_window_s: float = MAX_ALLOC_WINDOW_S,
-    on_attempt: Callable[[int, float | None, float], None] | None = None,
+    claims: AccountClaims = AccountClaims(),
+    on_attempt: Callable[[int, float | None, float, AllocationWaitReason | None], None] | None = None,
     on_pid: Callable[[int, set[str]], None] | None = None,
     on_log: Callable[[str], None] | None = None,
 ) -> AllocationResult:
-    """Snapshot list_assignments -> colab new (503 retry <=2h) -> snapshot diff -> adopt_session.
+    """Snapshot the account -> `colab new`, retried for up to two hours -> take the machine it was given.
 
-    One attempt is one `colab new`, whose own retry re-posts the same request under one notebook ID
-    (reconciling an uncertain POST first) until it is assigned or its retries run out; after an attempt
-    that ends out of stock the manager waits `retry_interval_s` and starts the next one."""
+    One attempt is one `colab new`, whose own retry re-posts the same request under one notebook ID until it is
+    assigned or its retries run out. After an attempt answered 503, 502 / 504, or failed underneath HTTP, the
+    loop waits `retry_interval_s` (outside the account's exclusion), then, inside it, looks at the account and
+    takes a machine an earlier attempt was given, or starts the next attempt. When `colab new` reports a failed
+    refresh of the credentials without its cause, they are checked by refreshing them (check_credentials_fn):
+    only a refusal marks the account; Google not reached, or a refresh that works, is a network error. A 401 /
+    403 answered by the assignment call marks the account at once. Every end looks at the account
+    once more: a machine found is taken (released if the allocation was cancelled)."""
     log = on_log or (lambda _m: None)
+    label, accelerator = gpu or "CPU", gpu or "NONE"
     try:
         before = list_fn(cred_path)
     except AuthExpiredError as exc:
@@ -133,87 +189,177 @@ def run_allocation(
     except Exception as exc:  # noqa: BLE001
         return AllocationResult(ok=False, error=f"申请前查询服务器列表失败：{exc}")
 
-    before_endpoints = {a.endpoint for a in before}
+    before_endpoints = frozenset(a.endpoint for a in before)
     deadline = clock_fn() + max_window_s
+    retried = {kind: 0 for kind in _RETRIED}
+    last_cause = {kind: "" for kind in _RETRIED}
     attempt = 0
 
-    while not cancel_event.is_set():
-        attempt += 1
-        if on_attempt:
-            on_attempt(attempt, None, deadline)
-        try:
-            argv, env = build_new_cmd(
-                colab_bin, cred_path, sessions_path, session_name=session_name, gpu=gpu, high_mem=high_mem
-            )
-        except Exception as exc:  # noqa: BLE001
-            return AllocationResult(ok=False, error=f"构造 colab new 命令失败：{exc}")
-
-        log(f"第 {attempt} 次申请 {gpu or 'CPU'}（会话 {session_name}）")
-        proc = popen_fn(
-            argv,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            start_new_session=True,
+    def take(after: Sequence[ServerAssignment]) -> AllocationResult | None:
+        return _take(
+            after, before_endpoints=before_endpoints, accelerator=accelerator, claims=claims,
+            sessions_path=sessions_path, session_name=session_name, adopt_fn=adopt_fn,
+            cancelled=cancel_event.is_set(),
         )
-        if on_pid and getattr(proc, "pid", None):
-            on_pid(int(proc.pid), before_endpoints)
 
-        rc, output, cancelled = _wait_process_cancellable(proc, cancel_event)
-        if cancelled:
-            return AllocationResult(ok=False, cancelled=True, error="用户取消申请")
+    def lost_answer(found: AllocationResult) -> AllocationResult:
+        if found.assignment is not None:
+            log(f"账号下已有分配给本次申请的机器 {found.assignment.endpoint}"
+                + ("，申请已取消，随即释放" if found.cancelled else "，直接接管"))
+        return found
 
-        kind = classify_new_error(rc, output)
-        if kind == NewErrorKind.ok:
+    def ended(result: AllocationResult) -> AllocationResult:
+        """Every end looks at the account once more, inside the exclusion."""
+        with claims.exclusive():
             try:
                 after = list_fn(cred_path)
             except AuthExpiredError as exc:
-                return AllocationResult(ok=False, error=str(exc), auth_expired=True)
-            except Exception as exc:  # noqa: BLE001
-                return AllocationResult(ok=False, error=f"申请后查询服务器列表失败：{exc}")
-            return reconcile_snapshot(
-                before_endpoints,
-                after,
-                sessions_path=sessions_path,
-                session_name=session_name,
-                adopt_fn=adopt_fn,
-            )
-
-        if kind == NewErrorKind.unavailable_503:
-            now = clock_fn()
-            next_at = now + retry_interval_s
-            if next_at >= deadline:
-                return AllocationResult(
-                    ok=False,
-                    error=f"2 小时内未申请到 {gpu or 'CPU'}（累计 {attempt} 次 503）",
+                return replace(
+                    result, auth_expired=True, error=f"{result.error}；结束时查询账号授权失效（{exc}）{_MAYBE_UNMANAGED}"
                 )
-            log(f"{gpu or 'CPU'} 暂时没货（503），{int(retry_interval_s)} 秒后第 {attempt + 1} 次重试")
-            if on_attempt:
-                on_attempt(attempt, next_at, deadline)
-            if cancel_event.wait(retry_interval_s):
-                return AllocationResult(ok=False, cancelled=True, error="用户取消申请")
-            continue
+            except Exception as exc:  # noqa: BLE001
+                return replace(result, error=f"{result.error}；结束时无法查询账号（{exc}）{_MAYBE_UNMANAGED}")
+            found = take(after)
+        if found is None:
+            return replace(result, assignments_after=tuple(after))
+        if not found.ok and not found.cancelled:  # several machines: both reasons
+            return replace(found, error=f"{result.error}；{found.error}")
+        return lost_answer(found)
 
-        if kind == NewErrorKind.too_many_412:
-            return AllocationResult(ok=False, error=f"412 会话数达上限或临时限流：{output.strip()[-200:]}")
-        if kind == NewErrorKind.rejected_400:
-            shape = "（以高内存规格申请，--high-mem；没有该规格资格的账号会被拒绝）" if high_mem else ""
-            return AllocationResult(ok=False, error=f"400 后端拒绝所选 GPU{shape}：{output.strip()[-200:]}")
-        if kind == NewErrorKind.auth_error:
-            return AllocationResult(
-                ok=False, auth_expired=True, error=f"授权失效：{output.strip()[-200:]}"
-            )
-        return AllocationResult(ok=False, error=f"colab new 失败（code {rc}）：{output.strip()[-200:]}")
+    def window_ended() -> AllocationResult:
+        parts = [f"{retried[NewErrorKind.unavailable_503]} 次没货（503）"]
+        for kind in (NewErrorKind.network, NewErrorKind.server_error):
+            if retried[kind]:
+                parts.append(f"{retried[kind]} 次{_RETRIED_NAMES[kind]}（最后一次：{last_cause[kind]}）")
+        return AllocationResult(ok=False, error=f"2 小时内未申请到 {label}（共 {attempt} 次申请：{'，'.join(parts)}）")
 
-    return AllocationResult(ok=False, cancelled=True, error="用户取消申请")
+    cancelled_result = AllocationResult(ok=False, cancelled=True, error="用户取消申请")
+    while True:
+        end: AllocationResult | None = None
+        wait_reason: AllocationWaitReason | None = None
+        what = ""
+        with claims.exclusive():
+            if attempt:  # the server may have given the last attempt a machine whose answer was lost
+                try:
+                    after = list_fn(cred_path)
+                except AuthExpiredError as exc:
+                    return AllocationResult(
+                        ok=False, auth_expired=True, error=f"查询服务器列表时授权失效（{exc}）{_MAYBE_UNMANAGED}"
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    wait_reason = AllocationWaitReason.network
+                    what = f"查询服务器列表失败（{exc}），查清之前不发起新的申请"
+                else:
+                    found = take(after)
+                    if found is not None:
+                        return lost_answer(found)
+            if wait_reason is None and cancel_event.is_set():
+                end = cancelled_result
+            elif wait_reason is None:
+                attempt += 1
+                if on_attempt:
+                    on_attempt(attempt, None, deadline, None)
+                try:
+                    argv, env = build_new_cmd(
+                        colab_bin, cred_path, sessions_path, session_name=session_name, gpu=gpu, high_mem=high_mem
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    return AllocationResult(ok=False, error=f"构造 colab new 命令失败：{exc}")
+                log(f"第 {attempt} 次申请 {label}（会话 {session_name}）")
+                proc = popen_fn(
+                    argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, start_new_session=True,
+                )
+                if on_pid and getattr(proc, "pid", None):
+                    on_pid(int(proc.pid), set(before_endpoints))
+                rc, output, cancelled = _wait_process_cancellable(proc, cancel_event)
+                kind = classify_new_error(rc, output)
+                if cancelled:
+                    end = cancelled_result
+                elif kind == NewErrorKind.ok:
+                    try:
+                        after = list_fn(cred_path)
+                    except AuthExpiredError as exc:
+                        return AllocationResult(
+                            ok=False, auth_expired=True, error=f"申请后查询服务器列表时授权失效（{exc}）{_MAYBE_UNMANAGED}"
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        return AllocationResult(ok=False, error=f"申请后查询服务器列表失败（{exc}）{_MAYBE_UNMANAGED}")
+                    found = take(after)
+                    return found if found is not None else AllocationResult(
+                        ok=False, assignments_after=tuple(after),
+                        error=f"colab new 成功，但服务器列表里没有属于本次申请的 {accelerator} 机器",
+                    )
+                else:
+                    end, wait_reason, what = _after_failure(
+                        kind, rc, output, attempt=attempt, label=label, high_mem=high_mem, cred_path=cred_path,
+                        check_credentials_fn=check_credentials_fn, retried=retried, last_cause=last_cause,
+                    )
+        if end is not None:
+            return ended(end) if attempt else end  # before any attempt nothing on the account can be this one's
+        assert wait_reason is not None
+        next_at = clock_fn() + retry_interval_s
+        if next_at >= deadline:
+            return ended(window_ended())
+        log(f"{what}，{int(retry_interval_s)} 秒后第 {attempt + 1} 次重试（先查看账号下是否已有本次申请的机器）")
+        if on_attempt:
+            on_attempt(attempt, next_at, deadline, wait_reason)
+        if wait_fn(cancel_event, retry_interval_s):
+            return ended(cancelled_result)
+
+
+def _after_failure(
+    kind: NewErrorKind,
+    rc: int,
+    output: str,
+    *,
+    attempt: int,
+    label: str,
+    high_mem: bool,
+    cred_path: Path,
+    check_credentials_fn: Callable[[Path], None],
+    retried: dict[NewErrorKind, int],
+    last_cause: dict[NewErrorKind, str],
+) -> tuple[AllocationResult | None, AllocationWaitReason | None, str]:
+    """A failed attempt: (the allocation's end, None, "") or (None, the wait's reason, what to log)."""
+    tail = output.strip()[-200:]
+    cause = new_error_cause(output)
+    if kind == NewErrorKind.auth_unconfirmed:
+        # A failed refresh reported without its cause; refresh the manager's way for the evidence.
+        try:
+            check_credentials_fn(cred_path)
+        except AuthExpiredError as exc:
+            return AllocationResult(ok=False, auth_expired=True, error=f"授权失效：{tail}（刷新凭据确认：{exc}）"), None, ""
+        except CredentialsUnreachableError as exc:
+            kind, cause = NewErrorKind.network, f"{cause}（刷新凭据时：{exc}）"
+        except Exception as exc:  # noqa: BLE001 - neither evidence: end loudly with both
+            return AllocationResult(ok=False, error=f"colab new 报告凭据刷新失败，且无法核实：{exc}；{cause}"), None, ""
+        else:
+            kind, cause = NewErrorKind.network, f"{cause}（凭据刷新正常，按网络问题重试）"
+    if kind in _RETRIED:
+        retried[kind] += 1
+        last_cause[kind] = cause
+        what = {
+            NewErrorKind.unavailable_503: f"{label} 暂时没货（503）",
+            NewErrorKind.network: f"第 {attempt} 次申请遇到网络错误：{cause}",
+            NewErrorKind.server_error: f"第 {attempt} 次申请时 Colab 服务器暂时出错：{cause}",
+        }[kind]
+        return None, _RETRIED[kind], what
+    if kind == NewErrorKind.auth_error:
+        return AllocationResult(ok=False, auth_expired=True, error=f"授权失效：{tail}"), None, ""
+    if kind == NewErrorKind.too_many_412:
+        return AllocationResult(ok=False, error=f"412 会话数达上限或临时限流：{tail}"), None, ""
+    if kind == NewErrorKind.rejected_400:
+        shape = "（以高内存规格申请，--high-mem；没有该规格资格的账号会被拒绝）" if high_mem else ""
+        return AllocationResult(ok=False, error=f"400 后端拒绝所选 GPU{shape}：{tail}"), None, ""
+    return AllocationResult(ok=False, error=f"colab new 失败（code {rc}）：{tail}"), None, ""
 
 
 def wait_restarted_allocation(
     *,
     pid: int | None,
     session_name: str,
+    gpu: str | None,
     before_endpoints: set[str],
     cred_path: Path,
     sessions_path: Path,
@@ -222,31 +368,40 @@ def wait_restarted_allocation(
     terminate_fn: Callable[..., bool] = procs.terminate_verified,
     list_fn: Callable[[Path], list[ServerAssignment]] = colab_lib.list_assignments,
     adopt_fn: Callable[[Path, str, ServerAssignment], None] = colab_lib.adopt_session,
+    claims: AccountClaims = AccountClaims(),
     poll_interval_s: float = 0.2,
 ) -> AllocationResult:
-    """On manager restart, wait for an in-flight cmdline-verified `colab new` PID then reconcile."""
+    """On manager restart, wait for an in-flight cmdline-verified `colab new` PID, then look at the account once
+    and take this allocation's machine by the same rule (released if the allocation was cancelled)."""
     tokens = ["new", session_name]
+    cancelled = False
     if pid is not None and pid > 0:
         while is_matching_fn(pid, tokens):
             if cancel_event.is_set():
                 terminate_fn(pid, tokens, kill_pg=True)
-                return AllocationResult(ok=False, cancelled=True, error="重启后取消申请")
+                break
             cancel_event.wait(poll_interval_s)
-
-    if cancel_event.is_set():
-        return AllocationResult(ok=False, cancelled=True, error="重启后取消申请")
-
-    try:
-        after = list_fn(cred_path)
-    except AuthExpiredError as exc:
-        return AllocationResult(ok=False, error=str(exc), auth_expired=True)
-    except Exception as exc:  # noqa: BLE001
-        return AllocationResult(ok=False, error=f"重启接管查询服务器列表失败：{exc}")
-
-    return reconcile_snapshot(
-        before_endpoints,
-        after,
-        sessions_path=sessions_path,
-        session_name=session_name,
-        adopt_fn=adopt_fn,
+    cancelled = cancel_event.is_set()
+    accelerator = gpu or "NONE"
+    with claims.exclusive():
+        try:
+            after = list_fn(cred_path)
+        except AuthExpiredError as exc:
+            return AllocationResult(
+                ok=False, auth_expired=True, cancelled=cancelled, error=f"重启接管查询服务器列表时授权失效（{exc}）{_MAYBE_UNMANAGED}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            return AllocationResult(
+                ok=False, cancelled=cancelled, error=f"重启接管查询服务器列表失败（{exc}）{_MAYBE_UNMANAGED}"
+            )
+        found = _take(
+            after, before_endpoints=frozenset(before_endpoints), accelerator=accelerator, claims=claims,
+            sessions_path=sessions_path, session_name=session_name, adopt_fn=adopt_fn, cancelled=cancelled,
+        )
+    if found is not None:
+        return found
+    if cancelled:
+        return AllocationResult(ok=False, cancelled=True, assignments_after=tuple(after), error="重启后取消申请")
+    return AllocationResult(
+        ok=False, assignments_after=tuple(after), error=f"重启接管：服务器列表里没有属于本次申请的 {accelerator} 机器"
     )

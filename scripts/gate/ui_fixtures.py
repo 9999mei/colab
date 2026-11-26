@@ -13,6 +13,7 @@ from manager.contract import (
     AccountView,
     ActionView,
     AllocatingView,
+    AllocationWaitReason,
     AuthStatus,
     BaseUrlsView,
     CatalogErrorView,
@@ -464,7 +465,8 @@ def build_all_fixtures() -> dict[str, StateView]:
                 session_name="cm-p1-m1-a1b2c3d4",
                 phase=MachinePhase.allocating,
                 allocating=AllocatingView(
-                    attempt=3, next_retry_at=_T0 + 161.0, deadline_at=_T0 + 6600.0
+                    attempt=3, next_retry_at=_T0 + 161.0, deadline_at=_T0 + 6600.0,
+                    wait_reason=AllocationWaitReason.no_capacity,
                 ),
             )
         ],
@@ -1247,7 +1249,17 @@ def build_all_fixtures() -> dict[str, StateView]:
 
     fixtures.update(_generate_states(fixtures["image_run"]))
     fixtures.update(_page_access_states(fixtures["run"]))
+    fixtures["alloc_network"] = _waiting_for(fixtures["alloc"], AllocationWaitReason.network)
     return fixtures
+
+
+def _waiting_for(alloc: StateView, reason: AllocationWaitReason) -> StateView:
+    """`alloc` with its machine waiting for the next attempt for another reason than no capacity."""
+    state = alloc.model_copy(deep=True)
+    machine = state.machines[0]
+    assert machine.allocating is not None
+    machine.allocating = machine.allocating.model_copy(update={"wait_reason": reason})
+    return state
 
 
 def _page_access_states(run: StateView) -> dict[str, StateView]:

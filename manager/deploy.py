@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -18,6 +19,7 @@ from manager.colab_lib import AuthExpiredError, CcuSnapshot, ServerAssignment
 from manager.config import Config
 from manager.contract import (
     AllocatingView,
+    AllocationWaitReason,
     ApiError,
     AuthStatus,
     ErrorCode,
@@ -74,6 +76,10 @@ def unbuildable_plan_message(exc: Exception) -> str:
     return f"该部署由旧版本发起，内置节点已变更，请重新部署（{exc}）"
 
 
+class PersistedRecordError(RuntimeError):
+    """A machine record in the state file cannot be read; the manager does not start on it."""
+
+
 class DeployManager:
     """Single writer of all machine records and sole publisher of immutable RoutesSnapshot."""
 
@@ -88,6 +94,7 @@ class DeployManager:
         ssh: SshLink | None = None,
         clock_fn: Callable[[], float] = time.time,
         list_fn: Callable[[Path], list[ServerAssignment]] = colab_lib.list_assignments,
+        check_credentials_fn: Callable[[Path], None] = colab_lib.check_credentials,
         adopt_fn: Callable[[Path, str, ServerAssignment], None] = colab_lib.adopt_session,
         get_local_fn: Callable[[Path, str], ServerAssignment | None] = colab_lib.get_local_session,
         remove_local_fn: Callable[[Path, str], None] = colab_lib.remove_local_session,
@@ -107,6 +114,7 @@ class DeployManager:
         self._ssh = ssh or SshLink()
         self._clock = clock_fn
         self._list_fn = list_fn
+        self._check_credentials_fn = check_credentials_fn
         self._adopt_fn = adopt_fn
         self._get_local_fn = get_local_fn
         self._remove_local_fn = remove_local_fn
@@ -124,6 +132,12 @@ class DeployManager:
         self._logbooks: dict[str, MachineLogBook] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._alloc_windows: dict[str, tuple[str, set[str]]] = {}  # machine_id -> (account, before_eps)
+        # One allocation per account at a time inside "look, attempt, record" (allocation.AccountClaims).
+        self._account_sections: dict[str, threading.Lock] = {}
+        # Machines whose allocation worker is running: a stop only cancels it and leaves its reason here; the
+        # worker ends the record with it, releasing what its allocation found (one release per record).
+        self._alloc_workers: set[str] = set()
+        self._stop_reasons: dict[str, str] = {}
         self._reconnecting: set[str] = set()
         self._bootstrapping: set[str] = set()
         self._log_sync_locks: dict[str, threading.Lock] = {}
@@ -138,7 +152,54 @@ class DeployManager:
         raw = doc.get("machines") or {}
         with self._lock:
             for mid, item in raw.items():
-                self._machines[mid] = MachineRecord.from_dict(item)
+                try:
+                    self._machines[mid] = MachineRecord.from_dict(item)
+                except Exception as exc:  # noqa: BLE001 - any reason: the manager cannot start on this record
+                    raise PersistedRecordError(f"{self._store.path} 中的机器记录 {mid} 无法读取：{exc}") from exc
+
+    def _account_section(self, account: str) -> threading.Lock:
+        with self._lock:
+            return self._account_sections.setdefault(account, threading.Lock())
+
+    def _held_endpoints(self, *, other_than: str) -> set[str]:
+        """Endpoints held by the machine records (any phase) other than `other_than`: an allocation never takes
+        one of them, and may take back the one its own record claimed before a restart."""
+        with self._lock:
+            return {m.endpoint for m in self._machines.values() if m.endpoint and m.id != other_than}
+
+    def _claim_locked(self, m: MachineRecord, endpoint: str) -> None:
+        """The one write of an allocated endpoint onto its record; no two records may hold one endpoint."""
+        holder = next((o.id for o in self._machines.values() if o.endpoint == endpoint and o.id != m.id), None)
+        if holder is not None:
+            raise RuntimeError(f"机器 {endpoint} 已属于记录 {holder}，不能再分给 {m.id}")
+        m.endpoint = endpoint
+
+    def _allocation_claims(self, machine_id: str, account: str) -> allocation.AccountClaims:
+        def claim(assignment: ServerAssignment) -> None:
+            with self._lock:
+                self._claim_locked(self._machines[machine_id], assignment.endpoint)
+                self._persist_locked()
+
+        return allocation.AccountClaims(
+            exclusive=lambda: self._account_section(account),
+            held_endpoints=lambda: self._held_endpoints(other_than=machine_id),
+            claim=claim,
+        )
+
+    def _enter_allocation(self, machine_id: str) -> bool:
+        """Register the allocation worker of a record, unless it was stopped before the worker started (that
+        stop releases the record itself). Atomic with stop_machine's check, so exactly one of them ends it."""
+        with self._lock:
+            if self._cancel_events.setdefault(machine_id, threading.Event()).is_set():
+                return False
+            self._alloc_workers.add(machine_id)
+            return True
+
+    def _leave_allocation(self, machine_id: str) -> None:
+        """Unregister the allocation worker; a later stop releases the record itself."""
+        with self._lock:
+            self._alloc_workers.discard(machine_id)
+            self._stop_reasons.pop(machine_id, None)
 
     def _persist_locked(self) -> None:
         snapshot = {mid: m.to_dict() for mid, m in self._machines.items()}
@@ -613,16 +674,16 @@ class DeployManager:
         """Execute allocation -> open_master -> upload_bundle -> start_exec for one machine."""
         rec = self.get_record(machine_id)
         cancel_ev = self._cancel_events.setdefault(machine_id, threading.Event())
-        cred_path = self._config.account_cred_path(rec.account)
-        sessions_path = self._config.account_sessions_path(rec.account)
 
-        def _on_attempt(attempt: int, next_at: float | None, deadline_at: float) -> None:
+        def _on_attempt(
+            attempt: int, next_at: float | None, deadline_at: float, wait_reason: AllocationWaitReason | None
+        ) -> None:
             with self._lock:
                 m = self._machines.get(machine_id)
                 if m is None or m.phase != MachinePhase.allocating:
                     return
                 m.allocating = AllocatingView(
-                    attempt=attempt, next_retry_at=next_at, deadline_at=deadline_at
+                    attempt=attempt, next_retry_at=next_at, deadline_at=deadline_at, wait_reason=wait_reason
                 )
                 self._persist_locked()
 
@@ -635,6 +696,8 @@ class DeployManager:
                     m.alloc_before_endpoints = sorted(before_eps)
                     self._persist_locked()
 
+        if not self._enter_allocation(machine_id):
+            return
         catalog = self._catalog_store.last_good
         gpu_spec = catalog.gpus.get(rec.gpu) if catalog is not None else None
         if gpu_spec is None:
@@ -642,38 +705,73 @@ class DeployManager:
                 machine_id, allocation.AllocationResult(ok=False, error=f"模型目录中已没有 GPU {rec.gpu}，未申请")
             )
             return
-        res = allocation.run_allocation(
+        try:
+            res = self._allocate(machine_id, rec, gpu_spec.high_mem, cancel_ev, _on_attempt, _on_pid)
+        except BaseException:
+            self._leave_allocation(machine_id)  # the error goes on; a stop must still be able to end the record
+            raise
+        self._complete_allocation_and_bootstrap(machine_id, res)
+
+    def _allocate(
+        self,
+        machine_id: str,
+        rec: MachineRecord,
+        high_mem: bool,
+        cancel_ev: threading.Event,
+        on_attempt: Callable[[int, float | None, float, AllocationWaitReason | None], None],
+        on_pid: Callable[[int, set[str]], None],
+    ) -> allocation.AllocationResult:
+        return allocation.run_allocation(
             colab_bin=self._config.colab_bin,
-            cred_path=cred_path,
-            sessions_path=sessions_path,
+            cred_path=self._config.account_cred_path(rec.account),
+            sessions_path=self._config.account_sessions_path(rec.account),
             session_name=rec.session_name,
             gpu=rec.gpu,
-            high_mem=gpu_spec.high_mem,
+            high_mem=high_mem,
             cancel_event=cancel_ev,
             list_fn=self._list_fn,
+            check_credentials_fn=self._check_credentials_fn,
             adopt_fn=self._adopt_fn,
             popen_fn=self._popen_fn,
             clock_fn=self._clock,
-            on_attempt=_on_attempt,
-            on_pid=_on_pid,
+            wait_fn=self._wait_fn,
+            claims=self._allocation_claims(machine_id, rec.account),
+            on_attempt=on_attempt,
+            on_pid=on_pid,
             on_log=lambda msg: self.append_log(machine_id, LogSource.local, "本机", msg),
         )
-        self._complete_allocation_and_bootstrap(machine_id, res)
 
     def _complete_allocation_and_bootstrap(
         self, machine_id: str, res: allocation.AllocationResult
     ) -> None:
-        """Atomically mark bootstrapping before exposing endpoint/deploying, then bootstrap VM."""
-        will_bootstrap = bool(res.ok and not res.cancelled and res.assignment is not None)
+        """Apply the allocation's result, then bootstrap the machine; or, when the allocation was stopped, release
+        what it found and end the record. A stop that came while the worker ran only cancelled it (stop_machine),
+        so the worker stays registered until that release is done and a stop meanwhile defers to it."""
         with self._lock:
             self._alloc_windows.pop(machine_id, None)
+            stopped = self._cancel_events.setdefault(machine_id, threading.Event()).is_set()
+            if res.ok and res.assignment is not None and stopped:  # stopped as the machine was taken
+                res = replace(res, ok=False, cancelled=True, error="用户取消申请；申请到的机器随即释放")
+            will_bootstrap = bool(res.ok and not res.cancelled and res.assignment is not None)
+            owned_release = res.cancelled and machine_id in self._alloc_workers
+            try:
+                self.apply_allocation_result(machine_id, res)
+            finally:
+                if not owned_release:
+                    self._alloc_workers.discard(machine_id)
             if will_bootstrap:
                 self._bootstrapping.add(machine_id)
         try:
-            self.apply_allocation_result(machine_id, res)
-            if will_bootstrap:
+            if owned_release:
+                # A cancelled allocation never keeps a machine: the one it found at its end is released here,
+                # and the record ends with the reason of the stop that cancelled it (stop_machine).
+                with self._lock:
+                    reason = self._stop_reasons.pop(machine_id)
+                self._release_record(machine_id, reason=reason)
+            elif will_bootstrap:
                 self._bootstrap_vm(machine_id)
         finally:
+            self._leave_allocation(machine_id)
             if will_bootstrap:
                 with self._lock:
                     self._bootstrapping.discard(machine_id)
@@ -684,19 +782,22 @@ class DeployManager:
             m = self._machines.get(machine_id)
             if m is None:
                 return
+            if res.assignment is not None:
+                self._claim_locked(m, res.assignment.endpoint)  # before anything changes: it may refuse
             if res.assignments_after is not None:
                 self._accounts.record_facts(m.account, assignments=list(res.assignments_after))
             if res.auth_expired:
                 self._accounts.record_facts(m.account, auth=AuthStatus.reauth_required)
             m.alloc_pid = None
             m.allocating = None
-            if res.cancelled:
-                if m.phase != MachinePhase.ended:
+            if res.cancelled and res.assignment is not None:
+                m.phase = MachinePhase.releasing  # released by the allocation worker right after this
+            elif res.cancelled:
+                if m.phase != MachinePhase.ended and machine_id not in self._alloc_workers:
                     self._mark_terminal_locked(
                         m, MachinePhase.ended, ended_reason="cancelled", clear_forwards=False
                     )
             elif res.ok and res.assignment is not None:
-                m.endpoint = res.assignment.endpoint
                 m.phase = MachinePhase.deploying
                 m.started_at = self._clock()
                 self._mark_overlap_locked(m.account)
@@ -1219,6 +1320,20 @@ class DeployManager:
             with self._lock:
                 self._reconnecting.discard(machine_id)
 
+    def _resume_allocation(self, rec: MachineRecord, cancel_ev: threading.Event) -> allocation.AllocationResult:
+        return allocation.wait_restarted_allocation(
+            pid=rec.alloc_pid,
+            session_name=rec.session_name,
+            gpu=rec.gpu,
+            before_endpoints=set(rec.alloc_before_endpoints),
+            cred_path=self._config.account_cred_path(rec.account),
+            sessions_path=self._config.account_sessions_path(rec.account),
+            cancel_event=cancel_ev,
+            list_fn=self._list_fn,
+            adopt_fn=self._adopt_fn,
+            claims=self._allocation_claims(rec.id, rec.account),
+        )
+
     def startup_adopt(self) -> None:
         """Adopt persisted non-terminal machines on manager restart (logic §4.1-5/6)."""
         for rec in self.list_records():
@@ -1231,18 +1346,16 @@ class DeployManager:
                         rec.account,
                         set(rec.alloc_before_endpoints),
                     )
+                # Registered before any request is served, so the `colab new` left running is always waited
+                # for (and ended on a stop) by this worker.
+                self._enter_allocation(rec.id)
 
                 def _resume_alloc(r: MachineRecord = rec, ev: threading.Event = cancel_ev) -> None:
-                    res = allocation.wait_restarted_allocation(
-                        pid=r.alloc_pid,
-                        session_name=r.session_name,
-                        before_endpoints=set(r.alloc_before_endpoints),
-                        cred_path=self._config.account_cred_path(r.account),
-                        sessions_path=self._config.account_sessions_path(r.account),
-                        cancel_event=ev,
-                        list_fn=self._list_fn,
-                        adopt_fn=self._adopt_fn,
-                    )
+                    try:
+                        res = self._resume_allocation(r, ev)
+                    except BaseException:
+                        self._leave_allocation(r.id)  # the error goes on; a stop must still be able to end it
+                        raise
                     self._complete_allocation_and_bootstrap(r.id, res)
 
                 if self._spawn_workers:
@@ -1285,6 +1398,10 @@ class DeployManager:
                 raise ApiError(ErrorCode.not_found, f"机器不存在：{machine_id}")
             if m.phase in TERMINAL_PHASES:
                 return
+            # The user stopping a machine still allocating cancels its request; any other stop (low balance)
+            # ends the record with its own reason.
+            if m.phase == MachinePhase.allocating and reason == "user_stop":
+                reason = "cancelled"
             cancel_ev = self._cancel_events.setdefault(machine_id, threading.Event())
             cancel_ev.set()
             m.phase = MachinePhase.releasing
@@ -1293,54 +1410,61 @@ class DeployManager:
                 mi.forward_ready = False
             self._persist_locked()
             self._republish_routes()
-
-        def _do_stop() -> None:
-            rec = self.get_record(machine_id)
-            target = self.ssh_target_for(rec) if rec.endpoint else None
-            socks = [
-                self._config.forward_socket(rec.id, i.index)
-                for i in rec.instances
-            ]
-            res = release.stop_machine(
-                session_name=rec.session_name,
-                endpoint=rec.endpoint,
-                exec_pid=rec.exec_pid,
-                cred_path=self._config.account_cred_path(rec.account),
-                sessions_path=self._config.account_sessions_path(rec.account),
-                ssh_target=target,
-                forward_sockets=socks,
-                ssh=self._ssh,
-                stop_worker_and_reconnect=lambda: self._cancel_events.setdefault(
-                    machine_id, threading.Event()
-                ).set(),
-                unassign_fn=self._unassign_fn,
-                list_fn=self._list_fn,
-                remove_local_fn=self._remove_local_fn,
-            )
-            if res.assignments_after is not None:
-                self._accounts.record_facts(rec.account, assignments=list(res.assignments_after))
-            if res.auth_expired:
-                self._accounts.record_facts(rec.account, auth=AuthStatus.reauth_required)
-
-            with self._lock:
-                m = self._machines.get(machine_id)
-                if m is None:
-                    return
-                if res.ok:
-                    m.release_error = None
-                    self._mark_terminal_locked(
-                        m, MachinePhase.ended, ended_reason=reason, stop_instances=True
-                    )
-                else:
-                    m.phase = MachinePhase.release_failed
-                    m.release_error = res.error or "释放失败"
-                self._persist_locked()
-                self._republish_routes()
+            if machine_id in self._alloc_workers:
+                self._stop_reasons[machine_id] = reason  # the allocation worker ends the record with it
+                return
 
         if async_run:
-            threading.Thread(target=_do_stop, daemon=True, name=f"stop-{machine_id}").start()
+            threading.Thread(
+                target=self._release_record, args=(machine_id, reason), daemon=True, name=f"stop-{machine_id}"
+            ).start()
         else:
-            _do_stop()
+            self._release_record(machine_id, reason)
+
+    def _release_record(self, machine_id: str, reason: str) -> None:
+        """Release a record's machine (if it holds one) and its local session, and end the record: ended, or
+        release_failed with the release's own error."""
+        rec = self.get_record(machine_id)
+        target = self.ssh_target_for(rec) if rec.endpoint else None
+        socks = [
+            self._config.forward_socket(rec.id, i.index)
+            for i in rec.instances
+        ]
+        res = release.stop_machine(
+            session_name=rec.session_name,
+            endpoint=rec.endpoint,
+            exec_pid=rec.exec_pid,
+            cred_path=self._config.account_cred_path(rec.account),
+            sessions_path=self._config.account_sessions_path(rec.account),
+            ssh_target=target,
+            forward_sockets=socks,
+            ssh=self._ssh,
+            stop_worker_and_reconnect=lambda: self._cancel_events.setdefault(
+                machine_id, threading.Event()
+            ).set(),
+            unassign_fn=self._unassign_fn,
+            list_fn=self._list_fn,
+            remove_local_fn=self._remove_local_fn,
+        )
+        if res.assignments_after is not None:
+            self._accounts.record_facts(rec.account, assignments=list(res.assignments_after))
+        if res.auth_expired:
+            self._accounts.record_facts(rec.account, auth=AuthStatus.reauth_required)
+
+        with self._lock:
+            m = self._machines.get(machine_id)
+            if m is None:
+                return
+            if res.ok:
+                m.release_error = None
+                self._mark_terminal_locked(
+                    m, MachinePhase.ended, ended_reason=reason, stop_instances=True
+                )
+            else:
+                m.phase = MachinePhase.release_failed
+                m.release_error = res.error or "释放失败"
+            self._persist_locked()
+            self._republish_routes()
 
     def stop_preset(self, preset_id: str, *, async_run: bool = False) -> None:
         self._presets.get(preset_id)

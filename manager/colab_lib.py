@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urljoin
 
 import keyring
-from google.auth.exceptions import RefreshError
+from google.auth.exceptions import RefreshError, TransportError
 from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2.credentials import Credentials
 from pydantic import BaseModel, ConfigDict, Field
@@ -36,6 +36,10 @@ class ColabApiError(RuntimeError):
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class CredentialsUnreachableError(ColabApiError):
+    """The credentials could not be checked: Google's token endpoint was not reached, or answered "try again"."""
 
 
 class _FullCcuInfo(BaseModel):
@@ -127,29 +131,53 @@ def export_keyring_token() -> dict[str, Any] | None:
     return parsed
 
 
-def _build_client(cred_path: Path) -> Any:
+def _refusal(exc: RefreshError) -> Exception:
+    """A refresh google-auth reports as failed: refused for good (invalid_grant and the like) means the
+    credentials are invalid; one it marks retryable (5xx, 429, temporarily_unavailable) is not evidence."""
+    if exc.retryable:
+        return CredentialsUnreachableError(f"暂时无法刷新 Google 凭据：{exc}")
+    return AuthExpiredError(f"刷新 Google 凭据失败：{exc}")
+
+
+def _load_credentials(cred_path: Path, *, refresh: bool) -> Credentials:
+    """The one place that decides whether an account's stored credentials are invalid (AuthExpiredError):
+    missing or unreadable, without a refresh token, or refused by Google. Not reaching Google
+    (TransportError, or a refusal google-auth marks retryable) is CredentialsUnreachableError instead.
+    `refresh` asks Google for a new access token even when the stored one still looks valid."""
     if not cred_path.is_file():
         raise AuthExpiredError(f"账号凭据文件不存在：{cred_path}")
     try:
         creds = Credentials.from_authorized_user_file(str(cred_path), list(cc_auth.PUBLIC_SCOPES))
-        if not creds.valid:
-            if creds.refresh_token:
-                creds.refresh(Request())
-            else:
-                raise AuthExpiredError("凭据已失效且无 refresh_token")
-    except AuthExpiredError:
-        raise
-    except RefreshError as exc:
-        raise AuthExpiredError(f"刷新 Google 凭据失败：{exc}") from exc
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - any reason the stored file cannot be used means log in again
         raise AuthExpiredError(f"读取账号凭据失败：{exc}") from exc
-    session = AuthorizedSession(creds)
+    if creds.valid and not refresh:
+        return creds
+    if not creds.refresh_token:
+        raise AuthExpiredError("凭据已失效且无 refresh_token")
+    try:
+        creds.refresh(Request())
+    except RefreshError as exc:
+        raise _refusal(exc) from exc
+    except TransportError as exc:
+        raise CredentialsUnreachableError(f"刷新 Google 凭据时网络出错：{exc}") from exc
+    return creds
+
+
+def check_credentials(cred_path: Path) -> None:
+    """Ask Google for a new access token now: the evidence before an account is marked as needing to log in
+    again. AuthExpiredError when the credentials are invalid, CredentialsUnreachableError when Google could
+    not be reached; returns when they work."""
+    _load_credentials(cred_path, refresh=True)
+
+
+def _build_client(cred_path: Path) -> Any:
+    session = AuthorizedSession(_load_credentials(cred_path, refresh=False))
     return cc_client.Client(cc_client.Prod(), session)
 
 
 def _translate_request_error(exc: Exception) -> Exception:
-    if isinstance(exc, RefreshError):
-        return AuthExpiredError(f"授权已过期：{exc}")
+    if isinstance(exc, RefreshError):  # the session refreshed its token in the middle of the request
+        return _refusal(exc)
     if isinstance(exc, cc_client.ColabRequestError):
         resp = getattr(exc, "response", None)
         status = getattr(resp, "status_code", None)

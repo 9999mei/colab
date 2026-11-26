@@ -72,6 +72,13 @@
     unknown: { text: "未知", cls: "tag-warn" },
   };
 
+  // AllocatingView.wait_reason → why the allocation is waiting for its next attempt (an unknown value shows as itself)
+  const ALLOCATION_WAIT_LABELS = {
+    no_capacity: "暂时没货",
+    network: "申请时网络出错",
+    server_error: "Colab 服务器暂时出错（502/504）",
+  };
+
   const ROUTE_STATE_META = {
     available: { text: "可用", cls: "tag-ok" },
     available_unknown: { text: "可用 · 机器状态未知", cls: "tag-warn" },
@@ -809,7 +816,12 @@
     if (m.phase === "allocating") {
       const a = m.allocating;
       const retry = a && a.next_retry_at != null ? `，${fmtMmSs(a.next_retry_at - now)} 后重试` : "";
-      subEl.textContent = a ? `暂时没货 · 第 ${a.attempt} 次重试${retry}` : `正在申请 ${m.gpu}…`;
+      // wait_reason is set exactly while waiting for the next attempt; null (or absent) while an attempt is in flight
+      subEl.textContent = !a
+        ? `正在申请 ${m.gpu}…`
+        : a.wait_reason != null
+        ? `${enumLabel(ALLOCATION_WAIT_LABELS, a.wait_reason)} · 第 ${a.attempt} 次重试${retry}`
+        : `正在申请 ${m.gpu} · 第 ${a.attempt} 次`;
       setVis(subEl, true);
     } else if (m.phase === "alloc_failed") {
       errEl.textContent = (m.failure && m.failure.message) || "申请 GPU 失败";
@@ -1037,8 +1049,11 @@
     setVis(slot(drawer, "dr-alloc-box"), showAlloc);
     if (showAlloc) {
       const retry = m.allocating.next_retry_at != null ? `，下次重试 ${fmtMmSs(m.allocating.next_retry_at - now)} 后` : "";
+      const a = m.allocating;
       slot(drawer, "dr-alloc-text").textContent =
-        `正在申请 ${m.gpu}：暂时没货，每 3 分钟自动重试。已重试 第 ${m.allocating.attempt} 次${retry}（最多重试 2 小时）。`;
+        a.wait_reason != null
+          ? `正在申请 ${m.gpu}：${enumLabel(ALLOCATION_WAIT_LABELS, a.wait_reason)}，每 3 分钟自动重试。已重试 第 ${a.attempt} 次${retry}（最多重试 2 小时）。`
+          : `正在申请 ${m.gpu}：第 ${a.attempt} 次申请进行中（最多重试 2 小时）。`;
     }
     setVis(slot(drawer, "dr-alloc-failed-box"), m.phase === "alloc_failed");
     if (m.phase === "alloc_failed") {

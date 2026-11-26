@@ -1,0 +1,78 @@
+exit=1
+[colab] Creating session 'cm-recorded'...
+Traceback (most recent call last):
+  File "<string>", line 76, in <module>
+    main()
+    ~~~~^^
+  File "<site-packages>/colab_cli/cli.py", line 157, in main
+    app()
+    ~~~^^
+  File "<site-packages>/typer/main.py", line 1143, in __call__
+    raise e
+  File "<site-packages>/typer/main.py", line 1126, in __call__
+    return get_command(self)(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "<site-packages>/typer/_click/core.py", line 809, in __call__
+    return self.main(*args, **kwargs)
+           ~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "<site-packages>/typer/core.py", line 1305, in main
+    return _main(
+        self,
+    ...<6 lines>...
+        **extra,
+    )
+  File "<site-packages>/typer/core.py", line 332, in _main
+    rv = self.invoke(ctx)
+  File "<site-packages>/typer/core.py", line 1227, in invoke
+    return _process_result(sub_ctx.command.invoke(sub_ctx))
+                           ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^
+  File "<site-packages>/typer/_click/core.py", line 748, in invoke
+    return ctx.invoke(self.callback, **ctx.params)
+           ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<site-packages>/typer/_click/core.py", line 490, in invoke
+    return callback(*args, **kwargs)
+  File "<site-packages>/typer/main.py", line 1445, in wrapper
+    return callback(**use_params)
+  File "<site-packages>/colab_cli/commands/session.py", line 167, in new
+    res = state.client.assign(
+        uuid.uuid4(), variant=variant, accelerator=accelerator, shape=shape
+    )
+  File "<site-packages>/colab_cli/client.py", line 289, in assign
+    res = self._post_assignment(
+        notebook_hash, assignment.token, variant, accelerator, shape
+    )
+  File "<site-packages>/colab_cli/client.py", line 358, in _post_assignment
+    return self._issue_request(
+           ~~~~~~~~~~~~~~~~~~~^
+        url, method="POST", headers=headers, schema=PostAssignmentResponse
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "<site-packages>/colab_cli/client.py", line 229, in _issue_request
+    response = self.session.request(
+        method, endpoint, headers=request_headers, params=params, **kwargs
+    )
+  File "<site-packages>/google/auth/transport/requests.py", line 791, in request
+    self.credentials.refresh(auth_request)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "<site-packages>/google/auth/credentials.py", line 527, in refresh
+    self._perform_refresh_token(request)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^
+  File "<site-packages>/google/oauth2/credentials.py", line 437, in _perform_refresh_token
+    ) = reauth.refresh_grant(
+        ~~~~~~~~~~~~~~~~~~~~^
+        request,
+        ^^^^^^^^
+    ...<6 lines>...
+        enable_reauth_refresh=self._enable_reauth_refresh,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "<site-packages>/google/oauth2/reauth.py", line 367, in refresh_grant
+    _client._handle_error_response(response_data, retryable_error)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<site-packages>/google/oauth2/_client.py", line 75, in _handle_error_response
+    raise exceptions.RefreshError(
+        error_details, response_data, retryable=retryable_error
+    )
+google.auth.exceptions.RefreshError: ('{}', {})

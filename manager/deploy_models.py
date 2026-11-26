@@ -13,6 +13,7 @@ from manager.accounts import mask_email
 from manager.contract import (
     ActionView,
     AllocatingView,
+    AllocationWaitReason,
     ComfyUiView,
     EndedView,
     FailureView,
@@ -86,6 +87,14 @@ class MachineInstanceRecord:
             sock_path=raw.get("sock_path"),
             view=dict(raw_view) if isinstance(raw_view, dict) else None,
         )
+
+
+def _allocating_view(raw: dict[str, Any]) -> AllocatingView:
+    """A record persisted before wait_reason existed (82c8a14) that was waiting for its next attempt was waiting
+    for no capacity: the only reason that code retried. Read it so here, once, at load."""
+    if raw.get("next_retry_at") is not None and "wait_reason" not in raw:
+        raw = {**raw, "wait_reason": AllocationWaitReason.no_capacity.value}
+    return AllocatingView.model_validate(raw)
 
 
 @dataclass
@@ -185,9 +194,7 @@ class MachineRecord:
             alloc_pid=raw.get("alloc_pid"),
             alloc_before_endpoints=list(raw.get("alloc_before_endpoints") or []),
             alert=MachineAlertView.model_validate(raw["alert"]) if raw.get("alert") else None,
-            allocating=AllocatingView.model_validate(raw["allocating"])
-            if raw.get("allocating")
-            else None,
+            allocating=_allocating_view(raw["allocating"]) if raw.get("allocating") else None,
             steps=list(raw.get("steps") or []),
             instances=[MachineInstanceRecord.from_dict(i) for i in raw.get("instances") or []],
             resources=raw.get("resources"),

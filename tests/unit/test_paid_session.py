@@ -353,8 +353,8 @@ class _Manager:
         self.started = time.monotonic()
         self.facts_after_s = facts_after_s
         self.refuse_with = refuse_with
-        # The manager's allocation after the deploy request: (seconds, attempt, out of stock) in order;
-        # an attempt in flight shows no retry time, an out-of-stock one shows when the manager retries.
+        # The manager's allocation after the deploy request: (seconds, attempt, wait reason) in order; an
+        # attempt in flight (None) shows no retry time, a waiting one shows when the manager retries and why.
         self.allocation = allocation or []
         self.deploying_s = deploying_s  # after the allocation: deploying this long, then running
         self.alloc_failure = alloc_failure  # after the allocation: alloc_failed with this message instead
@@ -390,11 +390,11 @@ class _Manager:
             machine["phase"] = "ended" if time.monotonic() - self.stops[0] >= self.release_s else "releasing"
             return machine
         elapsed = time.monotonic() - (self.deploy_at or 0.0)
-        for seconds, attempt, out_of_stock in self.allocation:
+        for seconds, attempt, wait_reason in self.allocation:
             if elapsed < seconds:
                 machine["phase"] = "allocating"
-                machine["allocating"] = {"attempt": attempt, "next_retry_at": time.time() + 180 if out_of_stock else None,
-                                         "deadline_at": time.time() + 7200}
+                machine["allocating"] = {"attempt": attempt, "next_retry_at": time.time() + 180 if wait_reason else None,
+                                         "deadline_at": time.time() + 7200, "wait_reason": wait_reason}
                 return machine
             elapsed -= seconds
         if self.alloc_failure is not None:
@@ -477,7 +477,7 @@ class TestDeployAndWait(unittest.TestCase):
         self.assertNotIn(EMAIL, text)
 
     def test_out_of_stock_twice_then_assigned_waits_through_the_managers_retries(self) -> None:
-        manager = _Manager(facts_after_s=0.0, allocation=[(0.3, 1, False), (0.4, 1, True), (0.3, 2, False), (0.4, 2, True), (0.3, 3, False)])
+        manager = _Manager(facts_after_s=0.0, allocation=[(0.3, 1, None), (0.4, 1, "no_capacity"), (0.3, 2, None), (0.4, 2, "no_capacity"), (0.3, 3, None)])
         mid, log = self._deploy_logged(manager, poll_s=0.05)
         self.assertEqual((mid, manager.stops), ("p1-m1", []))
         for line in ("allocation attempt 1: started", "allocation attempt 1: out of stock", "the manager tries again in",
@@ -485,33 +485,53 @@ class TestDeployAndWait(unittest.TestCase):
             self.assertIn(line, log)
 
     def test_out_of_stock_on_every_allowed_attempt_stops_the_run(self) -> None:
-        script = [step for n in range(1, paid.MAX_ALLOC_ATTEMPTS + 1) for step in ((0.2, n, False), (0.3 if n < paid.MAX_ALLOC_ATTEMPTS else 30.0, n, True))]
+        script = [step for n in range(1, paid.MAX_ALLOC_ATTEMPTS + 1) for step in ((0.2, n, None), (0.3 if n < paid.MAX_ALLOC_ATTEMPTS else 30.0, n, "no_capacity"))]
         manager = _Manager(facts_after_s=0.0, allocation=script)
         with redirect_stdout(io.StringIO()), self.assertRaises(RunStopped) as stop:
             self._deploy(manager, poll_s=0.05)
         self.assertEqual(stop.exception.code, 3)
-        self.assertIn(f"out of stock on {paid.MAX_ALLOC_ATTEMPTS} of the manager's attempts", stop.exception.reason)
+        self.assertIn(f"not assigned in {paid.MAX_ALLOC_ATTEMPTS} of the manager's attempts", stop.exception.reason)
+        self.assertIn(f"({paid.MAX_ALLOC_ATTEMPTS} out of stock;", stop.exception.reason)
         self.assertEqual(len(manager.stops), 1)
         last_wait_began = manager.deploy_at + sum(seconds for seconds, _n, _oos in script[:-1])
         self.assertGreaterEqual(manager.stops[0], last_wait_began)  # only once the last allowed attempt failed
 
+    def test_a_wait_after_a_network_error_is_not_called_out_of_stock(self) -> None:
+        manager = _Manager(facts_after_s=0.0, allocation=[(0.3, 1, None), (0.4, 1, "network"), (0.3, 2, None), (0.4, 2, "server_error"),
+                                                          (0.3, 3, None), (0.4, 3, "no_capacity"), (0.3, 4, None)])
+        mid, log = self._deploy_logged(manager, poll_s=0.05)
+        self.assertEqual(mid, "p1-m1")
+        for line in ("allocation attempt 1: network error", "allocation attempt 2: server error (502/504)",
+                     "allocation attempt 3: out of stock", "allocation attempt 4: assigned"):
+            self.assertIn(line, log)
+        self.assertNotIn("allocation attempt 1: out of stock", log)
+
+    def test_the_stop_after_the_allowed_attempts_says_what_each_ended_in(self) -> None:
+        reasons = ["network", "no_capacity", "server_error"]
+        script = [step for n in range(1, 4) for step in ((0.2, n, None), (0.3 if n < 3 else 30.0, n, reasons[n - 1]))]
+        manager = _Manager(facts_after_s=0.0, allocation=script)
+        with redirect_stdout(io.StringIO()), self.assertRaises(RunStopped) as stop:
+            self._deploy(manager, max_alloc_attempts=3, poll_s=0.05)
+        self.assertIn("not assigned in 3 of the manager's attempts", stop.exception.reason)
+        self.assertIn("(1 out of stock, 1 network error, 1 server error (502/504);", stop.exception.reason)
+
     def test_the_deadline_counts_from_assignment_with_the_plans_own_deadline(self) -> None:
         # 1.2 s of allocation, 0.3 s of deploying: within the plan's 0.2 s + 0.3 s from assignment, though
         # not from the deploy request
-        manager = _Manager(facts_after_s=0.0, allocation=[(0.4, 1, False), (0.4, 1, True), (0.4, 2, False)], deploying_s=0.3)
+        manager = _Manager(facts_after_s=0.0, allocation=[(0.4, 1, None), (0.4, 1, "no_capacity"), (0.4, 2, None)], deploying_s=0.3)
         mid, log = self._deploy_logged(manager, plan_deadline_s=0.2, boot_allowance_s=0.3, poll_s=0.05)
         self.assertEqual(mid, "p1-m1")
         self.assertIn("the plan allows 0s", log)
 
     def test_deploying_past_the_plans_deadline_fails(self) -> None:
-        manager = _Manager(facts_after_s=0.0, allocation=[(0.2, 1, False)], deploying_s=30.0)
+        manager = _Manager(facts_after_s=0.0, allocation=[(0.2, 1, None)], deploying_s=30.0)
         with self.assertRaises(AssertionError) as failed:
             self._deploy(manager, plan_deadline_s=0.2, boot_allowance_s=0.3, poll_s=0.05)
         self.assertIn("not running by the plan's deadline", str(failed.exception))
 
     def test_the_managers_whole_window_ending_is_out_of_stock(self) -> None:
-        window_end = "2 小时内未申请到 G4（累计 3 次 503）"
-        manager = _Manager(facts_after_s=0.0, allocation=[(0.3, 1, False), (0.4, 1, True), (0.3, 2, False), (0.4, 2, True), (0.3, 3, False)],
+        window_end = "2 小时内未申请到 G4（共 3 次申请：3 次没货（503））"
+        manager = _Manager(facts_after_s=0.0, allocation=[(0.3, 1, None), (0.4, 1, "no_capacity"), (0.3, 2, None), (0.4, 2, "no_capacity"), (0.3, 3, None)],
                            alloc_failure=window_end)
         with redirect_stdout(io.StringIO()), self.assertRaises(RunStopped) as stop:  # a 181 s window ends after 1 s
             self._deploy(manager, max_alloc_attempts=None, alloc_window_s=paid.RETRY_INTERVAL_S + 1.0, poll_s=0.05)
@@ -520,7 +540,7 @@ class TestDeployAndWait(unittest.TestCase):
         self.assertEqual(manager.stops, [])  # nothing to stop: the manager ended the allocation itself
 
     def test_an_allocation_that_fails_before_the_window_ends_is_a_failure(self) -> None:
-        manager = _Manager(facts_after_s=0.0, allocation=[(0.2, 1, False)], alloc_failure="412 会话数达上限或临时限流")
+        manager = _Manager(facts_after_s=0.0, allocation=[(0.2, 1, None)], alloc_failure="412 会话数达上限或临时限流")
         with self.assertRaises(AssertionError) as failed:
             self._deploy(manager, max_alloc_attempts=None, poll_s=0.05)
         self.assertIn("412", str(failed.exception))
@@ -529,7 +549,7 @@ class TestDeployAndWait(unittest.TestCase):
         # A launch that never ran is released at once; that release failing is the end, not more deploying.
         ends = {"phase": "release_failed", "failure": {"message": "远端 agent 3 次启动均未运行", "deterministic": True},
                 "release_error": "会话 m-s-1 仍在服务器列表中，未确认释放"}
-        manager = _Manager(facts_after_s=0.0, allocation=[(0.1, 1, False)], deploying_s=0.2, ends_as=ends)
+        manager = _Manager(facts_after_s=0.0, allocation=[(0.1, 1, None)], deploying_s=0.2, ends_as=ends)
         t0 = time.monotonic()
         with redirect_stdout(io.StringIO()), self.assertRaises(AssertionError) as failed:
             self._deploy(manager, plan_deadline_s=3.0, boot_allowance_s=3.0, poll_s=0.05)

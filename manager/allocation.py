@@ -52,6 +52,9 @@ class AllocationResult:
     error: str | None = None
     cancelled: bool = False
     auth_expired: bool = False
+    # The account could not be read after the last attempt: a machine may exist unmanaged (said in `error`,
+    # which the record shows even when the allocation ended as cancelled).
+    unconfirmed: bool = False
 
 
 @dataclass(frozen=True)
@@ -90,23 +93,19 @@ def _take(
     adopt_fn: Callable[[Path, str, ServerAssignment], None],
     cancelled: bool,
 ) -> AllocationResult | None:
-    """Inside the account's exclusion: one adoptable machine is adopted and claimed (and, for a cancelled
-    allocation, handed back to be released); several end the allocation naming them; none returns None."""
+    """Inside the account's exclusion: an adoptable machine is adopted and claimed (and, for a cancelled
+    allocation, handed back to be released); none returns None. Any adoptable machine serves the allocation
+    (two allocations of one GPU on one account that both lost an answer find each other's machine too): the
+    first by endpoint is taken, the rest left to the other allocation or the unmanaged list. One take ends
+    the allocation, and the claim refuses an endpoint another record holds, so an allocation never takes two
+    machines and two allocations never take one."""
     found = adoptable(
         after, before_endpoints=before_endpoints, held_endpoints=claims.held_endpoints(), accelerator=accelerator
     )
     after_tuple = tuple(after)
     if not found:
         return None
-    if len(found) > 1:
-        names = "、".join(a.endpoint for a in found)
-        return AllocationResult(
-            ok=False,
-            assignments_after=after_tuple,
-            error=f"账号下出现 {len(found)} 台可能属于本次申请的 {accelerator} 机器（{names}），无法确定哪一台；"
-            "均保持不动，请在未受管理机器列表中检查并释放",
-        )
-    chosen = found[0]
+    chosen = min(found, key=lambda a: a.endpoint)
     adopt_fn(sessions_path, session_name, chosen)
     claims.claim(chosen)
     if cancelled:
@@ -166,16 +165,20 @@ def run_allocation(
     retry_interval_s: float = RETRY_INTERVAL_S,
     max_window_s: float = MAX_ALLOC_WINDOW_S,
     claims: AccountClaims = AccountClaims(),
+    on_snapshot: Callable[[frozenset[str]], None] | None = None,
     on_attempt: Callable[[int, float | None, float, AllocationWaitReason | None], None] | None = None,
-    on_pid: Callable[[int, set[str]], None] | None = None,
+    on_pid: Callable[[int], None] | None = None,
     on_log: Callable[[str], None] | None = None,
 ) -> AllocationResult:
     """Snapshot the account -> `colab new`, retried for up to two hours -> take the machine it was given.
 
+    The snapshot is handed to `on_snapshot` (to be saved) before anything else happens, so a restart always
+    knows what was on the account before any attempt of this allocation.
+
     One attempt is one `colab new`, whose own retry re-posts the same request under one notebook ID until it is
     assigned or its retries run out. After an attempt answered 503, 502 / 504, or failed underneath HTTP, the
-    loop waits `retry_interval_s` (outside the account's exclusion), then, inside it, looks at the account and
-    takes a machine an earlier attempt was given, or starts the next attempt. When `colab new` reports a failed
+    loop waits `retry_interval_s` (outside the account's exclusion). Before every attempt, the first one too,
+    it looks at the account inside the exclusion and takes a machine it may (adoptable), or starts the attempt. When `colab new` reports a failed
     refresh of the credentials without its cause, they are checked by refreshing them (check_credentials_fn):
     only a refusal marks the account; Google not reached, or a refresh that works, is a network error. A 401 /
     403 answered by the assignment call marks the account at once. Every end looks at the account
@@ -190,6 +193,8 @@ def run_allocation(
         return AllocationResult(ok=False, error=f"申请前查询服务器列表失败：{exc}")
 
     before_endpoints = frozenset(a.endpoint for a in before)
+    if on_snapshot:
+        on_snapshot(before_endpoints)
     deadline = clock_fn() + max_window_s
     retried = {kind: 0 for kind in _RETRIED}
     last_cause = {kind: "" for kind in _RETRIED}
@@ -204,9 +209,15 @@ def run_allocation(
 
     def lost_answer(found: AllocationResult) -> AllocationResult:
         if found.assignment is not None:
-            log(f"账号下已有分配给本次申请的机器 {found.assignment.endpoint}"
+            log(f"账号下有一台申请结果未送达的 {accelerator} 机器 {found.assignment.endpoint}"
                 + ("，申请已取消，随即释放" if found.cancelled else "，直接接管"))
         return found
+
+    def unreadable(error: str, *, auth_expired: bool = False) -> AllocationResult:
+        """The account could not be read: after an attempt, that attempt may have been given a machine."""
+        if not attempt:
+            return AllocationResult(ok=False, error=error, auth_expired=auth_expired)
+        return AllocationResult(ok=False, error=f"{error}{_MAYBE_UNMANAGED}", auth_expired=auth_expired, unconfirmed=True)
 
     def ended(result: AllocationResult) -> AllocationResult:
         """Every end looks at the account once more, inside the exclusion."""
@@ -215,16 +226,19 @@ def run_allocation(
                 after = list_fn(cred_path)
             except AuthExpiredError as exc:
                 return replace(
-                    result, auth_expired=True, error=f"{result.error}；结束时查询账号授权失效（{exc}）{_MAYBE_UNMANAGED}"
+                    result, auth_expired=True, unconfirmed=True,
+                    error=f"{result.error}；结束时查询账号授权失效（{exc}）{_MAYBE_UNMANAGED}",
                 )
             except Exception as exc:  # noqa: BLE001
-                return replace(result, error=f"{result.error}；结束时无法查询账号（{exc}）{_MAYBE_UNMANAGED}")
+                return replace(
+                    result, unconfirmed=True, error=f"{result.error}；结束时无法查询账号（{exc}）{_MAYBE_UNMANAGED}"
+                )
             found = take(after)
-        if found is None:
-            return replace(result, assignments_after=tuple(after))
-        if not found.ok and not found.cancelled:  # several machines: both reasons
-            return replace(found, error=f"{result.error}；{found.error}")
-        return lost_answer(found)
+        return lost_answer(found) if found is not None else replace(result, assignments_after=tuple(after))
+
+    def finish(result: AllocationResult) -> AllocationResult:
+        """An end after an attempt looks at the account once more; before any, nothing there is this one's."""
+        return ended(result) if attempt else result
 
     def window_ended() -> AllocationResult:
         parts = [f"{retried[NewErrorKind.unavailable_503]} 次没货（503）"]
@@ -239,13 +253,15 @@ def run_allocation(
         wait_reason: AllocationWaitReason | None = None
         what = ""
         with claims.exclusive():
-            if attempt:  # the server may have given the last attempt a machine whose answer was lost
+            if cancel_event.is_set():
+                end = cancelled_result
+            else:
+                # Before every attempt, the first one too: the account may hold a machine this allocation can
+                # take (one an earlier attempt was given, or another allocation of this GPU, both answers lost).
                 try:
                     after = list_fn(cred_path)
                 except AuthExpiredError as exc:
-                    return AllocationResult(
-                        ok=False, auth_expired=True, error=f"查询服务器列表时授权失效（{exc}）{_MAYBE_UNMANAGED}"
-                    )
+                    return unreadable(f"查询服务器列表时授权失效（{exc}）", auth_expired=True)
                 except Exception as exc:  # noqa: BLE001
                     wait_reason = AllocationWaitReason.network
                     what = f"查询服务器列表失败（{exc}），查清之前不发起新的申请"
@@ -253,9 +269,7 @@ def run_allocation(
                     found = take(after)
                     if found is not None:
                         return lost_answer(found)
-            if wait_reason is None and cancel_event.is_set():
-                end = cancelled_result
-            elif wait_reason is None:
+            if end is None and wait_reason is None:
                 attempt += 1
                 if on_attempt:
                     on_attempt(attempt, None, deadline, None)
@@ -271,7 +285,7 @@ def run_allocation(
                     text=True, start_new_session=True,
                 )
                 if on_pid and getattr(proc, "pid", None):
-                    on_pid(int(proc.pid), set(before_endpoints))
+                    on_pid(int(proc.pid))
                 rc, output, cancelled = _wait_process_cancellable(proc, cancel_event)
                 kind = classify_new_error(rc, output)
                 if cancelled:
@@ -280,11 +294,9 @@ def run_allocation(
                     try:
                         after = list_fn(cred_path)
                     except AuthExpiredError as exc:
-                        return AllocationResult(
-                            ok=False, auth_expired=True, error=f"申请后查询服务器列表时授权失效（{exc}）{_MAYBE_UNMANAGED}"
-                        )
+                        return unreadable(f"申请后查询服务器列表时授权失效（{exc}）", auth_expired=True)
                     except Exception as exc:  # noqa: BLE001
-                        return AllocationResult(ok=False, error=f"申请后查询服务器列表失败（{exc}）{_MAYBE_UNMANAGED}")
+                        return unreadable(f"申请后查询服务器列表失败（{exc}）")
                     found = take(after)
                     return found if found is not None else AllocationResult(
                         ok=False, assignments_after=tuple(after),
@@ -296,16 +308,16 @@ def run_allocation(
                         check_credentials_fn=check_credentials_fn, retried=retried, last_cause=last_cause,
                     )
         if end is not None:
-            return ended(end) if attempt else end  # before any attempt nothing on the account can be this one's
+            return finish(end)
         assert wait_reason is not None
         next_at = clock_fn() + retry_interval_s
         if next_at >= deadline:
-            return ended(window_ended())
+            return finish(window_ended())
         log(f"{what}，{int(retry_interval_s)} 秒后第 {attempt + 1} 次重试（先查看账号下是否已有本次申请的机器）")
         if on_attempt:
             on_attempt(attempt, next_at, deadline, wait_reason)
         if wait_fn(cancel_event, retry_interval_s):
-            return ended(cancelled_result)
+            return finish(cancelled_result)
 
 
 def _after_failure(
@@ -388,11 +400,13 @@ def wait_restarted_allocation(
             after = list_fn(cred_path)
         except AuthExpiredError as exc:
             return AllocationResult(
-                ok=False, auth_expired=True, cancelled=cancelled, error=f"重启接管查询服务器列表时授权失效（{exc}）{_MAYBE_UNMANAGED}"
+                ok=False, auth_expired=True, cancelled=cancelled, unconfirmed=True,
+                error=f"重启接管查询服务器列表时授权失效（{exc}）{_MAYBE_UNMANAGED}",
             )
         except Exception as exc:  # noqa: BLE001
             return AllocationResult(
-                ok=False, cancelled=cancelled, error=f"重启接管查询服务器列表失败（{exc}）{_MAYBE_UNMANAGED}"
+                ok=False, cancelled=cancelled, unconfirmed=True,
+                error=f"重启接管查询服务器列表失败（{exc}）{_MAYBE_UNMANAGED}",
             )
         found = _take(
             after, before_endpoints=frozenset(before_endpoints), accelerator=accelerator, claims=claims,

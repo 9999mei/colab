@@ -1250,7 +1250,30 @@ def build_all_fixtures() -> dict[str, StateView]:
     fixtures.update(_generate_states(fixtures["image_run"]))
     fixtures.update(_page_access_states(fixtures["run"]))
     fixtures["alloc_network"] = _waiting_for(fixtures["alloc"], AllocationWaitReason.network)
+    fixtures["alloc_stopped"] = _stopped_while_requested(fixtures["alloc"])
+    fixtures["alloc_stopped_unconfirmed"] = _stopped_while_requested(fixtures["alloc"], unconfirmed=True)
     return fixtures
+
+
+def _stopped_while_requested(alloc: StateView, *, unconfirmed: bool = False) -> StateView:
+    """`alloc` with its machine stopped while still being requested, as the deploy layer shows it until the
+    record ends: releasing, never started (started_at null), no reason yet (the stop's reason is written when
+    the record ends). First while its allocation finishes (its last `allocating` kept); `unconfirmed`: after the
+    allocation's end look could not read the account (`allocating` cleared, the warning as its failure)."""
+    state = alloc.model_copy(deep=True)
+    machine = state.machines[0]
+    machine.phase = MachinePhase.releasing
+    if unconfirmed:
+        machine.allocating = None
+        machine.failure = FailureView(
+            message="用户取消申请；结束时无法查询账号（('Connection aborted.', ConnectionResetError(54, "
+            "'Connection reset by peer'))），账号下可能有一台未受管理的机器",
+            deterministic=False,
+            auto_release_at=None,
+        )
+    state.presets = [_preset_running(PresetStatus.releasing)]
+    state.gateway = _gateway([_route("qwen3.8-27b", RouteState.releasing), _route("qwen3-8b", RouteState.releasing)])
+    return state
 
 
 def _waiting_for(alloc: StateView, reason: AllocationWaitReason) -> StateView:

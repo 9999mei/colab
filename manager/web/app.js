@@ -130,6 +130,9 @@
     el.className = cls ? `mini-pill ${cls}` : "mini-pill";
   };
   const nowSec = () => Date.now() / 1000;
+  // A machine stopped while it was still being requested: no VM was started, so there is no forward or session to stop.
+  const isCancellingRequest = (m) => m.phase === "releasing" && m.started_at == null;
+  const CANCEL_REQUEST_TEXT = "正在取消申请…";
   const isRouteAvailable = (r) => r.state === "available" || r.state === "available_unknown";
 
   function fmtNum(val) {
@@ -856,7 +859,7 @@
       errEl.textContent = `${(f && f.message) || "部署失败"}${suffix}`;
       setVis(errEl, true);
     } else if (m.phase === "releasing") {
-      subEl.textContent = "正在断开转发并停止会话…";
+      subEl.textContent = isCancellingRequest(m) ? CANCEL_REQUEST_TEXT : "正在断开转发并停止会话…";
       setVis(subEl, true);
     } else if (m.phase === "release_failed") {
       errEl.textContent = `释放失败：${m.release_error || "停止会话失败"}`;
@@ -1093,7 +1096,9 @@
       setVis(alertBox, true);
     } else if (m.phase === "releasing") {
       alertBox.className = "alert";
-      slot(drawer, "dr-alert-text").textContent = "正在停止并释放：断开转发 → 停止 Colab 会话。";
+      slot(drawer, "dr-alert-text").textContent = isCancellingRequest(m)
+        ? "正在取消申请：查看账号，如有本次申请已分配的机器则释放；同账号另一台机器正在申请时，需等它这次申请结束（最长约 17 分钟）。"
+        : "正在停止并释放：断开转发 → 停止 Colab 会话。";
       setVis(alertReauth, false);
       setVis(alertBox, true);
     } else {
@@ -1207,7 +1212,7 @@
     } else {
       if (isTerm) idleNote.textContent = "会话已终态，停止计费";
       else if (m.phase === "allocating") idleNote.textContent = "申请中尚未计费";
-      else if (m.phase === "releasing") idleNote.textContent = "正在释放会话";
+      else if (m.phase === "releasing") idleNote.textContent = isCancellingRequest(m) ? CANCEL_REQUEST_TEXT : "正在释放会话";
       else if (m.phase === "release_failed") idleNote.textContent = "释放失败，请重试释放或手动断开";
       else if (m.phase === "deploying") idleNote.textContent = "部署完成后启用空闲自动释放";
       else if (m.phase === "failed") idleNote.textContent = "部署失败，可停止并释放会话";

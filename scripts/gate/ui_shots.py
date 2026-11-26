@@ -675,6 +675,48 @@ def _check_wait_reason_texts(cdp: _CdpClient, label: str, reason: str) -> None:
             raise AssertionError(f"[{label}] the {where} names another wait reason {others}: {text!r}")
 
 
+# What the page says for a machine being released: one stopped while still being requested (never started) is
+# cancelling its request; one that ran is releasing its session (app.js isCancellingRequest).
+RELEASING_TEXTS = {
+    "cancelling": {
+        "row": "正在取消申请…",
+        "drawer": "正在取消申请：查看账号，如有本次申请已分配的机器则释放；同账号另一台机器正在申请时，需等它这次申请结束（最长约 17 分钟）。",
+        "idle": "正在取消申请…",
+    },
+    "releasing": {
+        "row": "正在断开转发并停止会话…",
+        "drawer": "正在停止并释放：断开转发 → 停止 Colab 会话。",
+        "idle": "正在释放会话",
+    },
+}
+
+
+def _check_releasing_texts(cdp: _CdpClient, label: str, machine_id: str, kind: str) -> None:
+    """The machine's row, its drawer's banner, and the drawer's idle line say `kind`'s texts, and nothing in the
+    row or the drawer says one of the other kind's."""
+    cdp.eval_js(f'document.querySelector(\'#m-{machine_id} [data-action="open-machine-log"]\').click()')
+    cdp.wait_until(
+        '!document.getElementById("log-drawer").hidden && document.querySelector(\'[data-slot="dr-alert-text"]\').textContent !== ""',
+        desc=f"[{label}] drawer of {machine_id} opened",
+    )
+    texts = cdp.eval_js(
+        f'({{ row: document.querySelector(\'#m-{machine_id} [data-slot="mr-sub"]\').textContent,'
+        ' drawer: document.querySelector(\'[data-slot="dr-alert-text"]\').textContent,'
+        ' idle: document.querySelector(\'[data-slot="dr-idle-note"]\').textContent,'
+        f' rowAll: document.getElementById("m-{machine_id}").textContent,'
+        ' drawerAll: document.getElementById("log-drawer").textContent })'
+    )
+    want = RELEASING_TEXTS[kind]
+    got = {where: texts[where] for where in want}
+    if got != want:
+        raise AssertionError(f"[{label}] {machine_id} should say {want}, says {got}")
+    other = next(texts_ for k, texts_ in RELEASING_TEXTS.items() if k != kind)
+    for where in ("rowAll", "drawerAll"):
+        wrong = [s for s in other.values() if s in texts[where]]
+        if wrong:
+            raise AssertionError(f"[{label}] {machine_id}'s {where[:-3]} says {wrong}, a text of the other kind")
+
+
 def _capture_shot(
     cdp: _CdpClient,
     out_dir: Path,
@@ -745,6 +787,10 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path, chrome: _HeadlessChrome) -
                     desc=f"[{name}] right drawer opened and fetched log",
                 )
                 _check_wait_reason_texts(cdp, name, reason)
+                _capture_shot(cdp, out_dir, f"{name}-drawer", DESKTOP_WIDTH, records)
+
+            elif name in ("alloc_stopped", "alloc_stopped_unconfirmed"):
+                _check_releasing_texts(cdp, name, "p1-m1", "cancelling")
                 _capture_shot(cdp, out_dir, f"{name}-drawer", DESKTOP_WIDTH, records)
 
             elif name == "deploy":
@@ -891,6 +937,7 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path, chrome: _HeadlessChrome) -
                 _capture_shot(cdp, out_dir, "refuse-modal", DESKTOP_WIDTH, records)
 
             elif name == "low":
+                _check_releasing_texts(cdp, name, "p2-m1", "releasing")
                 cdp.select_tab("accounts")
                 _capture_shot(cdp, out_dir, "low-accounts", DESKTOP_WIDTH, records)
 

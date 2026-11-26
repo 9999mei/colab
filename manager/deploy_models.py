@@ -112,7 +112,9 @@ class MachineRecord:
     endpoint: str | None = None
     exec_pid: int | None = None
     alloc_pid: int | None = None
-    alloc_before_endpoints: list[str] = field(default_factory=list)
+    # The account's endpoints when this allocation first looked, saved before its first attempt; None until then
+    # (no attempt yet: nothing on the account can be this allocation's). 68ad560 and earlier saved [] for both.
+    alloc_before_endpoints: list[str] | None = None
     alert: MachineAlertView | None = None
     allocating: AllocatingView | None = None
     steps: list[dict[str, Any]] = field(default_factory=list)
@@ -150,7 +152,7 @@ class MachineRecord:
             "endpoint": self.endpoint,
             "exec_pid": self.exec_pid,
             "alloc_pid": self.alloc_pid,
-            "alloc_before_endpoints": list(self.alloc_before_endpoints),
+            "alloc_before_endpoints": None if self.alloc_before_endpoints is None else list(self.alloc_before_endpoints),
             "alert": self.alert.model_dump(mode="json") if self.alert else None,
             "allocating": self.allocating.model_dump(mode="json") if self.allocating else None,
             "steps": list(self.steps),
@@ -192,7 +194,7 @@ class MachineRecord:
             endpoint=raw.get("endpoint"),
             exec_pid=raw.get("exec_pid"),
             alloc_pid=raw.get("alloc_pid"),
-            alloc_before_endpoints=list(raw.get("alloc_before_endpoints") or []),
+            alloc_before_endpoints=None if raw.get("alloc_before_endpoints") is None else list(raw["alloc_before_endpoints"]),
             alert=MachineAlertView.model_validate(raw["alert"]) if raw.get("alert") else None,
             allocating=_allocating_view(raw["allocating"]) if raw.get("allocating") else None,
             steps=list(raw.get("steps") or []),

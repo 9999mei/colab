@@ -1,5 +1,5 @@
 {
-  "_note": "Plans built by the code before the runtime migration (A3 golden). Inputs: machine_id=golden-m1, deployment_id=golden0000000000, gpu=G4, one model, idle_minutes=30.",
+  "_note": "Plans built by the code before the runtime migration (A3 golden). Inputs: machine_id=golden-m1, deployment_id=golden0000000000, gpu=G4, one model, idle_minutes=30. Changed on purpose since: qwen-image-2.1-uc vram_gib 60 -> 20 (the smallest card it was verified on, an L4), so its share 0.625 -> 0.2083.",
   "plans": {
     "qwen3.8-27b-uc-1m": {
       "deployment_id": "golden0000000000",
@@ -245,14 +245,14 @@
           "served_name": "qwen-image-2.1",
           "kind": "image",
           "engine": "comfyui",
-          "vram_share": 0.625,
+          "vram_share": 0.2083,
           "entry": {
             "id": "qwen-image-2.1-uc",
             "name": "Qwen-Image 2.1 无审查完整版",
             "kind": "image",
             "engine": "comfyui",
             "served_name": "qwen-image-2.1",
-            "vram_gib": 60.0,
+            "vram_gib": 20.0,
             "disk_gib": 66.0,
             "repo": null,
             "revision": null,

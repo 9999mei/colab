@@ -4,7 +4,11 @@ Before a paid run, the zero-unit tests for the same paths must pass, and a Colab
 in with the colab CLI (the run takes the account from the CLI's keyring, `seed_keyring_account`):
 
     TMPDIR="$PWD/.pp/tmp/rt-tmp" PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 -m unittest -v \\
-        tests.real.test_real_image_cpu tests.real.test_real_native_ui_cpu tests.real.test_real_video_cpu
+        tests.real.test_real_paid_steps_cpu tests.real.test_real_image_cpu tests.real.test_real_native_ui_cpu \\
+        tests.real.test_real_video_cpu
+
+test_real_paid_steps_cpu runs this test's own post-deployment step functions at no cost, against a local
+CPU ComfyUI whose heavy model nodes are stand-ins; a mistake in a step function fails there first.
 
 Run (spends compute units; hard ceiling 13, the approved budget):
 
@@ -34,8 +38,12 @@ What it does, in order (the manager started as production starts it, its gateway
   6. 打开 ComfyUI from the page at 127.0.0.1 and at localhost: the native interface loads through the
      listener, a job queued there runs, and requests from the manager page's origin are refused.
   7. The manager's gateway self-test (64x48) leaves no consolesmoke_ file on the VM.
-  8. Offline idle release: the VM's idle limit is set to 1 minute and the manager is stopped; the VM
-     must release itself within 210 s.
+Then the run ends: the session stops the machine through the manager and proves the release (below). The
+offline idle self-release is shown by the language-model run (test_real_llm_gpu), the same agent watchdog.
+Steps 2-7 are after_deploy, which the zero-unit run (test_real_paid_steps_cpu) executes whole at no cost:
+the local CPU ComfyUI with stand-ins as the instance, scripted SSH answers for the VM, and a stand-in
+account. Only this run shows what those cannot: each image's own size (check_size: the real VAE and
+SeedVR2), the files really left on the VM, the machine's real figures and rate.
 On every exit (tests/real/paid.py, PaidSession): the run's machine is stopped through the manager, its
 `colab new` must have ended, and the account is emptied and must stay empty for a settle window (300 s,
 long enough for an assignment the server completes late) before the proof line. Outputs stay in .pp/tmp/real-image-gpu/.
@@ -58,12 +66,13 @@ import os
 import sys
 import time
 import traceback
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from clients.qwen_image_client import QwenImageClient
 from comfy_assets.custom_nodes.colab_routers.qwen_image import EDIT_RESOLUTION
-from manager import colab_lib, netinfo, vm
+from manager import netinfo, vm
 from manager.contract import ImageTestResult, PresetDraft, PresetMachineDraft
 from scripts.gate.ui_shots import DESKTOP_WIDTH, _CdpClient, _HeadlessChrome
 from tests.real import say, seed_keyring_account
@@ -89,7 +98,7 @@ from tests.real.test_real_comfy_cpu import _decode_first_png_pixel, _make_solid_
 
 APPROVED_UNITS = 13.0
 MODEL, SERVED = "qwen-image-2.1-uc", "qwen-image-2.1"
-STEPS_MINUTES = 25  # what steps 3-8 should take; checked against the ceiling before step 3
+STEPS_MINUTES = 25  # what steps 3-7 should take; checked against the ceiling before step 3
 JOB_TIMEOUT_S = 15 * 60
 STEPS = 8  # enough for a real image; the auto value is 25
 
@@ -110,12 +119,22 @@ def _edit_canvas(width: int, height: int) -> tuple[int, int]:
     return round(math.sqrt(EDIT_RESOLUTION**2 * ratio) / 32) * 32, round(math.sqrt(EDIT_RESOLUTION**2 / ratio) / 32) * 32
 
 
-def _check_png(case: str, size: tuple[int, int], route: dict[str, Any] | None = None) -> None:
-    """t2i: the native 16:9 canvas (and the router's plan when known); edit: image 1's canvas; 4k: >= 3840 px, 1:1."""
+SizeCheck = Callable[[str, tuple[int, int]], None]
+
+
+def _check_route(case: str, route: dict[str, Any]) -> None:
+    """t2i: the router (real everywhere, the stand-ins' run included) plans the native 16:9 canvas."""
+    if case == "t2i":
+        planned = (route.get("width"), route.get("height"))
+        assert planned == T2I_16_9, f"t2i: the router planned {planned}, expected {T2I_16_9}"
+
+
+def check_size(case: str, size: tuple[int, int]) -> None:
+    """The image's own size, which only the real VAE and SeedVR2 produce (the stand-ins decode to a fixed
+    64x48 or 128x96): t2i the native 16:9 canvas; edit image 1's canvas; 4k >= 3840 px, 1:1."""
     w, h = size
     if case == "t2i":
-        planned = None if route is None else (route.get("width"), route.get("height"))
-        assert size == T2I_16_9 and planned in (None, T2I_16_9), f"t2i: {w}x{h}, planned {planned}"
+        assert size == T2I_16_9, f"t2i: {w}x{h}, expected {T2I_16_9}"
     elif case == "edit":
         assert size == _edit_canvas(*IMAGE_1), f"edit: {w}x{h}, expected image 1's canvas {_edit_canvas(*IMAGE_1)}"
     else:
@@ -128,7 +147,7 @@ def _gateway_refuses_without_key(session: PaidSession, lan_ip: str, gport: int) 
     session.log(f"gateway: 401 without a key on {lan_ip}")
 
 
-def _through_client(session: PaidSession, lan_ip: str, gport: int, key: str, out: Path) -> None:
+def _through_client(session: PaidSession, lan_ip: str, gport: int, key: str, out: Path, check: SizeCheck | None) -> None:
     client = QwenImageClient(f"http://{lan_ip}:{gport}/image/{SERVED}", api_key=key, timeout=120.0)
     refs = []
     for i, (w, h, rgb) in enumerate(((*IMAGE_1, (210, 60, 50)), (768, 768, (40, 170, 90)), (768, 1024, (50, 80, 210))), 1):
@@ -146,13 +165,16 @@ def _through_client(session: PaidSession, lan_ip: str, gport: int, key: str, out
         res = client.generate(prompt, out_dir=out / case, timeout=JOB_TIMEOUT_S, verbose=False, steps=STEPS, **params)
         assert len(res["files"]) == 1 and res["files"][0].endswith(".png"), f"client {case}: {res['files']}"
         size = _png_size(Path(res["files"][0]).read_bytes())
-        _check_png(case, size, res["route"])
+        _check_route(case, res["route"])
+        if check is not None:
+            check(case, size)
         session.log(f"client {case}: {size[0]}x{size[1]} PNG in {time.monotonic() - t0:.0f}s; route {json.dumps(res['route'], ensure_ascii=False)}")
 
 
-def _through_generate_endpoints(session: PaidSession, mport: int, mid: str, out: Path) -> None:
+def _through_generate_endpoints(session: PaidSession, mport: int, mid: str, out: Path, check: SizeCheck | None) -> None:
     base = f"/api/generate/{mid}/{MODEL}"
     page = page_headers(mport)
+    out.mkdir(parents=True, exist_ok=True)  # this step writes each result here; nothing else creates it
 
     def call(method: str, path: str, body: Any = None) -> tuple[int, Any]:
         st, raw = http_req("127.0.0.1", mport, method, path, headers=page, body=body, timeout=120.0)
@@ -186,14 +208,15 @@ def _through_generate_endpoints(session: PaidSession, mport: int, mid: str, out:
             assert st == 200 and job["media"]["kind"] == "image", f"生成 {case} media: HTTP {st}"
             (out / f"{case}.png").write_bytes(png)
             size = _png_size(png)
-            _check_png(case, size)
+            if check is not None:
+                check(case, size)
             session.log(f"生成 {case}: {size[0]}x{size[1]} PNG in {time.monotonic() - t0:.0f}s")
     finally:
         ws.close()
 
 
 def _page_shows_a_real_result(session: PaidSession, cdp: _CdpClient, mport: int, mid: str, shot: Path) -> None:
-    cdp.navigate_and_wait_ready(f"http://127.0.0.1:{mport}/#tab=generate", DESKTOP_WIDTH)
+    cdp.navigate_and_wait_ready(f"http://127.0.0.1:{mport}/?visit=page-result#tab=generate", DESKTOP_WIDTH)  # a URL of its own
     cdp.eval_js(  # this model's row (one of several when the machine holds more than one image/video model)
         f"[...document.querySelectorAll('#generate [data-slot=\"gen-models\"] .model-pick')].find((r) => r.querySelector('code').textContent === {json.dumps(SERVED)}).click()"
     )
@@ -212,6 +235,7 @@ def _page_shows_a_real_result(session: PaidSession, cdp: _CdpClient, mport: int,
         timeout=180.0, desc="the selected result shown",
     )
     assert shown["tag"] == "完成" and shown["src"].startswith(f"/api/generate/{mid}/{MODEL}/media?"), shown
+    shot.parent.mkdir(parents=True, exist_ok=True)
     cdp.screenshot(shot, DESKTOP_WIDTH)
     session.log(f"page: 完成 with a {shown['size'][0]}x{shown['size'][1]} image from the instance; screenshot {shot}")
 
@@ -233,56 +257,61 @@ def _native_interface(session: PaidSession, app: Any, cdp: _CdpClient, chrome: _
         session.log(f"native interface from {host}: loads, runs a job, refuses the manager page's origin")
 
 
-def _gateway_self_test(session: PaidSession, app: Any, mport: int, mid: str) -> None:
+def _gateway_self_test(session: PaidSession, mport: int) -> None:
     st, raw = http_req("127.0.0.1", mport, "POST", "/api/gateway/test", headers=page_headers(mport), body={"served_name": SERVED})
     assert st == 200, f"/api/gateway/test: HTTP {st} {raw[:300]!r}"
     res = ImageTestResult.model_validate_json(raw)
     assert (res.width, res.height) == (64, 48), res
+    session.log(f"gateway self-test: 64x48 in {res.elapsed_s}s")
+
+
+def no_self_test_files_on_vm(session: PaidSession, app: Any, mid: str) -> None:
+    """The self-test's file is gone from the VM's output folder (read over SSH: a real machine only)."""
     rec = app.deploy.get_record(mid)
     out_dir = vm.comfy_output_dir(rec.deployment_id, MODEL)
     leftovers = app.ssh.run(app.deploy.ssh_target_for(rec), f"ls -1 {out_dir} 2>/dev/null | grep '^consolesmoke_' || true", timeout=15.0).strip()
     assert leftovers == "", f"consolesmoke_ files left on the VM: {leftovers}"
-    session.log(f"gateway self-test: 64x48 in {res.elapsed_s}s, nothing left on the VM")
+    session.log("gateway self-test: nothing left on the VM")
 
 
-def _set_idle_limit_one_minute(app: Any, mid: str) -> Any:
-    """The VM agent's own idle limit, 1 minute: with no manager left, the VM must release itself."""
-    target = app.deploy.ssh_target_for(app.deploy.get_record(mid))
-    app.ssh.run(target, "printf '1\\n' > /content/colab-agent/idle-minutes.tmp && mv -f /content/colab-agent/idle-minutes.tmp /content/colab-agent/idle-minutes", timeout=15.0)
-    return target
+def image_steps(
+    session: PaidSession, app: Any, mport: int, gport: int, key: str, lan_ip: str, mid: str, run_dir: Path,
+    *, check: SizeCheck | None,
+) -> None:
+    """Every image check after the deployment, in order; the paid image and combined runs call it on the
+    real machine, test_real_paid_steps_cpu calls it at zero cost against the local CPU ComfyUI with the
+    stand-ins. `check` is each image's own size (check_size), which only the real weights produce: the
+    zero-unit run passes None. What needs the VM itself is not here (no_self_test_files_on_vm, the idle
+    release), nor what needs the account (report_machine's figures)."""
+    _gateway_refuses_without_key(session, lan_ip, gport)
+    _through_client(session, lan_ip, gport, key, run_dir / "image-client", check)
+    _through_generate_endpoints(session, mport, mid, run_dir / "image-page", check)
+    chrome = _HeadlessChrome(run_dir / "chrome")
+    with chrome as cdp:
+        _page_shows_a_real_result(session, cdp, mport, mid, run_dir / "page-result.png")
+        _native_interface(session, app, cdp, chrome, mport, gport, key)
+    _gateway_self_test(session, mport)
 
 
-def _wait_for_self_release(session: PaidSession) -> None:
-    deadline = time.monotonic() + 210.0
-    while colab_lib.list_assignments(session.cred):
-        assert time.monotonic() < deadline, "the VM did not release itself within 210 s of a 1-minute idle limit"
-        time.sleep(10.0)  # polling the account until the assignment is gone
-    session.log("offline idle release: the VM released itself")
+def after_deploy(session: PaidSession, app: Any, srv: Any, mid: str, run_dir: Path, *, check: SizeCheck | None) -> None:
+    """Everything this run does once its machine is running (steps 2-7); test_real_paid_steps_cpu calls it at
+    no cost with scripted SSH and account answers and check=None (the stand-ins cannot give the sizes)."""
+    report_machine(session, app, mid)
+    session.require_room(STEPS_MINUTES, "the generation and page steps")
+    lan_ip = netinfo.detect_lan_ip() or "127.0.0.1"
+    image_steps(session, app, srv.bound_port, app.gateway.bound_port, app.key_store.current_key(), lan_ip, mid, run_dir, check=check)
+    no_self_test_files_on_vm(session, app, mid)
 
 
 def _run(session: PaidSession, cfg: Any, email: str, run_dir: Path, gpu: str) -> None:
     app, srv = start_manager(cfg)
     session.attach(app)  # on any exit its machines are stopped through the manager's own stop path
     try:
-        mport, gport, key = srv.bound_port, app.gateway.bound_port, app.key_store.current_key()
-        lan_ip = netinfo.detect_lan_ip() or "127.0.0.1"
         draft = PresetDraft(name="RT-b 生图", idle_minutes=IDLE_MINUTES, machines=[PresetMachineDraft(account=email, gpu=gpu, models=[MODEL])])
-        mid = deploy_and_wait(session, app, mport, draft)
-        report_machine(session, app, mid)
-        _gateway_refuses_without_key(session, lan_ip, gport)
-        session.require_room(STEPS_MINUTES, "the generation, page, and release steps")
-        _through_client(session, lan_ip, gport, key, run_dir / "client")
-        _through_generate_endpoints(session, mport, mid, run_dir / "page")
-        chrome = _HeadlessChrome(run_dir / "chrome")
-        with chrome as cdp:
-            _page_shows_a_real_result(session, cdp, mport, mid, run_dir / "page-result.png")
-            _native_interface(session, app, cdp, chrome, mport, gport, key)
-        _gateway_self_test(session, app, mport, mid)
-        target = _set_idle_limit_one_minute(app, mid)
+        mid = deploy_and_wait(session, app, srv.bound_port, draft)
+        after_deploy(session, app, srv, mid, run_dir, check=check_size)
     finally:
         stop_manager(app, srv)
-    app.ssh.stop_master(target)
-    _wait_for_self_release(session)
 
 
 def main() -> int:

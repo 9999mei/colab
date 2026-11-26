@@ -46,12 +46,27 @@ class ActiveMachineInfo:
     served_names: frozenset[str]
 
 
+class VllmVramShort(ValueError):
+    """The language models of a machine need more than the card leaves them under GPU_UTIL_CEILING after
+    the machine's other models; the text is the page's reason for it."""
+
+    def __init__(self, need_gib: float, give_gib: float, others_gib: float, gpu_vram_gib: float) -> None:
+        super().__init__(
+            f"语言模型显存需要 {need_gib:g} GB，这张 {gpu_vram_gib:g} GB 的卡按 {GPU_UTIL_CEILING:.0%} 上限"
+            f"减去同机其他模型的 {others_gib:g} GB 后只能给它们 {give_gib:.1f} GB"
+        )
+        self.need_gib = need_gib
+        self.give_gib = give_gib
+
+
 def vram_shares(entries: Sequence[ModelEntry], gpu_vram_gib: float) -> dict[str, float]:
     """Compute per-instance VRAM fractions.
 
     Rule: base_i = vram_i / gpu_vram; remaining spare = 0.92 - sum(vram_i) / gpu_vram
     is distributed strictly to vLLM instances proportionally to their vram_gib;
-    non-vLLM instances keep only their own base share.
+    non-vLLM instances keep only their own base share. A machine whose vLLM instances would get less
+    than their own vram_gib that way is refused (VllmVramShort); without a vLLM instance only the whole
+    card bounds it (ComfyUI takes no share).
     """
     if gpu_vram_gib <= 0:
         raise ValueError(f"gpu_vram_gib must be positive, got {gpu_vram_gib}")
@@ -65,15 +80,10 @@ def vram_shares(entries: Sequence[ModelEntry], gpu_vram_gib: float) -> dict[str,
 
     vllm_entries = [e for e in entries if e.engine == EngineName.vllm]
     vllm_vram = sum(e.vram_gib for e in vllm_entries)
-    non_vllm_ratio = sum(
-        e.vram_gib / gpu_vram_gib for e in entries if e.engine != EngineName.vllm
-    )
-    vllm_budget = GPU_UTIL_CEILING - non_vllm_ratio
-    if vllm_entries and vllm_budget <= 0:
-        raise ValueError(
-            f"non-vLLM instances occupy {non_vllm_ratio:.4f} >= {GPU_UTIL_CEILING}, "
-            "leaving no VRAM budget for vLLM instances"
-        )
+    non_vllm_vram = sum(e.vram_gib for e in entries if e.engine != EngineName.vllm)
+    vllm_budget = GPU_UTIL_CEILING - non_vllm_vram / gpu_vram_gib
+    if vllm_entries and vllm_budget * gpu_vram_gib < vllm_vram:
+        raise VllmVramShort(vllm_vram, max(0.0, vllm_budget * gpu_vram_gib), non_vllm_vram, gpu_vram_gib)
 
     shares: dict[str, float] = {}
     for entry in entries:
@@ -288,6 +298,8 @@ def fit(
                 elif known_entries:
                     try:
                         vram_shares(known_entries, gpu_spec.vram_gib)
+                    except VllmVramShort as exc:
+                        m_reasons.append(FitReason(code=FitReasonCode.vram_over, message=f"{label} {exc}"))
                     except ValueError as exc:
                         m_reasons.append(
                             FitReason(

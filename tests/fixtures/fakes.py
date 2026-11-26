@@ -6,11 +6,13 @@ import http.server
 import socket
 import socketserver
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from manager.colab_lib import CcuSnapshot
 from manager.config import Config
 
 
@@ -173,3 +175,57 @@ def start_silent_unix_server(sock_path: Path) -> SilentUnixServer:
         do_POST = do_GET
 
     return SilentUnixServer(server=start_unix_http_server(sock_path, _Silent), release=release)
+
+
+class FakeColabAccount:
+    """A Colab account standing in for colab_lib (ccu_info, list_assignments, unassign): balances in the order
+    they are read (the last one repeats), the live assignments, and timings. Used by the paid-session unit
+    tests and by the zero-unit run of the paid tests' steps (tests/real/test_real_paid_steps_cpu)."""
+
+    def __init__(self, balances: list[float], *, rate: float = 6.0, assigned: bool = True) -> None:
+        self.balances = list(balances)
+        self.rate = rate
+        self.rates: list[float] = []  # when set: the rates read from the second read on (the last repeats)
+        self.count: int | None = None  # when set: the assignments count read from the second read on
+        self.assigned = assigned
+        self.live: list[Any] = []
+        self.reads = 0
+        self.read_delay = 0.0  # from the second read on (the first is the run's start)
+        self.read_error: Exception | None = None  # from the second read on
+        self.list_error: Exception | None = None  # from the second listing on
+        self.unassign_works = True
+        self.unassigned: list[str] = []
+        self.list_times: list[float] = []
+        self.late: tuple[float, Any] | None = None  # (from when, assignment): appears then, stays until unassigned
+        self.hold: threading.Event | None = None  # reads after the first wait for this (up to 1 s)
+        self.reading = threading.Event()  # set when a held read begins
+
+    def ccu_info(self, _cred: Path) -> CcuSnapshot:
+        self.reads += 1
+        if self.reads > 1:
+            if self.hold is not None:
+                self.reading.set()
+                self.hold.wait(1.0)
+            time.sleep(self.read_delay)
+            if self.read_error is not None:
+                raise self.read_error
+        balance = self.balances.pop(0) if len(self.balances) > 1 else self.balances[0]
+        rate = 0.0
+        if self.reads > 1 and self.assigned:
+            rate = (self.rates.pop(0) if len(self.rates) > 1 else self.rates[0]) if self.rates else self.rate
+        count = self.count if self.count is not None and self.reads > 1 else (1 if rate else 0)
+        return CcuSnapshot(balance, rate, count, ("G4",), ())
+
+    def list_assignments(self, _cred: Path) -> list[Any]:
+        self.list_times.append(time.monotonic())
+        if self.list_error is not None and len(self.list_times) > 1:
+            raise self.list_error
+        if self.late is not None and time.monotonic() >= self.late[0]:
+            self.live.append(self.late[1])
+            self.late = None
+        return list(self.live)
+
+    def unassign(self, _cred: Path, endpoint: str) -> None:
+        self.unassigned.append(endpoint)
+        if self.unassign_works:
+            self.live = [a for a in self.live if a.endpoint != endpoint]

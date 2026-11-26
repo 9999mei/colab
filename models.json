@@ -196,7 +196,7 @@
       "kind": "image",
       "engine": "comfyui",
       "served_name": "qwen-image-2.1",
-      "vram_gib": 60,
+      "vram_gib": 20,
       "disk_gib": 66,
       "deploy_deadline_minutes": 60,
       "note": "多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大",

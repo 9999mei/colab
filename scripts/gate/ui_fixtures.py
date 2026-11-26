@@ -133,7 +133,7 @@ def _sample_catalog(error: CatalogErrorView | None = None, *, in_use: bool = Tru
         ("qwen3.8-27b-uc-1m", "Qwen3.8-27B 无审查版", ModelKind.llm, EngineName.vllm, "qwen3.8-27b", 65, 31, "1M 上下文"),
         ("qwen3.8-27b-official-1m", "Qwen3.8-27B 官方版", ModelKind.llm, EngineName.vllm, "qwen3.8-27b-official", 65, 31, "1M 上下文"),
         ("qwen3-8b-fp8", "Qwen3-8B FP8", ModelKind.llm, EngineName.vllm, "qwen3-8b", 18, 10, "官方 FP8 小模型"),
-        ("qwen-image-2.1-uc", "Qwen-Image 2.1 无审查完整版", ModelKind.image, EngineName.comfyui, "qwen-image-2.1", 60, 66,
+        ("qwen-image-2.1-uc", "Qwen-Image 2.1 无审查完整版", ModelKind.image, EngineName.comfyui, "qwen-image-2.1", 20, 66,
          "多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大"),
         ("minimax-h3", "MiniMax H3 视频", ModelKind.video, EngineName.comfyui, "minimax-h3", 80, 75,
          "T2V / I2V / 首尾帧 / 参考生视频 · 带 2× 潜空间放大与音轨"),
@@ -937,7 +937,7 @@ def build_all_fixtures() -> dict[str, StateView]:
             machines=[
                 MachineFitView(
                     ok=True,
-                    vram=VramFitView(need=60, have=96),
+                    vram=VramFitView(need=20, have=96),
                     disk=DiskFitView(need=74, have=235, estimated=True),
                     reasons=[],
                 )

@@ -5,7 +5,11 @@ Before a paid run, the zero-unit tests for the same paths must pass, and a Colab
 in with the colab CLI (the run takes the account from the CLI's keyring, `seed_keyring_account`):
 
     TMPDIR="$PWD/.pp/tmp/rt-tmp" PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 -m unittest -v \\
-        tests.real.test_real_image_cpu tests.real.test_real_native_ui_cpu tests.real.test_real_video_cpu
+        tests.real.test_real_paid_steps_cpu tests.real.test_real_image_cpu tests.real.test_real_native_ui_cpu \\
+        tests.real.test_real_video_cpu
+
+test_real_paid_steps_cpu runs this test's own post-deployment step functions at no cost, against a local
+CPU ComfyUI whose heavy model nodes are stand-ins; a mistake in a step function fails there first.
 
 Run (spends compute units; hard ceiling 20, the approved budget):
 
@@ -32,6 +36,10 @@ What it does, in order (the manager started as production starts it, its gateway
      the MP4. The MP4 is checked: a valid ISO BMFF file, a 672x384 video track 124 frames long at 24 fps
      (within half a frame), and an audio track.
   4. Stopped through the manager (the page's stop): the machine ends and the account has no assignment.
+Steps 2-4 are after_deploy, which the zero-unit run (test_real_paid_steps_cpu) executes whole at no cost:
+the local CPU ComfyUI with stand-ins as the instance, scripted SSH answers for the VM, and a stand-in
+account. Only this run shows what those cannot: the video track's own size and length (check_video: the
+real model and video VAE), the real account emptied, the machine's real figures and rate.
 On every exit (tests/real/paid.py, PaidSession): the run's machine is stopped through the manager, its
 `colab new` must have ended, and the account is emptied and must stay empty for a settle window (300 s,
 long enough for an assignment the server completes late) before the proof line. Outputs stay in .pp/tmp/real-video-gpu/.
@@ -54,11 +62,12 @@ import struct
 import sys
 import time
 import traceback
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from clients.h3_client import H3Client
-from manager import colab_lib, netinfo
+from manager import netinfo
 from manager.apitest import _iter_mp4_boxes, _parse_mp4_dimensions
 from manager.contract import MachinePhase, PresetDraft, PresetMachineDraft, StateView
 from tests.real import say, seed_keyring_account
@@ -72,6 +81,7 @@ from tests.real.paid import (
     fresh_run_dir,
     http_req,
     mask_account,
+    no_assignment_left,
     page_headers,
     report_machine,
     run_config,
@@ -85,6 +95,7 @@ STEPS_MINUTES = 20  # what steps 2-4 should take (first generation loads every w
 JOB_TIMEOUT_S = 30 * 60
 SMALLEST = {"mode": "t2v", "seconds": 5.0, "megapixels": 0.25, "upscale": 1.0, "aspect_ratio": "16:9", "seed": 42}
 EXPECTED_SIZE, EXPECTED_FRAMES, FPS = (672, 384), 124, 24
+STOP_DEADLINE_S = 300.0  # from the stop to the machine ended and the account empty
 
 
 def _duration(data: bytes, start: int) -> float:
@@ -122,7 +133,19 @@ def _gateway_refuses_without_key(session: PaidSession, lan_ip: str, gport: int) 
     session.log(f"gateway: 401 without a key on {lan_ip}")
 
 
-def _generate_smallest(session: PaidSession, lan_ip: str, gport: int, key: str, out: Path) -> None:
+VideoCheck = Callable[[dict[str, Any]], None]
+
+
+def check_video(facts: dict[str, Any]) -> None:
+    """The video track's own size and length, which only the real diffusion model and video VAE produce
+    (the stand-ins decode 4 frames of 64x48): 672x384, 124 frames at 24 fps within half a frame."""
+    assert facts["size"] == EXPECTED_SIZE, f"video track {facts['size']}, expected {EXPECTED_SIZE}"
+    assert abs(facts["tracks"]["vide"] - EXPECTED_FRAMES / FPS) <= 0.5 / FPS, (
+        f"video track {facts['tracks']['vide']:.3f} s, expected {EXPECTED_FRAMES} frames at {FPS} fps"
+    )
+
+
+def _generate_smallest(session: PaidSession, lan_ip: str, gport: int, key: str, out: Path, check: VideoCheck | None) -> None:
     client = H3Client(f"http://{lan_ip}:{gport}/video/{SERVED}", api_key=key, timeout=120.0)
     t0 = time.monotonic()
     res = client.generate("一只橘猫在窗台上伸懒腰，午后阳光", out_dir=out, timeout=JOB_TIMEOUT_S, verbose=False, **SMALLEST)
@@ -132,45 +155,58 @@ def _generate_smallest(session: PaidSession, lan_ip: str, gport: int, key: str, 
         "t2v", *EXPECTED_SIZE, EXPECTED_FRAMES, None
     ), f"the router planned {route}"
     facts = _mp4_facts(Path(res["files"][0]).read_bytes())
-    assert facts["size"] == EXPECTED_SIZE, f"video track {facts['size']}, expected {EXPECTED_SIZE}"
     assert sorted(facts["tracks"]) == ["soun", "vide"], f"tracks {facts['tracks']}, expected one video and one audio track"
-    assert abs(facts["tracks"]["vide"] - EXPECTED_FRAMES / FPS) <= 0.5 / FPS, (
-        f"video track {facts['tracks']['vide']:.3f} s, expected {EXPECTED_FRAMES} frames at {FPS} fps"
-    )
+    if check is not None:
+        check(facts)
     session.log(
         f"video: {facts['size'][0]}x{facts['size'][1]}, tracks {facts['tracks']}, "
         f"{Path(res['files'][0]).stat().st_size} B in {time.monotonic() - t0:.0f}s; route {json.dumps(route, ensure_ascii=False)}"
     )
 
 
-def _stop_through_manager(session: PaidSession, mport: int, mid: str) -> None:
+def video_steps(session: PaidSession, gport: int, key: str, lan_ip: str, run_dir: Path, *, check: VideoCheck | None) -> None:
+    """Every video check after the deployment, in order; the paid video and combined runs call it on the
+    real machine, test_real_paid_steps_cpu at zero cost against the local CPU ComfyUI with the stand-ins.
+    `check` is the video track's own size and length (check_video), which only the real weights produce:
+    the zero-unit run passes None."""
+    _gateway_refuses_without_key(session, lan_ip, gport)
+    _generate_smallest(session, lan_ip, gport, key, run_dir / "video-client", check)
+
+
+def _stop_through_manager(session: PaidSession, mport: int, mid: str, deadline: float, *, poll_s: float = 5.0) -> None:
+    """The page's stop, until the manager reports the machine ended, by `deadline` (time.monotonic)."""
     st, raw = http_req("127.0.0.1", mport, "POST", f"/api/machines/{mid}/stop", headers=page_headers(mport), body={})
     assert st in (200, 202), f"stop: HTTP {st} {raw[:300]!r}"
-    deadline = time.monotonic() + 300.0
     while True:
         _, raw_s = http_req("127.0.0.1", mport, "GET", "/api/state", headers=page_headers(mport))
         m = next(x for x in StateView.model_validate_json(raw_s).machines if x.id == mid)
-        if m.phase == MachinePhase.ended and not colab_lib.list_assignments(session.cred):
-            session.log(f"stopped through the manager: ended ({m.ended.reason if m.ended else '-'}), no assignment left")
+        if m.phase == MachinePhase.ended:
+            session.log(f"stopped through the manager: ended ({m.ended.reason if m.ended else '-'})")
             return
         assert m.phase != MachinePhase.release_failed, f"release failed: {m.release_error}"
-        assert time.monotonic() < deadline, f"not released 300 s after stop: {m.phase.value}"
-        time.sleep(5.0)  # polling the manager until the release completes
+        assert time.monotonic() < deadline, f"not released by the stop's deadline: {m.phase.value}"
+        time.sleep(poll_s)  # polling the manager until the release completes
+
+
+def after_deploy(session: PaidSession, app: Any, srv: Any, mid: str, run_dir: Path, *, check: VideoCheck | None) -> None:
+    """Everything this run does once its machine is running (steps 2-4); test_real_paid_steps_cpu calls it at
+    no cost with scripted SSH and account answers and check=None (the stand-ins cannot give the video's size)."""
+    report_machine(session, app, mid)
+    session.require_room(STEPS_MINUTES, "the generation and stop steps")
+    lan_ip = netinfo.detect_lan_ip() or "127.0.0.1"
+    video_steps(session, app.gateway.bound_port, app.key_store.current_key(), lan_ip, run_dir, check=check)
+    deadline = time.monotonic() + STOP_DEADLINE_S  # one deadline from the stop: ended, and nothing left on the account
+    _stop_through_manager(session, srv.bound_port, mid, deadline)
+    no_assignment_left(session, deadline)
 
 
 def _run(session: PaidSession, cfg: Any, email: str, run_dir: Path, gpu: str) -> None:
     app, srv = start_manager(cfg)
     session.attach(app)  # on any exit its machines are stopped through the manager's own stop path
     try:
-        mport, gport, key = srv.bound_port, app.gateway.bound_port, app.key_store.current_key()
-        lan_ip = netinfo.detect_lan_ip() or "127.0.0.1"
         draft = PresetDraft(name="RT-c 视频", idle_minutes=IDLE_MINUTES, machines=[PresetMachineDraft(account=email, gpu=gpu, models=[MODEL])])
-        mid = deploy_and_wait(session, app, mport, draft)
-        report_machine(session, app, mid)
-        _gateway_refuses_without_key(session, lan_ip, gport)
-        session.require_room(STEPS_MINUTES, "the generation and stop steps")
-        _generate_smallest(session, lan_ip, gport, key, run_dir / "client")
-        _stop_through_manager(session, mport, mid)
+        mid = deploy_and_wait(session, app, srv.bound_port, draft)
+        after_deploy(session, app, srv, mid, run_dir, check=check_video)
     finally:
         stop_manager(app, srv)
 

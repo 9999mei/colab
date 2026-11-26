@@ -54,7 +54,10 @@ def check_native_interface(
     diagnostics: Callable[[], str] = lambda: "",
 ) -> None:
     """prompt_ids: every prompt the instance knows (queued, running, done), asked without the browser."""
-    cdp.navigate_and_wait_ready(f"http://{host}:{page_port}/#tab=generate", DESKTOP_WIDTH)
+    # A URL of its own: a tab already on the page's URL does not load it again for a new #fragment, so no
+    # load event comes and navigate_and_wait_ready fails with TimeoutError after its 10 s wait (wait_event)
+    # (the paid run's page step opens the same page first, in the same tab).
+    cdp.navigate_and_wait_ready(f"http://{host}:{page_port}/?visit=native-ui#tab=generate", DESKTOP_WIDTH)
     expected = f"http://{host}:{listener_port}/"
     link = cdp.wait_until(f"(document.querySelector({json.dumps(LINK)}) || {{}}).href", desc=f"[{host}] 打开 ComfyUI link")
     if link != expected:

@@ -12,39 +12,49 @@ Run: PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 -m unittest -v tests.real.test_r
 
 from __future__ import annotations
 
-import hashlib
 import json
-import shutil
 import struct
-import subprocess
 import threading
 import unittest
 from pathlib import Path
 from typing import Any
 
-from agent.engines.comfy_assets import sync_custom_nodes
-from agent.plan import InstancePlan
 from comfy_assets.custom_nodes.colab_routers.qwen_image import NATIVE_PIXELS
-from manager import vm
 from manager.catalog import load_catalog
-from manager.colab_lib import CcuSnapshot
-from manager.contract import AuthStatus, InstanceState, MachinePhase, PresetDraft, PresetMachineDraft
 from manager.server import ManagerServer
 from scripts.gate import comfy_cpu
-from tests.real import PROJECT_ROOT, build_real_app, isolated_real_dir, make_isolated_config, say
+from tests.real import PROJECT_ROOT, build_real_app, isolated_real_dir, make_isolated_config, persist_running_machine, say
 from tests.real.generate_jobs import submit_job, wait_job
 from tests.real.test_real_comfy_cpu import _SimpleWsClient, _UnixToTcpBridge, _http_call, _make_solid_rgb_png, _multipart_png
-from tests.real.test_real_video_cpu import _calls_by_node, _read_fake_calls, _start_comfy_cpu, _stop_proc, _unpack_bundle_extra
+from tests.real.test_real_video_cpu import (
+    StandInInstance,
+    _calls_by_node,
+    _read_fake_calls,
+    _stop_proc,
+    start_stand_in_instance,
+)
 
 ENTRY_ID = "qwen-image-2.1-uc"
 STAND_INS = PROJECT_ROOT / "tests" / "real" / "fake_qwen_image_stand_ins"
-WORKFLOW = PROJECT_ROOT / "comfy_assets" / "workflows" / "qwen_image_auto_api.json"
 
 
 def _png_size(raw: bytes) -> tuple[int, int]:
     assert raw.startswith(b"\x89PNG\r\n\x1a\n"), raw[:16]
     width, height = struct.unpack(">II", raw[16:24])
     return width, height
+
+
+def start_stand_in_image_instance(work: Path) -> StandInInstance:
+    """qwen-image-2.1-uc with its stand-ins (fake_qwen_image_stand_ins), which must report that they loaded
+    and replaced every node they list."""
+    entry = load_catalog(PROJECT_ROOT / "models.json", PROJECT_ROOT).models[ENTRY_ID].to_plan_entry()
+    inst = start_stand_in_instance(work, ENTRY_ID, entry, deployment_id="dep-img", stand_ins=STAND_INS,
+                                   log_env="QWEN_IMAGE_FAKE_LOG")
+    loaded = _read_fake_calls(inst.fake_log)
+    if loaded[:1] != [{"node": "__loaded__", "inputs": {"missing": []}}]:
+        _stop_proc(inst.proc)
+        raise AssertionError(f"the image stand-ins did not load: {loaded[:1]}\n{inst.log_path.read_text()[-3000:]}")
+    return inst
 
 
 class _Frames:
@@ -80,39 +90,16 @@ class TestRealImageCpu(unittest.TestCase):
 
     def test_image_graph_on_cpu_comfyui_through_generate_endpoints(self) -> None:
         with isolated_real_dir("image-cpu") as work:
-            entry = load_catalog(PROJECT_ROOT / "models.json", PROJECT_ROOT).models[ENTRY_ID].to_plan_entry()
-            base_dir, models_dir, bundle = work / "base", work / "models", work / "bundle"
-            io_dir = work / "io"
-            fake_log = work / "stand_ins.jsonl"
-
-            # The instance gets exactly what a deployment bundles: colab_routers (+ test-only stand-ins).
-            extra = vm.collect_comfy_bundle_files(PROJECT_ROOT, {"instances": [{"entry_id": ENTRY_ID, "engine": "comfyui", "entry": entry}]})
-            _unpack_bundle_extra(bundle, extra)
-            inst_plan = InstancePlan(index=0, port=0, entry_id=ENTRY_ID, served_name=entry["served_name"], kind="image",
-                                     engine="comfyui", vram_share=0.6, deployment_id="dep-img", entry=entry)
-            sync_custom_nodes([inst_plan], bundle, base_dir, lambda _m: None)
-            shutil.copytree(STAND_INS, base_dir / "custom_nodes" / "fake_qwen_image_stand_ins")
-            # Empty files under every declared target, so ComfyUI's own loader-name validation passes.
-            for row in entry["engine_args"]["files"] + entry["engine_args"].get("convert", []):
-                path = models_dir / row["target"]
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"")
-
-            comfy_proc: subprocess.Popen[Any] | None = None
+            stand_in: StandInInstance | None = None
             bridge: _UnixToTcpBridge | None = None
             srv: ManagerServer | None = None
             ws: _SimpleWsClient | None = None
             try:
-                comfy_proc, comfy_port = _start_comfy_cpu(
-                    base_dir=base_dir, models_dir=models_dir, user_dir=io_dir / "user", input_dir=io_dir / "input",
-                    output_dir=io_dir / "output", temp_dir=io_dir / "temp", log_path=work / "comfy.log",
-                    env_extra={"QWEN_IMAGE_FAKE_LOG": str(fake_log)},
-                )
-                loaded = _read_fake_calls(fake_log)
-                self.assertEqual(loaded[:1], [{"node": "__loaded__", "inputs": {"missing": []}}], (work / "comfy.log").read_text()[-3000:])
+                stand_in = start_stand_in_image_instance(work)
+                comfy_port, fake_log = stand_in.port, stand_in.fake_log
                 bridge = _UnixToTcpBridge(work / "c.sock", comfy_port)
                 app, srv = build_real_app(make_isolated_config(work / "mgr"), spawn_workers=False)
-                mid = self._running_image_machine(app, work / "c.sock")
+                mid = persist_running_machine(app, "image-cpu@example.test", {ENTRY_ID: work / "c.sock"})
                 srv.start()
                 port = srv.bound_port
                 base = f"/api/generate/{mid}/{ENTRY_ID}"
@@ -149,7 +136,7 @@ class TestRealImageCpu(unittest.TestCase):
                     body = {"client_id": "rt-d-tab", "params": {**defaults, **params}}
                     prompt_id = submit_job(call, base, body, case, timeout_s=600, poll_s=0.2, log=say)
                     job = wait_job(call, base, prompt_id, case, timeout_s=600, poll_s=0.2, log=say)
-                    self.assertEqual(job["status"], "completed", f"{case}: {job['error']}\n{(work / 'comfy.log').read_text()[-3000:]}")
+                    self.assertEqual(job["status"], "completed", f"{case}: {job['error']}\n{stand_in.log_path.read_text()[-3000:]}")
                     return job, _read_fake_calls(fake_log), frames.executed_nodes(prompt_id)
 
                 # 1. Text-to-image, prompt enhancer on (the node's default): the t2i enhancer runs.
@@ -199,27 +186,7 @@ class TestRealImageCpu(unittest.TestCase):
                     srv.stop()
                 if bridge is not None:
                     bridge.close()
-                _stop_proc(comfy_proc)
-
-    def _running_image_machine(self, app: Any, sock: Path) -> str:
-        """A machine as a finished deployment leaves it: forwardable, with the bundled workflow's hash."""
-        app.catalog_store.reload()
-        app.accounts._store.update(lambda d: d.setdefault("accounts", {}).__setitem__("image-cpu@example.test", {"threshold": 0.0, "action": "remind"}))
-        app.accounts.record_facts("image-cpu@example.test", auth=AuthStatus.ok, assignments=[],
-                                  ccu=CcuSnapshot(100.0, 0.0, 0, frozenset({"G4"}), frozenset()))
-        pid = app.presets.create(PresetDraft(name="CPU 生图", idle_minutes=30, machines=[
-            PresetMachineDraft(account="image-cpu@example.test", gpu="G4", models=[ENTRY_ID])]))
-        mid = app.deploy.start_preset(pid)[0]
-        with app.deploy._lock:
-            rec = app.deploy._machines[mid]
-            rec.phase = MachinePhase.running
-            rec.workflow_sha256 = {WORKFLOW.name: hashlib.sha256(WORKFLOW.read_bytes()).hexdigest()}
-            rec.instances[0].state = InstanceState.ready
-            rec.instances[0].forward_ready = True
-            rec.instances[0].sock_path = str(sock)
-            app.deploy._persist_locked()
-            app.deploy._republish_routes()
-        return mid
+                _stop_proc(stand_in.proc if stand_in is not None else None)
 
     def _media_size(self, call: Any, job: dict[str, Any]) -> tuple[int, int]:
         self.assertEqual(job["media"]["kind"], "image")

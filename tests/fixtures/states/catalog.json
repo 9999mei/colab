@@ -161,7 +161,7 @@
         "engine": "comfyui",
         "served_name": "qwen-image-2.1",
         "route_prefix": "/image",
-        "vram_gib": 60.0,
+        "vram_gib": 20.0,
         "disk_gib": 66.0,
         "note": "多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大",
         "usage": {

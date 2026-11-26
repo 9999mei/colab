@@ -69,6 +69,38 @@ def _wait_for(predicate: Any, what: str, timeout: float = 15.0) -> None:
         threading.Event().wait(0.02)
 
 
+def _start(env: ShellEnv, **kw: Any) -> subprocess.Popen[str]:
+    """One start, in a session of its own so that _end can find everything it began."""
+    return subprocess.Popen([BASH, str(QWEN_SH)], env=env.env(), stdout=subprocess.PIPE, text=True, start_new_session=True, **kw)
+
+
+def _end(proc: subprocess.Popen[str]) -> None:
+    """Ends everything the start began, then reaps it; called on every exit. The install runs as a process
+    group of its own (scripts/prereqs.sh, set -m), so ending the start's group would miss it; every process
+    of the start's session is ended instead. A stand-in that waits for its release file loops for ever once
+    the temp directory holding the file is gone, so none may outlive the test (four did, for 17 to 19
+    hours, after failed runs)."""
+    for pid in _session_members(proc.pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if proc.returncode is None:
+        proc.communicate()
+
+
+def _session_members(sid: int) -> list[int]:
+    listed = subprocess.run(["/bin/ps", "-axo", "pid="], capture_output=True, text=True, check=True).stdout.split()
+    members = []
+    for raw in listed:
+        try:
+            if os.getsid(int(raw)) == sid:
+                members.append(int(raw))
+        except (ProcessLookupError, PermissionError):
+            continue  # gone meanwhile, or another user's
+    return members
+
+
 def _process_running(pid: int) -> bool:
     """True while `pid` exists and is not a zombie (ps reports Z for an unreaped child)."""
     out = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
@@ -267,17 +299,21 @@ class TestQwenSh(unittest.TestCase):
                 procs: list[subprocess.Popen[str]] = []
                 with (env.root / "a.err").open("w") as err_a, (env.root / "b.err").open("w") as err_b:
                     try:
-                        proc_a = subprocess.Popen([BASH, str(QWEN_SH)], env=env.env(), stdout=subprocess.PIPE, stderr=err_a, text=True)
+                        proc_a = _start(env, stderr=err_a)
                         procs.append(proc_a)
                         _wait_for(lambda: "uv tool install google-colab-cli" in env.calls(), "first install to start")
                         # The lock exists only as a symlink naming its owner, so it can always be checked.
                         self.assertEqual(os.readlink(lock).split(".")[0], str(proc_a.pid))
-                        proc_b = subprocess.Popen([BASH, str(QWEN_SH)], env=env.env(), stdout=subprocess.PIPE, stderr=err_b, text=True)
+                        proc_b = _start(env, stderr=err_b)
                         procs.append(proc_b)
                         _wait_for(lambda: "等待其完成" in (env.root / "b.err").read_text(encoding="utf-8"), "second start to wait")
                     finally:
-                        release.touch()  # never leave a stand-in waiting, even when an assertion failed
-                        outs = [p.communicate(timeout=30)[0] for p in procs]
+                        release.touch()  # the installs finish once they see it
+                        try:
+                            outs = [p.communicate(timeout=30)[0] for p in procs]
+                        finally:
+                            for p in procs:
+                                _end(p)
                 out_a, out_b = outs
                 self.assertEqual(proc_a.returncode, 0, (env.root / "a.err").read_text(encoding="utf-8"))
                 self.assertEqual(proc_b.returncode, 0, (env.root / "b.err").read_text(encoding="utf-8"))
@@ -318,22 +354,21 @@ class TestQwenSh(unittest.TestCase):
                 env = ShellEnv(Path(td))
                 release, uv_pid = self._blocked_install_env(env, "http://127.0.0.1:9")
                 lock = env.home / ".cache" / "colab-manager" / ".start.lock"
-                proc = subprocess.Popen([BASH, str(QWEN_SH)], env=env.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                proc = _start(env, stderr=subprocess.PIPE)
                 try:
                     _wait_for(lambda: uv_pid.is_file() and uv_pid.read_text().strip(), "install to start")
                     self.assertTrue(lock.is_symlink())
                     proc.send_signal(sig)
                     proc.communicate(timeout=15)
+                    # Read before the start's group is ended below, which would end the install either way.
+                    installer_running = _process_running(int(uv_pid.read_text().strip()))
                 finally:
                     release.touch()
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.communicate()
+                    _end(proc)
                 self.assertEqual(proc.returncode, code)
                 self.assertFalse(lock.is_symlink())
                 # The start released its lock and exited only after its install had stopped.
-                installer = int(uv_pid.read_text().strip())
-                self.assertFalse(_process_running(installer), "the start exited while its install was still running")
+                self.assertFalse(installer_running, "the start exited while its install was still running")
                 self.assertFalse((env.home / ".local" / "bin" / "colab").exists())
                 self.assertEqual(sorted(p.name for p in lock.parent.iterdir()), [])
 
@@ -363,7 +398,7 @@ class TestQwenSh(unittest.TestCase):
                 # The same process (id and start time): a live owner, so the start waits and says where.
                 lock.symlink_to(f"{identity}.1")
                 with (env.root / "w.err").open("w") as err:
-                    waiting = subprocess.Popen([BASH, str(QWEN_SH)], env=env.env(), stdout=subprocess.PIPE, stderr=err, text=True)
+                    waiting = _start(env, stderr=err)
                     try:
                         _wait_for(lambda: "等待其完成" in (env.root / "w.err").read_text(encoding="utf-8"), "start to wait")
                         self.assertIn(f"启动锁：{lock}", (env.root / "w.err").read_text(encoding="utf-8"))
@@ -372,9 +407,7 @@ class TestQwenSh(unittest.TestCase):
                         sleeper.wait()
                         waiting.communicate(timeout=30)
                     finally:
-                        if waiting.poll() is None:
-                            waiting.kill()
-                            waiting.communicate()
+                        _end(waiting)
                 self.assertEqual(waiting.returncode, 0, (env.root / "w.err").read_text(encoding="utf-8"))
                 self.assertFalse(lock.is_symlink())
         finally:

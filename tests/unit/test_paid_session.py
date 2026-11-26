@@ -40,70 +40,19 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
-from manager.colab_lib import CcuSnapshot
 from agent.plan import parse_plan
 from agent.resources import VRAM_REPORT_TOLERANCE, check_preflight
 from manager import placement
 from manager.contract import MachinePhase, PresetDraft, PresetMachineDraft
 from manager.gateway import ThreadingHTTPServer
 from tests.real import PROJECT_ROOT, build_real_app, paid, safe_account_label
+from tests.fixtures.fakes import FakeColabAccount
+from tests.real import test_real_video_gpu as video_checks
 from tests.real.paid import MAX_FAILED_READS, PaidSession, RunStopped, Timing, approved_ceiling, choose_gpu, deploy_and_wait
 
 FAST = Timing(check_s=0.02, read_timeout_s=0.2, release_allowance_s=0.0, settle_s=0.6, quiet_settle_s=0.05,
               list_interval_s=0.02, children_wait_s=3.0, stale_tolerance_s=60.0)
 ACCOUNT = "paid@example.test"
-
-
-class _Colab:
-    """Balances in the order they are read (the last one repeats), the live assignments, and timings."""
-
-    def __init__(self, balances: list[float], *, rate: float = 6.0, assigned: bool = True) -> None:
-        self.balances = list(balances)
-        self.rate = rate
-        self.rates: list[float] = []  # when set: the rates read from the second read on (the last repeats)
-        self.count: int | None = None  # when set: the assignments count read from the second read on
-        self.assigned = assigned
-        self.live: list[Any] = []
-        self.reads = 0
-        self.read_delay = 0.0  # from the second read on (the first is the run's start)
-        self.read_error: Exception | None = None  # from the second read on
-        self.list_error: Exception | None = None  # from the second listing on
-        self.unassign_works = True
-        self.unassigned: list[str] = []
-        self.list_times: list[float] = []
-        self.late: tuple[float, Any] | None = None  # (from when, assignment): appears then, stays until unassigned
-        self.hold: threading.Event | None = None  # reads after the first wait for this (up to 1 s)
-        self.reading = threading.Event()  # set when a held read begins
-
-    def ccu_info(self, _cred: Path) -> CcuSnapshot:
-        self.reads += 1
-        if self.reads > 1:
-            if self.hold is not None:
-                self.reading.set()
-                self.hold.wait(1.0)
-            time.sleep(self.read_delay)
-            if self.read_error is not None:
-                raise self.read_error
-        balance = self.balances.pop(0) if len(self.balances) > 1 else self.balances[0]
-        rate = 0.0
-        if self.reads > 1 and self.assigned:
-            rate = (self.rates.pop(0) if len(self.rates) > 1 else self.rates[0]) if self.rates else self.rate
-        count = self.count if self.count is not None and self.reads > 1 else (1 if rate else 0)
-        return CcuSnapshot(balance, rate, count, ("G4",), ())
-
-    def list_assignments(self, _cred: Path) -> list[Any]:
-        self.list_times.append(time.monotonic())
-        if self.list_error is not None and len(self.list_times) > 1:
-            raise self.list_error
-        if self.late is not None and time.monotonic() >= self.late[0]:
-            self.live.append(self.late[1])
-            self.late = None
-        return list(self.live)
-
-    def unassign(self, _cred: Path, endpoint: str) -> None:
-        self.unassigned.append(endpoint)
-        if self.unassign_works:
-            self.live = [a for a in self.live if a.endpoint != endpoint]
 
 
 def _assignment(endpoint: str) -> Any:
@@ -137,7 +86,7 @@ class _DeadStream(io.TextIOBase):
 
 
 class TestPaidSession(unittest.TestCase):
-    def _patched(self, colab: _Colab) -> _Colab:
+    def _patched(self, colab: FakeColabAccount) -> FakeColabAccount:
         patcher = mock.patch.object(paid, "colab_lib", colab)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -152,7 +101,7 @@ class TestPaidSession(unittest.TestCase):
         name = f"cm-paid-{os.getpid()}-alloc"
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "new", "-s", name])
         self.addCleanup(child.kill)
-        colab = self._patched(_Colab([100.0], assigned=False))
+        colab = self._patched(FakeColabAccount([100.0], assigned=False))
         gone: list[float] = []
 
         def product_cancel() -> None:
@@ -181,7 +130,7 @@ class TestPaidSession(unittest.TestCase):
     def test_an_allocation_that_failed_on_its_own_still_gets_the_long_window(self) -> None:
         """`colab new` timed out by itself (the record is alloc_failed, nothing is allocating at the exit),
         and the server completes the assignment after the short window would have ended."""
-        colab = self._patched(_Colab([100.0], assigned=False))
+        colab = self._patched(FakeColabAccount([100.0], assigned=False))
         app = _App([SimpleNamespace(id="m1", phase=MachinePhase.alloc_failed, session_name=f"cm-paid-{os.getpid()}-timeout")])
         out = io.StringIO()
         with redirect_stdout(out), self.assertRaises(AssertionError):
@@ -195,7 +144,7 @@ class TestPaidSession(unittest.TestCase):
     def test_a_stop_during_the_wait_between_allocation_attempts_ends_in_the_proof(self) -> None:
         """No `colab new` runs while the manager waits to retry; its stop cancels the wait, and the long
         window and the proof follow."""
-        colab = self._patched(_Colab([100.0], assigned=False))
+        colab = self._patched(FakeColabAccount([100.0], assigned=False))
         app = _App([SimpleNamespace(id="m1", phase=MachinePhase.allocating, session_name=f"cm-paid-{os.getpid()}-waiting")])
         out = io.StringIO()
         with redirect_stdout(out), self.assertRaises(KeyboardInterrupt):
@@ -209,7 +158,7 @@ class TestPaidSession(unittest.TestCase):
     # ------------------------------------------------------------------ finding 2: stale balance, slow read
 
     def test_an_assignment_with_a_rate_of_0_is_an_unconfirmed_read(self) -> None:
-        colab = self._patched(_Colab([100.0], rate=0.0))  # stale balance, rate stuck at 0
+        colab = self._patched(FakeColabAccount([100.0], rate=0.0))  # stale balance, rate stuck at 0
         colab.count = 1
         with self.assertRaises(RunStopped) as stop:
             with self._session():
@@ -219,7 +168,7 @@ class TestPaidSession(unittest.TestCase):
         self.assertIn("rate of 0", stop.exception.reason)
 
     def test_the_pre_check_refuses_an_assignment_with_a_rate_of_0(self) -> None:
-        colab = self._patched(_Colab([100.0], rate=0.0))
+        colab = self._patched(FakeColabAccount([100.0], rate=0.0))
         colab.count = 1
         with self.assertRaises(RunStopped) as stop:
             with self._session(timing=Timing(**{**FAST.__dict__, "check_s": 60.0})) as session:
@@ -228,7 +177,7 @@ class TestPaidSession(unittest.TestCase):
         self.assertIn("rate of 0", stop.exception.reason)
 
     def test_a_rate_that_drops_does_not_shrink_the_estimate(self) -> None:
-        colab = self._patched(_Colab([100.0 - i * 0.0001 for i in range(5000)]))  # the balance barely moves
+        colab = self._patched(FakeColabAccount([100.0 - i * 0.0001 for i in range(5000)]))  # the balance barely moves
         colab.rates = [3600.0, 3600.0, 36.0]  # 1 unit/s, then reported 100 times lower
         started = time.monotonic()
         with self.assertRaises(RunStopped) as stop:
@@ -238,7 +187,7 @@ class TestPaidSession(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 6)
 
     def test_spend_follows_the_rate_when_the_balance_lags(self) -> None:
-        self._patched(_Colab([100.0 - i * 0.0001 for i in range(5000)], rate=3600.0))  # 1 unit/s, balance barely moves
+        self._patched(FakeColabAccount([100.0 - i * 0.0001 for i in range(5000)], rate=3600.0))  # 1 unit/s, balance barely moves
         started = time.monotonic()
         with self.assertRaises(RunStopped) as stop:
             with self._session(ceiling=2.0):
@@ -248,7 +197,7 @@ class TestPaidSession(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 6)
 
     def test_a_stale_balance_within_the_tolerance_does_not_stop_the_run_but_the_rate_still_does(self) -> None:
-        self._patched(_Colab([100.0], rate=3600.0))  # the balance never moves; the confirmed rate is 1 unit/s
+        self._patched(FakeColabAccount([100.0], rate=3600.0))  # the balance never moves; the confirmed rate is 1 unit/s
         out = io.StringIO()
         started = time.monotonic()
         with redirect_stdout(out), self.assertRaises(RunStopped) as stop:
@@ -259,7 +208,7 @@ class TestPaidSession(unittest.TestCase):
         self.assertIn("balance last moved", out.getvalue())
 
     def test_a_stale_balance_beyond_the_tolerance_stops_the_run(self) -> None:
-        self._patched(_Colab([100.0], rate=6.0))
+        self._patched(FakeColabAccount([100.0], rate=6.0))
         with self.assertRaises(RunStopped) as stop:
             with self._session(timing=Timing(**{**FAST.__dict__, "stale_tolerance_s": 0.3})):
                 threading.Event().wait(10)
@@ -267,7 +216,7 @@ class TestPaidSession(unittest.TestCase):
         self.assertIn("the balance is not updating", stop.exception.reason)
 
     def test_a_slow_balance_read_is_bounded_and_is_a_failed_check(self) -> None:
-        colab = self._patched(_Colab([100.0], assigned=False))
+        colab = self._patched(FakeColabAccount([100.0], assigned=False))
         colab.read_delay = 3.0  # far beyond read_timeout_s
         started = time.monotonic()
         with self.assertRaises(RunStopped) as stop:
@@ -279,7 +228,7 @@ class TestPaidSession(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 6)
 
     def test_the_ceiling_stops_the_run_and_unassigns_at_once(self) -> None:
-        colab = self._patched(_Colab([100.0, 100.0, 99.0, 96.0, 92.0]))
+        colab = self._patched(FakeColabAccount([100.0, 100.0, 99.0, 96.0, 92.0]))
         started = time.monotonic()
         with self.assertRaises(RunStopped) as stop:
             with self._session():
@@ -292,7 +241,7 @@ class TestPaidSession(unittest.TestCase):
     # ------------------------------------------------------------------ finding 3: dead output stream
 
     def test_a_closed_terminal_cannot_stop_the_release(self) -> None:
-        colab = self._patched(_Colab([100.0]))
+        colab = self._patched(FakeColabAccount([100.0]))
         with mock.patch("sys.stdout", _DeadStream()), self.assertRaises(RunStopped) as stop:
             with self._session(timing=Timing(**{**FAST.__dict__, "check_s": 60.0})):
                 colab.live.append(_assignment("m-s-hup"))
@@ -304,7 +253,7 @@ class TestPaidSession(unittest.TestCase):
     # ------------------------------------------------------------------ other exit paths
 
     def test_sigterm_releases_ignores_further_interrupts_and_ends_with_143(self) -> None:
-        colab = self._patched(_Colab([100.0]))
+        colab = self._patched(FakeColabAccount([100.0]))
         before = signal.getsignal(signal.SIGTERM)
 
         def interrupted_again() -> None:  # a second Ctrl-C and SIGTERM while the release runs
@@ -323,7 +272,7 @@ class TestPaidSession(unittest.TestCase):
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
     def test_a_late_watchdog_stop_cannot_change_a_passed_run(self) -> None:
-        colab = self._patched(_Colab([100.0, 0.0]))  # the watchdog's read would pass the ceiling ...
+        colab = self._patched(FakeColabAccount([100.0, 0.0]))  # the watchdog's read would pass the ceiling ...
         colab.hold = threading.Event()
         with self._session(timing=Timing(**{**FAST.__dict__, "quiet_settle_s": 0.0})):
             self.assertTrue(colab.reading.wait(5))  # ... the read is in flight when the run finishes
@@ -334,7 +283,7 @@ class TestPaidSession(unittest.TestCase):
             self.fail("a stop decided after the run finished interrupted the caller")
 
     def test_a_failed_check_releases(self) -> None:
-        colab = self._patched(_Colab([100.0]))
+        colab = self._patched(FakeColabAccount([100.0]))
         with self.assertRaises(AssertionError):
             with self._session(timing=Timing(**{**FAST.__dict__, "check_s": 60.0})):
                 colab.live.append(_assignment("m-s-fail"))
@@ -342,7 +291,7 @@ class TestPaidSession(unittest.TestCase):
         self.assertEqual((colab.unassigned, colab.live), (["m-s-fail"], []))
 
     def test_an_account_with_an_assignment_is_refused_untouched(self) -> None:
-        colab = self._patched(_Colab([100.0]))
+        colab = self._patched(FakeColabAccount([100.0]))
         colab.live.append(_assignment("m-s-other"))
         with self.assertRaises(RunStopped) as stop:
             with self._session():
@@ -351,7 +300,7 @@ class TestPaidSession(unittest.TestCase):
         self.assertEqual((colab.unassigned, len(colab.live)), ([], 1))
 
     def test_an_assignment_that_stays_says_a_vm_may_remain_and_how_to_release_it(self) -> None:
-        colab = self._patched(_Colab([100.0]))
+        colab = self._patched(FakeColabAccount([100.0]))
         colab.unassign_works = False
         with self.assertRaises(RuntimeError) as failed:
             with self._session(timing=Timing(**{**FAST.__dict__, "check_s": 60.0})):
@@ -360,7 +309,7 @@ class TestPaidSession(unittest.TestCase):
         self.assertIn("未受管理机器", str(failed.exception))
 
     def test_an_account_that_cannot_be_listed_says_a_vm_may_remain(self) -> None:
-        colab = self._patched(_Colab([100.0]))
+        colab = self._patched(FakeColabAccount([100.0]))
         colab.list_error = OSError("listing unavailable")
         with self.assertRaises(RuntimeError) as failed:
             with self._session(timing=Timing(**{**FAST.__dict__, "check_s": 60.0})):
@@ -369,7 +318,7 @@ class TestPaidSession(unittest.TestCase):
         self.assertIn("could not be listed", str(failed.exception))
 
     def test_a_step_that_would_pass_the_ceiling_does_not_start(self) -> None:
-        self._patched(_Colab([100.0, 99.0], rate=30.0))
+        self._patched(FakeColabAccount([100.0, 99.0], rate=30.0))
         with self.assertRaises(RunStopped) as stop:
             with self._session(ceiling=13.0, timing=Timing(**{**FAST.__dict__, "check_s": 60.0})) as session:
                 session.require_room(25, "the next steps")  # 1 spent + 30/h for 25 min > 13
@@ -398,7 +347,7 @@ class _Manager:
 
     def __init__(self, facts_after_s: float, refuse_with: list[dict[str, str]] | None = None,
                  allocation: list[tuple[float, int, bool]] | None = None, deploying_s: float = 0.0,
-                 alloc_failure: str | None = None, ends_as: dict[str, Any] | None = None) -> None:
+                 alloc_failure: str | None = None, ends_as: dict[str, Any] | None = None, release_s: float = 0.0) -> None:
         self.base = json.loads((STATES / "unmanaged.json").read_text(encoding="utf-8"))
         self.running = json.loads((STATES / "run.json").read_text(encoding="utf-8"))["machines"][0]
         self.started = time.monotonic()
@@ -410,6 +359,7 @@ class _Manager:
         self.deploying_s = deploying_s  # after the allocation: deploying this long, then running
         self.alloc_failure = alloc_failure  # after the allocation: alloc_failed with this message instead
         self.ends_as = ends_as  # after deploying: these machine fields instead of running
+        self.release_s = release_s  # after a stop: releasing this long, then ended
         self.deployed = False
         self.refusals = 0
         self.deploy_at: float | None = None
@@ -437,7 +387,7 @@ class _Manager:
     def machine(self) -> dict[str, Any]:
         machine = copy.deepcopy(self.running)
         if self.stops:
-            machine["phase"] = "ended"
+            machine["phase"] = "ended" if time.monotonic() - self.stops[0] >= self.release_s else "releasing"
             return machine
         elapsed = time.monotonic() - (self.deploy_at or 0.0)
         for seconds, attempt, out_of_stock in self.allocation:
@@ -589,6 +539,26 @@ class TestDeployAndWait(unittest.TestCase):
         self.assertIn("failure: 远端 agent 3 次启动均未运行", text)
         self.assertIn("release error: 会话 m-s-1 仍在服务器列表中，未确认释放", text)
 
+    def test_the_stop_and_the_account_share_one_deadline_taken_at_the_stop(self) -> None:
+        # The machine ends 0.4 s after the stop; the account still lists it until `gone_s` after the stop.
+        session = PaidSession("T", Path("cred"), 7.0, account=EMAIL)
+        for gone_s, passes in ((0.5, True), (0.9, False)):
+            with self.subTest(gone_s=gone_s):
+                manager = _Manager(facts_after_s=0.0, release_s=0.4)
+                manager.deployed = True
+                port = self._serve(manager)
+                stop_at = time.monotonic()
+                listed = lambda _cred: ["assignment"] if time.monotonic() - stop_at < gone_s else []  # noqa: E731
+                with redirect_stdout(io.StringIO()), mock.patch.object(paid.colab_lib, "list_assignments", listed):
+                    deadline = stop_at + 0.6  # one deadline for both, as the run takes it at the stop
+                    video_checks._stop_through_manager(session, port, manager.running["id"], deadline, poll_s=0.05)
+                    if passes:
+                        paid.no_assignment_left(session, deadline, poll_s=0.05)
+                    else:
+                        with self.assertRaises(AssertionError) as late:
+                            paid.no_assignment_left(session, deadline, poll_s=0.05)
+                        self.assertIn("at the deadline", str(late.exception))
+
     def test_a_refusal_is_reported_in_full_readably_and_without_the_address(self) -> None:
         reasons = [
             {"code": "balance_low", "message": f"机器 1 账号 {EMAIL} 余额 9.5 不高于阈值 10，部署后可能很快被自动释放，请先充值或调低阈值"},
@@ -605,7 +575,7 @@ class TestDeployAndWait(unittest.TestCase):
 
 
 class TestGpuChoice(unittest.TestCase):
-    MODEL = "qwen-image-2.1-uc"  # catalog VRAM 60 GB; the A100 has 40
+    MODEL = "qwen-image-2.1-uc"  # catalog VRAM 20 GB: fits the L4 (22 GB), not the T4 (15 GB)
 
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
@@ -624,7 +594,23 @@ class TestGpuChoice(unittest.TestCase):
     def test_the_default_g4_uses_the_repository_catalog(self) -> None:
         choice = self._choose(None)
         self.assertEqual((choice.gpu, choice.run_vram_gib, choice.catalog_path), ("G4", None, PROJECT_ROOT / "models.json"))
-        self.assertEqual(choice.catalog_vram_gib, {self.MODEL: 60.0})
+        self.assertEqual(choice.catalog_vram_gib, {self.MODEL: 20.0})
+        self.assertEqual(list(self.run_dir.iterdir()), [])
+
+    def test_on_an_l4_the_image_run_uses_the_product_catalog_as_it_is(self) -> None:
+        choice = self._choose("L4")
+        self.assertEqual((choice.gpu, choice.run_vram_gib, choice.catalog_path), ("L4", None, PROJECT_ROOT / "models.json"))
+        self.assertEqual(choice.notice(), f"GPU L4; the catalog's VRAM figures ({self.MODEL} 20 GB) fit its 22 GB")
+        self.assertNotIn("RUN-ONLY", choice.notice())
+        self.assertEqual(list(self.run_dir.iterdir()), [])
+
+    def test_a_run_can_name_its_own_default_gpu(self) -> None:
+        # The language-model run's default is the L4; its catalog entry (18 GB) fits the L4's 22 GB as it is.
+        with mock.patch.dict(os.environ):
+            os.environ.pop("PAID_TEST_GPU", None)
+            choice = choose_gpu("PAID_TEST_GPU", ["qwen3-8b-fp8"], self.run_dir, default="L4")
+        self.assertEqual((choice.gpu, choice.run_vram_gib, choice.catalog_path), ("L4", None, PROJECT_ROOT / "models.json"))
+        self.assertEqual(choice.notice(), "GPU L4; the catalog's VRAM figures (qwen3-8b-fp8 18 GB) fit its 22 GB")
         self.assertEqual(list(self.run_dir.iterdir()), [])
 
     def test_an_unknown_gpu_is_refused_before_anything_is_written(self) -> None:
@@ -634,8 +620,8 @@ class TestGpuChoice(unittest.TestCase):
         self.assertEqual(list(self.run_dir.iterdir()), [])
 
     def test_on_a_smaller_gpu_the_manager_the_plan_and_the_agent_all_see_the_run_only_figure(self) -> None:
-        choice = self._choose("A100")
-        fit = 40 * VRAM_REPORT_TOLERANCE  # 36.8: the least VRAM the agent's own preflight accepts for an A100
+        choice = self._choose("T4")
+        fit = 15 * VRAM_REPORT_TOLERANCE  # 13.8: the least VRAM the agent's own preflight accepts for a T4
         self.assertAlmostEqual(choice.run_vram_gib[self.MODEL], fit)
         self.assertEqual(choice.catalog_path.parent, self.run_dir)
         self.assertIn("RUN-ONLY VRAM FIGURES", choice.notice())
@@ -644,27 +630,27 @@ class TestGpuChoice(unittest.TestCase):
         app, _srv = build_real_app(paid.run_config(self.run_dir, choice), offline=True)  # as the paid tests build it
         catalog = app.catalog_store.last_good
         self.assertAlmostEqual(catalog.models[self.MODEL].vram_gib, fit)  # what the manager loads
-        plan = placement.instance_plan(machine_id="m", deployment_id="d", gpu=catalog.gpus["A100"],
+        plan = placement.instance_plan(machine_id="m", deployment_id="d", gpu=catalog.gpus["T4"],
                                        entries=[catalog.models[self.MODEL]], engines=catalog.engines, idle_minutes=15)
         self.assertAlmostEqual(plan["instances"][0]["entry"]["vram_gib"], fit)  # what the plan sends
         self.assertIsNone(check_preflight(parse_plan(plan), disk_free_gib=1000.0, vram_total_gib=fit))  # the agent
 
         with self.assertRaises(ValueError):  # the repository figure is refused by the same placement, as before
-            placement.vram_shares([dataclasses.replace(catalog.models[self.MODEL], vram_gib=60.0)], 40.0)
+            placement.vram_shares([dataclasses.replace(catalog.models[self.MODEL], vram_gib=20.0)], 15.0)
 
     def test_both_models_on_one_g4_get_run_only_figures_the_manager_the_plan_and_the_agent_accept(self) -> None:
-        pair = ["qwen-image-2.1-uc", "minimax-h3"]  # 60 + 80 GB in the catalog; the G4 has 96
+        pair = ["qwen-image-2.1-uc", "minimax-h3"]  # 20 + 80 GB in the catalog; the G4 has 96
         with mock.patch.dict(os.environ, {"PAID_TEST_GPU": "G4"}):
             choice = choose_gpu("PAID_TEST_GPU", pair, self.run_dir)
         budget = 96 * VRAM_REPORT_TOLERANCE  # 88.32: the least VRAM the agent's preflight accepts for a G4
-        self.assertEqual(choice.run_vram_gib, {"qwen-image-2.1-uc": 37.8, "minimax-h3": 50.4})  # in proportion
+        self.assertEqual(choice.run_vram_gib, {"qwen-image-2.1-uc": 17.6, "minimax-h3": 70.6})  # in proportion
         self.assertLessEqual(sum(choice.run_vram_gib.values()), budget)
         app, _srv = build_real_app(paid.run_config(self.run_dir, choice), offline=True)
         catalog = app.catalog_store.last_good
         entries = placement.order_entries([catalog.models[m] for m in pair])
         plan = placement.instance_plan(machine_id="m", deployment_id="d", gpu=catalog.gpus["G4"], entries=entries,
                                        engines=catalog.engines, idle_minutes=15)
-        self.assertEqual([i["entry"]["vram_gib"] for i in plan["instances"]], [37.8, 50.4])
+        self.assertEqual([i["entry"]["vram_gib"] for i in plan["instances"]], [17.6, 70.6])
         self.assertIsNone(check_preflight(parse_plan(plan), disk_free_gib=1000.0, vram_total_gib=budget))
         self.assertEqual(plan["deploy_deadline_s"], 90 * 60)  # the larger of the two models' deploy deadlines
 

@@ -11,19 +11,20 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, NoReturn
 
-from manager import colab_lib
+from manager import colab_lib, vm
 from manager.accounts import AccountManager, mask_email
 from manager.app import ManagerApp
 from manager.catalog import CatalogStore
 from manager.colab_lib import CcuSnapshot, ServerAssignment
 from manager.config import Config
+from manager.contract import AuthStatus, InstanceState, MachinePhase, PresetDraft, PresetMachineDraft
 from manager.deploy import DeployManager
 from manager.gateway import GatewayKeyStore, GatewayServer
 from manager.monitor import Monitor
 from manager.oauth import OAuthManager, write_credentials_atomic
 from manager.presets import PresetManager
 from manager.server import ManagerServer
-from manager.ssh_link import SshLink
+from manager.ssh_link import CommandRunner, SshLink
 from manager.store import JsonStore
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -93,17 +94,23 @@ def build_real_app(
     async_stop: bool = False,
     notifications: list[tuple[str, str]] | None = None,
     offline: bool = False,
+    account: Any = None,
+    ssh_runner: CommandRunner | None = None,
 ) -> tuple[ManagerApp, ManagerServer]:
-    """offline: every Colab call fails (the monitor skips the account), the start self-check and the
-    keyring import find nothing; the rest of the manager is real (zero-unit tests)."""
-    colab = {"list_fn": _offline_colab, "unassign_fn": _offline_colab} if offline else {}
+    """offline: no Colab, for zero-unit tests: every Colab call fails (the monitor skips the account), or,
+    with `account`, is answered by that stand-in (tests/fixtures/fakes.py FakeColabAccount); the start
+    self-check and the keyring import find nothing. ssh_runner: what runs the manager's SSH commands
+    (SshLink's CommandRunner; a scripted one in zero-unit tests). The rest of the manager is real."""
+    if offline:
+        listing, unassign, ccu = (account.list_assignments, account.unassign, account.ccu_info) if account else (_offline_colab,) * 3
+    colab = {"list_fn": listing, "unassign_fn": unassign} if offline else {}
     cat_store = CatalogStore(cfg.catalog_path, cfg.project_root)
     cat_store.reload()
     store = JsonStore(cfg.state_path)
     oauth = OAuthManager()
     accounts = AccountManager(cfg, store, oauth)
     presets = PresetManager(store)
-    ssh = SshLink()
+    ssh = SshLink(ssh_runner)
     notifs = notifications if notifications is not None else []
     deploy = DeployManager(
         config=cfg,
@@ -133,7 +140,7 @@ def build_real_app(
         ssh=ssh,
         notify_fn=lambda t, b: notifs.append((t, b)),
         async_release=async_stop,
-        **({"ccu_fn": _offline_colab, "list_fn": _offline_colab} if offline else {}),
+        **({"ccu_fn": ccu, "list_fn": listing} if offline else {}),
     )
     app = ManagerApp(
         config=cfg,
@@ -152,6 +159,36 @@ def build_real_app(
     )
     srv = ManagerServer(app, host="127.0.0.1", port=cfg.manager_port)
     return app, srv
+
+
+def persist_running_machine(
+    app: ManagerApp, account: str, sockets: dict[str, Path], *, deployment_id: str | None = None, endpoint: str | None = None
+) -> str:
+    """A machine as a finished deployment leaves it, holding the models `sockets` names: running, each instance
+    ready and forwarded to its socket, the bundled workflows' hashes recorded as the bootstrap records them,
+    routes published (the app's listeners follow; before startup, startup publishes them again). The account's
+    facts let the preset pass its check. `deployment_id` replaces the generated one when the instance's own
+    folders were laid out for a given id (the ComfyUI identity check and self-test cleanup look there).
+    `endpoint` gives it the session a real machine has: the manager then reaches its VM over SSH (scripted in
+    zero-unit tests) and the account must list it."""
+    app.accounts._store.update(lambda d: d.setdefault("accounts", {}).__setitem__(account, {"threshold": 0.0, "action": "remind"}))
+    app.accounts.record_facts(account, auth=AuthStatus.ok, assignments=[], ccu=CcuSnapshot(100.0, 0.0, 0, frozenset({"G4"}), frozenset()))
+    pid = app.presets.create(PresetDraft(name="零成本", idle_minutes=30, machines=[
+        PresetMachineDraft(account=account, gpu="G4", models=list(sockets))]))
+    mid = app.deploy.start_preset(pid)[0]
+    app.deploy._record_workflow_hashes(mid, vm.collect_comfy_bundle_files(PROJECT_ROOT, app.deploy.get_record(mid).plan))
+    with app.deploy._lock:
+        rec = app.deploy._machines[mid]
+        rec.phase = MachinePhase.running
+        if deployment_id is not None:
+            rec.deployment_id = deployment_id
+        if endpoint is not None:
+            rec.endpoint = endpoint
+        for inst in rec.instances:
+            inst.state, inst.forward_ready, inst.sock_path = InstanceState.ready, True, str(sockets[inst.entry_id])
+        app.deploy._persist_locked()
+        app.deploy._republish_routes()
+    return mid
 
 
 def say(message: str) -> None:

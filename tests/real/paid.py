@@ -45,6 +45,7 @@ from manager.colab_lib import CcuSnapshot
 from manager.config import Config
 from manager.contract import TERMINAL_PHASES, FitReasonCode, MachinePhase, PresetDraft, StateView
 from manager.server import ManagerServer
+from manager.ssh_link import MasterMissing
 from tests.real import PROJECT_ROOT, build_real_app, format_ccu, make_isolated_config, run_only_catalog, safe_account_label, say
 
 IDLE_MINUTES = 15  # the presets' idle release (applies once a deployment has ended; see the docstring)
@@ -236,10 +237,12 @@ class GpuChoice:
 OUT_OF_MEMORY_MARKS = ("out of memory", "outofmemoryerror", "allocation on device")
 
 
-def choose_gpu(env_var: str, model_ids: Sequence[str], run_dir: Path, changes: Sequence[RunOnlyChange] = ()) -> GpuChoice:
-    """The GPU named by `env_var` (default G4) for these models, refused before anything starts unless the
-    catalog has it; `changes` are further run-only changes, stated in the notice."""
-    gpu = os.environ.get(env_var, "G4")
+def choose_gpu(
+    env_var: str, model_ids: Sequence[str], run_dir: Path, changes: Sequence[RunOnlyChange] = (), *, default: str = "G4"
+) -> GpuChoice:
+    """The GPU named by `env_var` (else the run's `default`) for these models, refused before anything starts
+    unless the catalog has it; `changes` are further run-only changes, stated in the notice."""
+    gpu = os.environ.get(env_var, default)
     catalog = load_catalog(PROJECT_ROOT / "models.json", PROJECT_ROOT)
     if gpu not in catalog.gpus:
         raise ValueError(f"{env_var}={gpu!r} is not a GPU of the catalog: {', '.join(sorted(catalog.gpus))}")
@@ -588,9 +591,13 @@ class PaidSession:
 # ---------------------------------------------------------------------- the manager
 
 
-def start_manager(cfg: Config) -> tuple[Any, ManagerServer]:
-    """manager/__main__.py: startup (listeners, routes, gateway on the LAN), the page server, the monitor."""
-    app, srv = build_real_app(cfg, gateway_host="0.0.0.0", spawn_workers=True, async_stop=False)
+def start_manager(cfg: Config, *, offline: bool = False, account: Any = None, ssh_runner: Any = None) -> tuple[Any, ManagerServer]:
+    """manager/__main__.py: startup (listeners, routes, gateway on the LAN), the page server, the monitor.
+    offline, account, ssh_runner: for the zero-unit run of the paid steps (test_real_paid_steps_cpu): no
+    deployment worker starts, so nothing is ever allocated; Colab calls go to `account` (or fail) and SSH
+    commands to `ssh_runner` (build_real_app)."""
+    app, srv = build_real_app(cfg, gateway_host="0.0.0.0", spawn_workers=not offline, async_stop=False, offline=offline,
+                              account=account, ssh_runner=ssh_runner)
     app.startup(start_gateway=True, start_monitor=False)
     srv.start()
     app.monitor.start()
@@ -600,6 +607,33 @@ def start_manager(cfg: Config) -> tuple[Any, ManagerServer]:
 def stop_manager(app: Any, srv: ManagerServer) -> None:
     srv.stop()
     app.shutdown()
+
+
+def no_assignment_left(session: PaidSession, deadline: float, *, poll_s: float = 5.0) -> None:
+    """The account lists no assignment by `deadline` (time.monotonic), asked of Colab every `poll_s`."""
+    while colab_lib.list_assignments(session.cred):
+        assert time.monotonic() < deadline, "the account still lists an assignment at the deadline"
+        time.sleep(poll_s)  # polling the account until the assignment is gone
+    session.log("no assignment left on the account")
+
+
+SELF_RELEASE_S = 210.0  # as the image run and the replaced test_real_gpu.py waited for a 1-minute idle limit
+IDLE_LIMIT_ONE_MINUTE = "printf '1\\n' > /content/colab-agent/idle-minutes.tmp && mv -f /content/colab-agent/idle-minutes.tmp /content/colab-agent/idle-minutes"
+
+
+def offline_self_release(session: PaidSession, app: Any, srv: ManagerServer, mid: str) -> None:
+    """The VM releases itself with no manager left, its run's last step: the VM agent's own idle limit set to
+    1 minute, the manager closed, its SSH master closed, and the account must list no assignment within
+    SELF_RELEASE_S. The agent's watchdog is the same for both engines; the language-model run shows it."""
+    target = app.deploy.ssh_target_for(app.deploy.get_record(mid))
+    app.ssh.run(target, IDLE_LIMIT_ONE_MINUTE, timeout=15.0)
+    stop_manager(app, srv)
+    try:
+        app.ssh.exit_master(target)
+    except MasterMissing:
+        pass  # already closed: what this line is for
+    no_assignment_left(session, time.monotonic() + SELF_RELEASE_S, poll_s=10.0)
+    session.log("offline idle release: the VM released itself")
 
 
 def page_headers(mport: int) -> dict[str, str]:

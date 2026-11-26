@@ -264,12 +264,13 @@ print(res["files"], res["route"])
   - `qwen3.8-27b-official-1m`（模型名 `qwen3.8-27b-official`，官方 FP8，1M 上下文）
   - `qwen3-8b-fp8`（模型名 `qwen3-8b`，官方 FP8 小模型，约 18 GB 显存 / 10 GB 磁盘，可与 27B 或生图模型同机部署在 G4 96 GB 上）
 - **内置图像与视频条目（`comfyui` 引擎，额外引擎盘 `8 GB`，共享固定 `/content/comfy-runtime`）**：
-  - `qwen-image-2.1-uc`（模型名 `qwen-image-2.1`，`60 GB` 显存 / `66 GB` 模型盘，含引擎共 `74 GB` 磁盘，部署超时 `60` 分钟；支持文生图、多参考图编辑（最多 10 张）、原生 2K 及 SeedVR2 4K 放大；VM 上自动将 14.23 GB 无审查 BF16 GGUF 无损转换为 ComfyUI 原生拆开布局 safetensors，就绪前经入口节点 `QwenImageRouter` 跑全链冒烟测试；未设上传上限，沿用 ComfyUI 自身默认值）。
+  - `qwen-image-2.1-uc`（模型名 `qwen-image-2.1`，`20 GB` 显存（实测可运行的最小卡：L4 22 GB）/ `66 GB` 模型盘，含引擎共 `74 GB` 磁盘，部署超时 `60` 分钟；支持文生图、多参考图编辑（最多 10 张）、原生 2K 及 SeedVR2 4K 放大；VM 上自动将 14.23 GB 无审查 BF16 GGUF 无损转换为 ComfyUI 原生拆开布局 safetensors，就绪前经入口节点 `QwenImageRouter` 跑全链冒烟测试；未设上传上限，沿用 ComfyUI 自身默认值）。
   - `minimax-h3`（模型名 `minimax-h3`，`int8_convrot` 精度，`80 GB` 显存 / `75 GB` 模型盘，11 份已验证权重共 `68.60 GiB`，部署超时 `90` 分钟；与 `qwen-image-2.1-uc` 共用运行时 `comfyui-cu130`，支持 T2V / I2V / 首尾帧 / 多参考音视频 / Fun ControlNet + Depth Anything 3 / 3D 潜空间 2× 放大保音轨；上传上限 `512 MB`；就绪前自动同步仓库内置 `colab_routers` 与 `h3_auto_api.json` 并运行真权重 `SaveVideo` MP4 冒烟测试）。
 - **固定共享路径与复用优先边界**：
   - VM 侧使用固定共享缓存路径：vLLM 权重按 `repo@revision` 存于 `/content/models/vllm/`（如 1M 与 512K 共享同一份 31 GB 权重）；ComfyUI 运行时与权重固定存于 `/content/comfy-runtime/` 与 `/content/models/comfyui/`（已转换并校验通过的 safetensors 会同时跳过源 GGUF 下载与转换）；`./qwen.sh`、vLLM 与 ComfyUI 均优先复用已运行的健康进程，不重复拉起。
   - **边界说明**：上述复用在**同一台 Colab VM 生命周期内**生效；一旦机器被 `unassign()` 释放后再次申请新 VM，Colab 新机 `/content` 为空盘，仍需重新下载权重与建环境。
-- **ComfyUI 同机混部显存提醒**：ComfyUI 采用动态显存分配（无硬上限开关）。与 vLLM 同机部署在 G4（96 GB）时，管理器强制先启 vLLM 锁定显存份额、再启 ComfyUI；但在高分辨率多图编辑或 4K 放大峰值下 ComfyUI 仍可能出现显存波动或 OOM，追求稳定建议为 `qwen-image-2.1-uc` 分配独立 G4。
+- **生图模型的显存与机型**：`qwen-image-2.1-uc` 的 `20 GB` 是实测能运行的最小卡：在 L4（22 GB）上已用真实权重跑通文生图 2720×1536、三张参考图编辑 2368×1760 与 4K 4096×4096（8 步，客户端与「生成」两条路径都无显存不足），但 L4 较慢：2K 图约 2.5 分钟、三张参考图编辑约 8 分钟、4K 约 2.5 分钟；G4 更快，是更好的选择。超过三张参考图尚未在 L4 上实测。
+- **ComfyUI 同机混部显存提醒**：ComfyUI 采用动态显存分配（无硬上限开关），部署计划中的份额对它不是上限。与 vLLM 同机部署时，管理器先启 vLLM 并把 0.92 上限内的全部余量分给 vLLM，再启 ComfyUI：例如 G4（96 GB）上 `qwen-image-2.1-uc` 与 `qwen3-8b-fp8` 或任一 27B 同机，ComfyUI 份额 `0.2083`（20 GB），vLLM 份额 `0.7117`（约 68 GB），ComfyUI 实际只剩约 27 GB，与一张 L4 相近，速度也接近 L4。语言模型分到的显存不得少于它在目录中的显存，否则部署前检查会拒绝并写明差额：例如 A100（40 GB）上生图模型加 `qwen3-8b-fp8` 只能给语言模型 16.8 GB（需要 18 GB），G4 上 `qwen3.8-27b-uc-512k`、`qwen3-8b-fp8` 与生图模型三者同机同样会被拒绝。允许的同机组合（如上面 G4 的例子）尚未实测，高分辨率多图编辑或 4K 放大峰值下仍可能显存不足，追求速度与稳定建议为生图模型单独使用一台 G4。
 - **高内存规格**：`models.json` 中 GPU 定义可带 `"high_mem": true`，管理器申请该 GPU 时会请求高内存规格（`colab new --high-mem`，即 `shape=hm`）；没有该规格资格的账号会被后端直接拒绝（400，申请失败信息会注明是以高内存规格申请），本项目的账号上 G4 即如此，因此目前没有 GPU 带此标记，全部按标准规格申请。
 - **GPU 磁盘标定说明**：标注「估」的 GPU 磁盘容量（`disk_estimated: true`）为估算值，待真机实测后逐步回填实测值。
 
@@ -299,6 +300,7 @@ print(res["files"], res["route"])
 - **统一门禁**：`python3 scripts/gate.py`（静态检查 + 隔离的单元测试；门禁用的解释器与本机 `colab` 命令同一个，由 `scripts/colab_env.sh` 查找），`--pattern <文件>` 只跑一个测试文件。门禁在自己的临时 HOME 中运行，若单元测试留下真实安装痕迹（`~/.ssh/id_ed25519`、uv 工具目录或 `~/.local/bin` 下的文件）则判定失败。
 - **Linux 容器门禁**：`python3 scripts/gate.py --linux` 用 `scripts/gate/linux.Dockerfile` 构建镜像并在容器中跑同一门禁（需本机 Docker）。
 - **零计算单元真实测试**：`python3 scripts/gate/comfy_cpu.py setup` 按 `models.json` 中的运行时在 `.pp/comfy-cpu/` 下检出钉死提交的 ComfyUI 并建好 CPU 环境（约 1 GB 下载，全部在项目被忽略的 `.pp/` 内），`tests/real/` 中的 CPU 测试用它跑真实 ComfyUI，重型模型节点以替身代替。
+- **付费真实测试**（花费计算单元，门禁不运行）：`tests/real/` 下的 `test_real_image_gpu.py`（生图，`ALLOW_REAL_P2_GPU=1`，上限 13 单元）、`test_real_video_gpu.py`（视频，`ALLOW_REAL_VIDEO_GPU=1`，上限 20）、`test_real_combined_gpu.py`（两者同机，`ALLOW_REAL_COMBINED_GPU=1`，上限 100）与 `test_real_llm_gpu.py`（语言模型 `qwen3-8b-fp8`，`ALLOW_REAL_LLM_GPU=1`，上限 5，默认 L4；含管理器重启接管与离线空闲自我释放）。它们都经 `tests/real/paid.py`：预算上限与监视、账号已有分配时拒绝运行、任何退出都经管理器停止并证明账号已无分配。运行前须先通过零计算单元测试，其中 `tests.real.test_real_paid_steps_cpu` 在不花费计算单元的情况下完整执行每个付费测试部署后的全部代码（`after_deploy`）：实例为本机 CPU ComfyUI 加替身节点或按 vLLM 格式应答的替身，VM 的 SSH 命令由脚本应答，账号由替身应答，使付费测试的任何一行都不会第一次在计费机器上执行；完整命令见各模块文档。
 - **页面截图检查**：`python3 scripts/gate/ui_shots.py`（macOS 使用已安装的 Chrome 应用）。
 
 ---

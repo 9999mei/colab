@@ -16,15 +16,12 @@ from __future__ import annotations
 import json
 import subprocess
 import unittest
-from pathlib import Path
 from typing import Any
 
-from manager.colab_lib import CcuSnapshot
-from manager.contract import AuthStatus, InstanceState, MachinePhase, PresetDraft, PresetMachineDraft
 from manager.server import ManagerServer
 from scripts.gate import comfy_cpu
 from scripts.gate.ui_shots import _HeadlessChrome
-from tests.real import build_real_app, isolated_real_dir, make_isolated_config
+from tests.real import build_real_app, isolated_real_dir, make_isolated_config, persist_running_machine
 from tests.real.native_ui import check_native_interface
 from tests.real.test_real_comfy_cpu import _http_call, _UnixToTcpBridge
 from tests.real.test_real_video_cpu import _start_comfy_cpu, _stop_proc
@@ -54,7 +51,7 @@ class TestRealNativeUiCpu(unittest.TestCase):
                 )
                 bridge = _UnixToTcpBridge(work / "c.sock", comfy_port)
                 app, srv = build_real_app(make_isolated_config(work / "mgr"), offline=True)
-                self._persist_running_image_machine(app, work / "c.sock")
+                persist_running_machine(app, ACCOUNT, {ENTRY_ID: work / "c.sock"})  # before startup, which publishes the routes
                 # manager/__main__.py: startup (listeners start, routes published), the page server, the monitor.
                 app.startup(start_gateway=True, start_monitor=False)
                 srv.start()
@@ -79,22 +76,6 @@ class TestRealNativeUiCpu(unittest.TestCase):
                 if bridge is not None:
                     bridge.close()
                 _stop_proc(comfy_proc)
-
-    def _persist_running_image_machine(self, app: Any, sock: Path) -> None:
-        """A machine as a finished deployment leaves it, persisted before startup publishes the routes."""
-        app.accounts._store.update(lambda d: d.setdefault("accounts", {}).__setitem__(ACCOUNT, {"threshold": 0.0, "action": "remind"}))
-        app.accounts.record_facts(ACCOUNT, auth=AuthStatus.ok, assignments=[], ccu=CcuSnapshot(100.0, 0.0, 0, frozenset({"G4"}), frozenset()))
-        pid = app.presets.create(PresetDraft(name="原生界面", idle_minutes=30, machines=[
-            PresetMachineDraft(account=ACCOUNT, gpu="G4", models=[ENTRY_ID])]))
-        mid = app.deploy.start_preset(pid)[0]
-        with app.deploy._lock:
-            rec = app.deploy._machines[mid]
-            rec.phase = MachinePhase.running
-            rec.workflow_sha256 = {}
-            rec.instances[0].state = InstanceState.ready
-            rec.instances[0].forward_ready = True
-            rec.instances[0].sock_path = str(sock)
-            app.deploy._persist_locked()
 
     def _comfy_prompt_ids(self, comfy_port: int) -> set[str]:
         """Every prompt ComfyUI knows (queued, running, or done), asked directly."""

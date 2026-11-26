@@ -43,6 +43,7 @@ import time
 import unittest
 import urllib.parse
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -61,20 +62,12 @@ from comfy_assets.workflows import build_h3_workflow
 from manager import vm
 from manager.apitest import _parse_mp4_dimensions
 from manager.catalog import load_catalog
-from manager.colab_lib import CcuSnapshot
 from manager.config import Config
-from manager.contract import (
-    AuthStatus,
-    InstanceState,
-    MachinePhase,
-    PresetDraft,
-    PresetMachineDraft,
-    VideoTestResult,
-)
+from manager.contract import VideoTestResult
 from manager.deploy_models import verify_comfyui_identity
 from manager.server import ManagerServer
 from scripts.gate import comfy_cpu
-from tests.real import PROJECT_ROOT, build_real_app
+from tests.real import PROJECT_ROOT, build_real_app, persist_running_machine
 from tests.real.test_real_comfy_cpu import (
     _SimpleWsClient,
     _UnixToTcpBridge,
@@ -179,6 +172,50 @@ def _start_comfy_cpu(
     raise RuntimeError(f"ComfyUI --cpu did not become ready within 90s (log={log_path})")
 
 
+@dataclass(frozen=True)
+class StandInInstance:
+    """A local CPU ComfyUI as a deployment leaves one model, its heavy model nodes replaced by stand-ins."""
+
+    proc: subprocess.Popen[Any]
+    port: int
+    fake_log: Path  # what each stand-in received, one JSON line per call
+    log_path: Path  # ComfyUI's own output
+    output_dir: Path
+
+
+def start_stand_in_instance(
+    work: Path, entry_id: str, entry: dict[str, Any], *, deployment_id: str, stand_ins: Path, log_env: str
+) -> StandInInstance:
+    """What a deployment bundles for `entry_id` (colab_routers and its workflows), the test-only stand-in
+    pack `stand_ins`, and an empty file under every declared weight so ComfyUI's own loader-name validation
+    passes. The caller stops it (_stop_proc)."""
+    base_dir, models_dir, bundle = work / "base", work / "models", work / "bundle"
+    io = work / "io" / deployment_id / entry_id
+    inst = InstancePlan(index=0, port=0, entry_id=entry_id, served_name=entry["served_name"], kind=entry["kind"],
+                        engine="comfyui", vram_share=0.6, deployment_id=deployment_id, entry=entry)
+    _unpack_bundle_extra(bundle, vm.collect_comfy_bundle_files(PROJECT_ROOT, {"instances": [{"entry_id": entry_id, "engine": "comfyui", "entry": entry}]}))
+    sync_custom_nodes([inst], bundle, base_dir, lambda _m: None)
+    shutil.copytree(stand_ins, base_dir / "custom_nodes" / stand_ins.name)
+    for row in entry["engine_args"]["files"] + entry["engine_args"].get("convert", []):
+        path = models_dir / row["target"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"")
+    sync_workflows(inst, bundle, io / "user", lambda _m: None)
+    fake_log, log_path = work / "stand_ins.jsonl", work / "comfy.log"
+    proc, port = _start_comfy_cpu(
+        base_dir=base_dir, models_dir=models_dir, user_dir=io / "user", input_dir=io / "input",
+        output_dir=io / "output", temp_dir=io / "temp", log_path=log_path, env_extra={log_env: str(fake_log)},
+    )
+    return StandInInstance(proc=proc, port=port, fake_log=fake_log, log_path=log_path, output_dir=io / "output")
+
+
+def start_stand_in_video_instance(work: Path, *, deployment_id: str) -> StandInInstance:
+    """minimax-h3 with the H3 recorder's stand-ins (fake_h3_recorder)."""
+    entry = load_catalog(PROJECT_ROOT / "models.json", PROJECT_ROOT).models["minimax-h3"].to_plan_entry()
+    return start_stand_in_instance(work, "minimax-h3", entry, deployment_id=deployment_id,
+                                   stand_ins=FAKE_RECORDER_SRC, log_env="H3_FAKE_LOG")
+
+
 def _stop_proc(proc: subprocess.Popen[Any] | None) -> None:
     if proc is None or proc.poll() is not None:
         return
@@ -212,44 +249,7 @@ def _boot_isolated_gateway_app(
     )
     app, mgr_srv = build_real_app(cfg, gateway_host="127.0.0.1", spawn_workers=False)
     app.gateway.start()
-    app.accounts._store.update(
-        lambda d: d.setdefault("accounts", {}).__setitem__(
-            "video-cpu@example.test", {"threshold": 0.0, "action": "remind"}
-        )
-    )
-    app.accounts.record_facts(
-        "video-cpu@example.test",
-        auth=AuthStatus.ok,
-        ccu=CcuSnapshot(
-            balance=100.0,
-            rate_hourly=0.0,
-            assignments_count=0,
-            eligible_gpus=frozenset({"G4"}),
-            ineligible_gpus=frozenset(),
-        ),
-        assignments=[],
-    )
-    pid = app.presets.create(
-        PresetDraft(
-            name="CPU视频本地实测",
-            idle_minutes=30,
-            machines=[
-                PresetMachineDraft(
-                    account="video-cpu@example.test", gpu="G4", models=[entry_id]
-                )
-            ],
-        )
-    )
-    mid = app.deploy.start_preset(pid)[0]
-    with app.deploy._lock:
-        rec = app.deploy._machines[mid]
-        rec.deployment_id = dep_id
-        rec.phase = MachinePhase.running
-        rec.instances[0].state = InstanceState.ready
-        rec.instances[0].forward_ready = True
-        rec.instances[0].sock_path = str(sock_path)
-        app.deploy._persist_locked()
-        app.deploy._republish_routes()
+    persist_running_machine(app, "video-cpu@example.test", {entry_id: sock_path}, deployment_id=dep_id)
 
     def _local_cleanup(_mid: str, _sn: str, prefix: str) -> None:
         assert prefix.startswith("consolesmoke_")
@@ -719,72 +719,24 @@ class TestRealVideoCpu(unittest.TestCase):
     def test_phase_b_full_unified_workflow_lazy_branches_via_real_h3_client(self) -> None:
         work = REAL_VIDEO_TMP / "phase_b"
         dep_id = "dep-video-b"
-        entry_id = "minimax-h3"
         served_name = "minimax-h3"
-        base_dir = work / "base_b"
-        models_dir = work / "models_b"
-        io_root = work / "io"
-        bundle_root = work / "bundle"
-        fake_log = work / "fake_exec.jsonl"
         out_dl = work / "downloads"
-
-        inst = InstancePlan(
-            index=0,
-            port=0,
-            entry_id=entry_id,
-            served_name=served_name,
-            kind="video",
-            engine="comfyui",
-            vram_share=0.83,
-            deployment_id=dep_id,
-            entry=self.h3_entry,
-        )
-
-        # Install real colab_routers + test-only fake_h3_recorder into isolated base_b/custom_nodes/
-        extra_files = vm.collect_comfy_bundle_files(
-            PROJECT_ROOT,
-            {"instances": [{"entry_id": entry_id, "engine": "comfyui", "entry": self.h3_entry}]},
-        )
-        _unpack_bundle_extra(bundle_root, extra_files)
-        sync_custom_nodes([inst], bundle_root, base_dir, lambda _m: None)
-        shutil.copytree(FAKE_RECORDER_SRC, base_dir / "custom_nodes" / "fake_h3_recorder")
-
-        # Seed 0-byte dummy filenames matching all 11 declared weights so ComfyUI Combo validation passes
-        for fitem in self.h3_entry["engine_args"]["files"]:
-            dummy = models_dir / fitem["target"]
-            dummy.parent.mkdir(parents=True, exist_ok=True)
-            dummy.write_bytes(b"")
-
-        io_base = io_root / dep_id / entry_id
-        user_dir = io_base / "user"
-        input_dir = io_base / "input"
-        output_dir = io_base / "output"
-        temp_dir = io_base / "temp"
-        sync_workflows(inst, bundle_root, user_dir, lambda _m: None)
-
         media = _generate_phase_b_media(work / "media")
 
-        comfy_proc: subprocess.Popen[Any] | None = None
+        stand_in: StandInInstance | None = None
         bridge: _UnixToTcpBridge | None = None
         mgr_srv: ManagerServer | None = None
         app = None
         try:
-            comfy_proc, comfy_port = _start_comfy_cpu(
-                base_dir=base_dir,
-                models_dir=models_dir,
-                user_dir=user_dir,
-                input_dir=input_dir,
-                output_dir=output_dir,
-                temp_dir=temp_dir,
-                log_path=work / "comfy_b.log",
-                env_extra={"H3_FAKE_LOG": str(fake_log)},
-            )
+            # Real colab_routers + test-only fake_h3_recorder, as a deployment bundles them
+            stand_in = start_stand_in_video_instance(work, deployment_id=dep_id)
+            comfy_port, fake_log, output_dir = stand_in.port, stand_in.fake_log, stand_in.output_dir
             sock_path = work / "comfy_b.sock"
             bridge = _UnixToTcpBridge(sock_path, comfy_port)
             app, mgr_srv = _boot_isolated_gateway_app(
                 work / "mgr",
                 dep_id=dep_id,
-                entry_id=entry_id,
+                entry_id="minimax-h3",
                 sock_path=sock_path,
                 output_dir=output_dir,
             )
@@ -899,7 +851,7 @@ class TestRealVideoCpu(unittest.TestCase):
                 app.gateway.stop()
             if bridge is not None:
                 bridge.close()
-            _stop_proc(comfy_proc)
+            _stop_proc(stand_in.proc if stand_in is not None else None)
 
 
 if __name__ == "__main__":

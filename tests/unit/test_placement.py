@@ -18,6 +18,7 @@ from manager.placement import (
     AccountFacts,
     ActiveMachineInfo,
     GPU_UTIL_CEILING,
+    VllmVramShort,
     fit,
     instance_plan,
     vram_shares,
@@ -418,8 +419,30 @@ class TestPlacement(unittest.TestCase):
         tiny_vllm = ModelEntry(
             **{**vllm_e.__dict__, "vram_gib": 4.0}
         )
-        with self.assertRaises(ValueError):
+        with self.assertRaises(VllmVramShort) as short:
             vram_shares([tiny_vllm, huge_comfy], 96.0)
+        self.assertEqual((short.exception.need_gib, short.exception.give_gib), (4.0, 0.0))  # nothing left at all
+        self.assertIn("只能给它们 0.0 GB", str(short.exception))
+
+    def test_a_language_model_that_would_get_less_than_its_figure_is_refused_with_the_numbers(self) -> None:
+        # A100 (40 GB): the image model's 20 GB leave 0.92 x 40 - 20 = 16.8 GB for qwen3-8b-fp8's 18 GB.
+        draft = _draft([PresetMachineDraft(account="acct1@example.test", gpu="A100", models=["qwen-image-2.1-uc", "qwen3-8b-fp8"])])
+        res = fit(draft, catalog=self.catalog, catalog_error=None, accounts={"acct1@example.test": _ok_account()}, active_machines=[])
+        self.assertFalse(res.ok)
+        self.assertEqual(
+            [(r.code, r.message) for r in res.machines[0].reasons],
+            [(FitReasonCode.vram_over, "机器 1 语言模型显存需要 18 GB，这张 40 GB 的卡按 92% 上限减去同机其他模型的 20 GB 后只能给它们 16.8 GB")],
+        )
+        # Without a language model the card alone bounds a machine, as before: the image model alone fits.
+        alone = _draft([PresetMachineDraft(account="acct1@example.test", gpu="A100", models=["qwen-image-2.1-uc"])])
+        self.assertTrue(fit(alone, catalog=self.catalog, catalog_error=None, accounts={"acct1@example.test": _ok_account()}, active_machines=[]).ok)
+
+    def test_language_models_may_take_exactly_what_the_ceiling_leaves(self) -> None:
+        llm = self.catalog.models["qwen3-8b-fp8"]
+        at = GPU_UTIL_CEILING * 96.0  # 88.32 on a G4
+        self.assertAlmostEqual(vram_shares([ModelEntry(**{**llm.__dict__, "vram_gib": at})], 96.0)[llm.id], GPU_UTIL_CEILING, places=4)
+        with self.assertRaises(VllmVramShort):
+            vram_shares([ModelEntry(**{**llm.__dict__, "vram_gib": at + 0.01})], 96.0)
 
     def test_partial_redeploy_ignores_non_starting_sibling_account_errors(self) -> None:
         draft = _draft(
@@ -560,6 +583,8 @@ class TestPlacement(unittest.TestCase):
         )
         self.assertFalse(res.ok)
         self.assertIn(FitReasonCode.vram_over, [r.code for r in res.reasons])
+        self.assertIn("语言模型显存需要 4 GB，这张 96 GB 的卡按 92% 上限减去同机其他模型的 90 GB 后只能给它们 0.0 GB",
+                      [r.message for r in res.reasons][0])
 
 
 if __name__ == "__main__":

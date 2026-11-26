@@ -6,7 +6,11 @@ Before a paid run, the zero-unit tests for the same paths must pass, and a Colab
 in with the colab CLI (the run takes the account from the CLI's keyring, `seed_keyring_account`):
 
     TMPDIR="$PWD/.pp/tmp/rt-tmp" PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 -m unittest -v \\
-        tests.real.test_real_image_cpu tests.real.test_real_native_ui_cpu tests.real.test_real_video_cpu
+        tests.real.test_real_paid_steps_cpu tests.real.test_real_image_cpu tests.real.test_real_native_ui_cpu \\
+        tests.real.test_real_video_cpu
+
+test_real_paid_steps_cpu runs this test's own post-deployment step functions at no cost, against a local
+CPU ComfyUI whose heavy model nodes are stand-ins; a mistake in a step function fails there first.
 
 Run (spends compute units; hard ceiling 100, approved for this combined run):
 
@@ -22,7 +26,8 @@ What it does, in order (the manager started as production starts it, its gateway
   1. Refuses unless the account has no assignment. One deployment of qwen-image-2.1-uc and minimax-h3 on
      one machine through the page's API, with a run-only catalog (paid.GpuChoice; every difference from the
      product's configuration is said at the start and in the final line):
-       - VRAM: the catalog figures (60 + 80 GB) exceed the G4's 96 GB, so both are lowered in proportion;
+       - VRAM: the catalog figures (20 + 80 GB) exceed the G4's 96 GB, so both are lowered in proportion
+         (to 17.6 and 70.6 GB, within the 88.3 GB the agent's preflight accepts for a G4);
        - deploy deadline: the plan takes the largest of its models' deadlines (90 min) and the VM agent
          applies it to the whole sequential deployment (two downloads of 55 and 74 GB, a 14 GB conversion,
          the runtime install, two starts and smokes), so both are set to the sum, 150 min;
@@ -31,13 +36,17 @@ What it does, in order (the manager started as production starts it, its gateway
      attempt logged with its outcome and time.
   2. Once assigned: running within the plan's deploy deadline (150 min) plus 15 min for bootstrap.
   3. The machine's own figures: hourly rate, VRAM, RAM, disk.
-  4. Image phase: every image check of test_real_image_gpu: the gateway's 401, three images through the
-     client, three through the 生成 endpoints, the page in a browser, the native interface from 127.0.0.1
-     and localhost, and the gateway self-test.
-  5. Video phase: every video check of test_real_video_gpu: the gateway's 401 and one smallest-settings
-     video through the client with its MP4 checked.
-  6. Last, the offline idle release: the VM's idle limit set to 1 minute, the manager stopped, the VM must
-     release itself within 210 s. The machine is released only here, or on any earlier exit.
+  4. Image phase: every image check of test_real_image_gpu (its image_steps with each image's size, then
+     the self-test file gone from the VM): the gateway's 401, three images through the client, three through
+     the 生成 endpoints, the page in a browser, the native interface from 127.0.0.1 and localhost, and the
+     gateway self-test.
+  5. Video phase: every video check of test_real_video_gpu (its video_steps with the video's size and
+     length): the gateway's 401 and one smallest-settings video through the client with its MP4 checked.
+  Then the run ends: the session stops the machine through the manager and proves the release (below); the
+  offline idle self-release is shown by the language-model run (test_real_llm_gpu).
+Steps 3-5 are after_deploy, which the zero-unit run (test_real_paid_steps_cpu) executes whole at no cost, on
+one machine holding both models, with scripted SSH answers and a stand-in account; only this run shows the
+real images' and video's sizes, the files really left on the VM, and the machine's real figures and rate.
 The two ComfyUI instances share the GPU's memory, and neither can make the other release it: by default
 ComfyUI keeps the models it used loaded, frees only its own, and sees the other process's use only as less
 free memory, and the agent runs the two smoke tests one after the other. With --disable-smart-memory
@@ -75,7 +84,6 @@ from typing import Any
 
 from manager import netinfo
 from manager.contract import PresetDraft, PresetMachineDraft
-from scripts.gate.ui_shots import _HeadlessChrome
 from tests.real import say, seed_keyring_account
 from tests.real import test_real_image_gpu as image_checks
 from tests.real import test_real_video_gpu as video_checks
@@ -106,40 +114,28 @@ RUN_ONLY = (
 )
 
 
-def _image_phase(session: PaidSession, app: Any, mport: int, gport: int, key: str, lan_ip: str, mid: str, run_dir: Path) -> None:
-    image_checks._gateway_refuses_without_key(session, lan_ip, gport)
-    image_checks._through_client(session, lan_ip, gport, key, run_dir / "image-client")
-    image_checks._through_generate_endpoints(session, mport, mid, run_dir / "image-page")
-    chrome = _HeadlessChrome(run_dir / "chrome")
-    with chrome as cdp:
-        image_checks._page_shows_a_real_result(session, cdp, mport, mid, run_dir / "page-result.png")
-        image_checks._native_interface(session, app, cdp, chrome, mport, gport, key)
-    image_checks._gateway_self_test(session, app, mport, mid)
-
-
-def _video_phase(session: PaidSession, gport: int, key: str, lan_ip: str, run_dir: Path) -> None:
-    video_checks._gateway_refuses_without_key(session, lan_ip, gport)
-    video_checks._generate_smallest(session, lan_ip, gport, key, run_dir / "video-client")
+def after_deploy(session: PaidSession, app: Any, srv: Any, mid: str, run_dir: Path, *, image_check: Any, video_check: Any) -> None:
+    """Everything this run does once its machine is running (steps 3-5); test_real_paid_steps_cpu calls it at
+    no cost with scripted SSH and account answers and no size checks (the stand-ins cannot give the sizes)."""
+    report_machine(session, app, mid)
+    session.require_room(image_checks.STEPS_MINUTES + video_checks.STEPS_MINUTES, "the image and video checks")
+    lan_ip = netinfo.detect_lan_ip() or "127.0.0.1"
+    gport, key = app.gateway.bound_port, app.key_store.current_key()
+    image_checks.image_steps(session, app, srv.bound_port, gport, key, lan_ip, mid, run_dir, check=image_check)
+    image_checks.no_self_test_files_on_vm(session, app, mid)
+    session.require_room(video_checks.STEPS_MINUTES, "the video checks")
+    video_checks.video_steps(session, gport, key, lan_ip, run_dir, check=video_check)
 
 
 def _run(session: PaidSession, cfg: Any, email: str, run_dir: Path, gpu: str) -> None:
     app, srv = start_manager(cfg)
     session.attach(app)  # on any exit its machine is stopped through the manager's own stop path
     try:
-        mport, gport, key = srv.bound_port, app.gateway.bound_port, app.key_store.current_key()
-        lan_ip = netinfo.detect_lan_ip() or "127.0.0.1"
         draft = PresetDraft(name="合并验收", idle_minutes=IDLE_MINUTES, machines=[PresetMachineDraft(account=email, gpu=gpu, models=list(MODELS))])
-        mid = deploy_and_wait(session, app, mport, draft, max_alloc_attempts=None)  # the manager's whole window
-        report_machine(session, app, mid)
-        session.require_room(image_checks.STEPS_MINUTES + video_checks.STEPS_MINUTES, "the image and video checks and the release")
-        _image_phase(session, app, mport, gport, key, lan_ip, mid, run_dir)
-        session.require_room(video_checks.STEPS_MINUTES, "the video checks and the release")
-        _video_phase(session, gport, key, lan_ip, run_dir)
-        target = image_checks._set_idle_limit_one_minute(app, mid)
+        mid = deploy_and_wait(session, app, srv.bound_port, draft, max_alloc_attempts=None)  # the manager's whole window
+        after_deploy(session, app, srv, mid, run_dir, image_check=image_checks.check_size, video_check=video_checks.check_video)
     finally:
         stop_manager(app, srv)
-    app.ssh.stop_master(target)
-    image_checks._wait_for_self_release(session)
 
 
 def main() -> int:

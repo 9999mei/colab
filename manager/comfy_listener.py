@@ -1,10 +1,11 @@
-"""A loopback listener that serves one ComfyUI instance's whole HTTP + WebSocket interface at root.
+"""A listener that serves one ComfyUI instance's whole HTTP + WebSocket interface at root.
 
-It binds 127.0.0.1 on a port the OS assigns (port 0: nothing can collide, so no holder lookup), so
-the native ComfyUI page gets its own browser origin, separate from the management API. A request is
-accepted only when Host is 127.0.0.1 or localhost with this port and Origin, when present, is this
-listener's own origin; a WebSocket upgrade must carry that Origin. ComfyUI itself refuses a loopback
-Host whose Origin differs (server.py:204-242 at the pinned commit), which is why Host, Origin, and the
+It binds 0.0.0.0 on a port the OS assigns (port 0: nothing can collide, so no probe and no address reuse),
+so the native ComfyUI page gets its own browser origin, separate from the management API. Who may use it is
+the one rule of manager/local_access.py, applied by manager/local_listener.py: loopback always, a private
+address only while LAN access is on; Host must be the arrival address with this port, Origin when present
+this listener's own origin, and a WebSocket upgrade must carry it. ComfyUI itself refuses a loopback Host
+whose Origin differs (server.py:204-242 at the pinned commit), which is why Host, Origin, and the
 fetch-metadata headers are forwarded unchanged. While the instance is temporarily not forwardable the
 listener stays on its port and answers 503 with a short reason. Logic layer: lifecycle is decided by
 the caller.
@@ -12,14 +13,16 @@ the caller.
 
 from __future__ import annotations
 
+import socket
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from manager import proxy
-from manager.gateway import DROP_HEADERS, WS_DROP_HEADERS, ThreadingHTTPServer
-from manager.http_handler import KeepAliveHandler
+from manager.gateway import DROP_HEADERS, WS_DROP_HEADERS
+from manager.local_listener import LocalHandler, LocalHTTPServer
 from manager.proxy import ProxyRequest, UpstreamUnreachableError
 
 # The gateway's hop-by-hop lists without its API-key headers: this listener has no key of its own.
@@ -34,26 +37,13 @@ class _Target:
     reason: str
 
 
-def check_request(headers: Any, port: int) -> str | None:
-    """None when Host/Origin are acceptable for this listener, else the refusal reason."""
-    host = (headers.get("Host") or "").strip().lower()
-    if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
-        return f"Host {host!r} 不是本监听的回环地址"
-    origin = (headers.get("Origin") or "").strip().lower()
-    upgrade = (headers.get("Upgrade") or "").strip().lower() == "websocket"
-    if upgrade and not origin:
-        return "WebSocket 升级必须带本监听自己的 Origin"
-    if origin and origin != f"http://{host}":
-        return f"Origin {origin!r} 不是本监听自己的来源 http://{host}"
-    return None
-
-
 class ComfyListener:
-    """One instance's listener: open on a free loopback port, then forward to a socket or answer 503."""
+    """One instance's listener: open on a free port, then forward to a socket or answer 503."""
 
-    def __init__(self, *, reason: str = "实例暂不可用") -> None:
+    def __init__(self, *, lan_enabled: Callable[[], bool], reason: str = "实例暂不可用") -> None:
+        self._lan_enabled = lan_enabled
         self._target = _Target(sock_path=None, reason=reason)
-        self._httpd: ThreadingHTTPServer | None = None
+        self._httpd: LocalHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     @property
@@ -72,11 +62,15 @@ class ComfyListener:
     def set_unavailable(self, reason: str) -> None:
         self._target = _Target(sock_path=None, reason=reason)
 
+    def close_lan_connections(self, keep: socket.socket | None = None) -> None:
+        if self._httpd is not None:
+            self._httpd.close_lan_connections(keep)
+
     def open(self) -> int:
-        """Bind 127.0.0.1:0 and start serving; OSError propagates to the caller as the reason."""
+        """Bind 0.0.0.0:0 and start serving; OSError propagates to the caller as the reason."""
         listener = self
 
-        class Handler(KeepAliveHandler):
+        class Handler(LocalHandler):
             timeout = 60.0
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -93,7 +87,8 @@ class ComfyListener:
                     self.wfile.flush()
 
             def _dispatch(self) -> None:
-                refusal = check_request(self.headers, listener.port)
+                is_ws = (self.headers.get("Upgrade") or "").strip().lower() == "websocket"
+                refusal = self.refusal(origin_required=is_ws)
                 if refusal is not None:
                     self.close_connection = True
                     self._text(403, refusal)
@@ -113,7 +108,6 @@ class ComfyListener:
                     content_length=int(cl_raw) if cl_raw and cl_raw.strip().isdigit() else None,
                     chunked_request="chunked" in te,
                 )
-                is_ws = (self.headers.get("Upgrade") or "").strip().lower() == "websocket"
                 try:
                     if is_ws:
                         proxy.forward_websocket(target.sock_path, req, self, drop_headers=WEBSOCKET_DROP_HEADERS)
@@ -131,7 +125,7 @@ class ComfyListener:
             do_HEAD = _dispatch
             do_OPTIONS = _dispatch
 
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._httpd = LocalHTTPServer(("0.0.0.0", 0), Handler, lan_enabled=self._lan_enabled)
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
             kwargs={"poll_interval": 0.1},

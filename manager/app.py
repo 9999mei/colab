@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import socket
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -48,6 +49,8 @@ from manager.contract import (
     ModelKind,
     OAuthStartRequest,
     OAuthStartResponse,
+    PageAccessRequest,
+    PageAccessView,
     PingView,
     PresetCheckRequest,
     PresetCreateResponse,
@@ -75,6 +78,7 @@ from manager.generate import GENERATE_KINDS, GenerateService
 from manager.hf_resolve import Resolver
 from manager.monitor import Monitor
 from manager.oauth import OAuthManager
+from manager.page_access import PageAccess, SettingNotSaved
 from manager.presets import PresetManager, PresetRecord, same_draft
 from manager.ssh_link import SshLink
 from manager.store import JsonStore
@@ -164,9 +168,11 @@ class ManagerApp:
             project_root=config.project_root,
         )
         self.generate = GenerateService(deploy=deploy, project_root=config.project_root)
+        self.page_access = PageAccess(store)
         # Wired here, in the app's own construction, so every way of building the app (from_config,
         # the real-test harness, the screenshot tool's live server) gets the same listeners.
-        self.listeners = ComfyUiListeners()
+        self.listeners = ComfyUiListeners(lan_enabled=self.page_access.enabled)
+        self.page_access.add_cut(self.listeners.close_lan_connections)
         deploy.observe_routes(self.listeners.apply)
 
     @classmethod
@@ -237,6 +243,7 @@ class ManagerApp:
 
     def startup(self, *, start_gateway: bool = True, start_monitor: bool = True) -> None:
         """Run startup self-check, load catalog, import keyring once, adopt state, start services."""
+        self.page_access.load()
         self._self_check_fn()
         self.catalog_store.reload()
         self.accounts.import_keyring_once(export_fn=self._export_keyring_fn)
@@ -268,7 +275,7 @@ class ManagerApp:
         )
 
     def ping(self) -> PingView:
-        return PingView(ok=True, pid=os.getpid())
+        return PingView(ok=True, pid=os.getpid(), lan_url=self.page_access.view(self._lan_ip_fn()).lan_url)
 
     def state(self) -> StateView:
         catalog_view = self.catalog.catalog_view()
@@ -390,6 +397,7 @@ class ManagerApp:
             presets=preset_views,
             machines=machine_views,
             gateway=gateway_view,
+            page_access=self.page_access.view(lan_ip),
             unmanaged=unmanaged_views,
             todo=todos,
         )
@@ -590,6 +598,14 @@ class ManagerApp:
 
     def update_idle(self, machine_id: str, req: IdleUpdateRequest) -> None:
         self.deploy.update_idle(machine_id, req.idle_minutes)
+
+    def set_page_access(self, req: PageAccessRequest, keep: socket.socket | None = None) -> PageAccessView:
+        """局域网访问管理页; `keep` is the switching request's own connection (closed after its answer)."""
+        try:
+            self.page_access.set(req.lan_enabled, keep)
+        except SettingNotSaved as exc:
+            raise ApiError(ErrorCode.internal, str(exc)) from exc
+        return self.page_access.view(self._lan_ip_fn())
 
     def release_unmanaged(self, req: UnmanagedReleaseRequest) -> UnmanagedReleaseResponse:
         """Synchronously release an unmanaged endpoint on the HTTP worker thread (M1)."""

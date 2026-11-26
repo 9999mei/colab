@@ -25,6 +25,9 @@ from the real backend code) and from the current state fixture, with the manager
   GET    /api/generate/{m}/{e}/media?...       a small PNG (image) or an empty MP4 body (video)
   GET    /api/generate/{m}/{e}/ws?clientId=    WebSocket (Origin required); frames are sent only on
   POST   /__fixture/ws {client_id, count}        request: the next `count` frames, or all when null
+  PUT    /api/page-access                      500 internal: the manager's answer when the setting cannot be
+                                               saved, stating the state's value as the one in force (the page
+                                               must redraw the switch from the state, not from the click)
 
 Stdlib only (runs inside the screenshot tool).
 """
@@ -47,6 +50,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _GENERATE = re.compile(r"^/api/generate/(?P<m>[^/]+)/(?P<e>[^/]+)/(?P<what>schema|jobs|upload|media|ws)$")
 _MODEL = re.compile(r"^/api/catalog/models/(?P<id>[^/]+)$")
+# The one request rule's refusal for a page request without Origin, as the manager's page renders it
+# ("禁止访问：" + manager.local_access.ORIGIN_MISSING); stdlib only here, so the text is repeated.
+_ORIGIN_MISSING = "禁止访问：缺少 Origin：此请求只接受来自页面的请求"
 
 
 def _tiny_png() -> bytes:
@@ -102,6 +108,10 @@ class FixtureApi:
             return self._json(handler, 200, {"sent": self.release_frames(body.get("client_id", ""), body.get("count"))})
         if path.startswith("/api/catalog/"):
             return self._catalog_route(handler, method, path, body)
+        if path == "/api/page-access" and method == "PUT":
+            in_force = "开启" if self._state()["page_access"]["lan_enabled"] else "关闭"
+            message = f"设置未能保存，当前生效：{in_force}。原因：[Errno 28] No space left on device"
+            return self._json(handler, 500, self._error("internal", message))
         match = _GENERATE.match(path)
         if match:
             return self._generate_route(handler, method, unquote(match["m"]), unquote(match["e"]), match["what"], body)
@@ -183,7 +193,7 @@ class FixtureApi:
             return self._json(handler, 200, self._generate[self._jobs_fixture(machine_id, entry_id, kind)])
         if what == "upload":
             if not (handler.headers.get("Origin") or "").strip():
-                return self._json(handler, 403, self._error("forbidden_origin", "此接口只接受来自管理页的请求（缺少 Origin）"))
+                return self._json(handler, 403, self._error("forbidden_origin", _ORIGIN_MISSING))
             return self._json(handler, 200, dict(self._generate["upload"], name=self._uploaded_name(handler)))
         if what == "media":
             if kind == "video":
@@ -218,7 +228,7 @@ class FixtureApi:
 
     def _websocket(self, handler: BaseHTTPRequestHandler) -> None:
         if not (handler.headers.get("Origin") or "").strip():
-            return self._json(handler, 403, self._error("forbidden_origin", "此接口只接受来自管理页的请求（缺少 Origin）"))
+            return self._json(handler, 403, self._error("forbidden_origin", _ORIGIN_MISSING))
         key = handler.headers.get("Sec-WebSocket-Key", "")
         client_id = (parse_qs(urlsplit(handler.path).query).get("clientId") or [""])[0]
         accept = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode()).digest()).decode()

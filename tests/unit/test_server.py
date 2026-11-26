@@ -1,4 +1,4 @@
-"""Unit tests for manager/app.py, manager/server.py, manager/__main__.py, and NB-4 (9 tests)."""
+"""Unit tests for manager/app.py, manager/server.py, manager/__main__.py, and NB-4."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 from typing import Any
 from urllib.parse import quote
 
@@ -44,13 +45,18 @@ from manager.monitor import Monitor
 from manager.oauth import OAuthManager
 from manager.presets import PresetManager
 from manager.procs import PortHolder
-from manager.http_handler import KeepAliveHandler
+from manager.local_listener import LocalHandler, LocalHTTPServer
 from manager.server import ManagerServer, ROUTES, STATIC_FILES
 from manager.ssh_link import SshLink
 from manager.store import JsonStore
 from manager.vm import VmStatus
 from tests.fixtures.catalog import write_catalog_copy
 from tests.fixtures.fakes import FakeRunner, start_unix_http_server
+from tests.fixtures.lan import WS_HEADERS, RawClient, private_ip
+
+# The LAN address the app is told it has (a private one, so the page's LAN URL is offered); the LAN flow tests
+# connect through this machine's real private address instead.
+LAN_IP = "192.168.1.20"
 
 
 def _make_config(base: Path, *, manager_port: int = 0, gateway_port: int = 0) -> Config:
@@ -140,6 +146,27 @@ def _seed_account(
         )
 
 
+def _running_image_instance(app: ManagerApp, sock_path: Path) -> str:
+    """A running qwen-image instance forwarding to `sock_path`, its route published (which opens its listener)."""
+    _seed_account(app, "a1@example.test", eligible=("G4",))
+    pid = app.presets.create(
+        PresetDraft(name="生图", idle_minutes=30, machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen-image-2.1-uc"])])
+    )
+    mid = app.deploy.start_preset(pid)[0]
+    app.deploy.apply_allocation_result(mid, AllocationResult(ok=True, assignment=_mk_assign("m-s-gen")))
+    wf = app.config.project_root / "comfy_assets" / "workflows" / "qwen_image_auto_api.json"
+    with app.deploy._lock:
+        m = app.deploy._machines[mid]
+        m.phase = MachinePhase.running
+        m.workflow_sha256 = {"qwen_image_auto_api.json": hashlib.sha256(wf.read_bytes()).hexdigest()}
+        m.instances[0].state = InstanceState.ready
+        m.instances[0].forward_ready = True
+        m.instances[0].sock_path = str(sock_path)
+    app.listeners.start()
+    app.deploy.refresh_routes()  # the publication that opens the instance's listener
+    return mid
+
+
 def _build_app(
     base: Path,
     *,
@@ -210,7 +237,7 @@ def _build_app(
         "ssh": ssh,
         "gateway": gateway,
         "monitor": monitor,
-        "lan_ip_fn": lambda: "192.0.2.20",
+        "lan_ip_fn": lambda: LAN_IP,
         "unassign_fn": unassign_cb,
         "list_fn": list_cb,
         "self_check_fn": lambda: None,
@@ -220,7 +247,7 @@ def _build_app(
     if test_llm_fn is not None:
         kwargs["test_llm_fn"] = test_llm_fn
     app = ManagerApp(**kwargs)
-    srv = ManagerServer(app, host="127.0.0.1", port=0)
+    srv = ManagerServer(app, port=0)
     return app, srv, fake_runner
 
 
@@ -302,10 +329,17 @@ class TestManagerServer(unittest.TestCase):
             finally:
                 srv.stop()
 
-    def test_handler_follows_the_keep_alive_rule(self) -> None:
+    def test_built_on_the_shared_listener_on_the_wildcard_address(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             _, srv, _ = _build_app(Path(td))
-            self.assertTrue(issubclass(srv._handler_cls, KeepAliveHandler))
+            self.assertTrue(issubclass(srv._handler_cls, LocalHandler))
+            srv.start()
+            try:
+                self.assertIsInstance(srv._httpd, LocalHTTPServer)
+                assert srv._httpd is not None
+                self.assertEqual(srv._httpd.server_address[0], "0.0.0.0")
+            finally:
+                srv.stop()
 
     def test_registered_static_assets_served_with_type_and_missing_is_404(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -316,7 +350,7 @@ class TestManagerServer(unittest.TestCase):
                 target = web_dir / filename
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(f"/* {filename} */", encoding="utf-8")
-            srv = ManagerServer(app, host="127.0.0.1", port=0, web_dir=web_dir)
+            srv = ManagerServer(app, port=0, web_dir=web_dir)
             srv.start()
             try:
                 p = srv.bound_port
@@ -346,7 +380,7 @@ class TestManagerServer(unittest.TestCase):
             srv.start()
             try:
                 p = srv.bound_port
-                self.assertEqual(len(ROUTES), 34)
+                self.assertEqual(len(ROUTES), 35)
 
                 # Static index.html + ping
                 st_idx, html = self._req(p, "GET", "/")
@@ -409,7 +443,7 @@ class TestManagerServer(unittest.TestCase):
                 state = StateView.model_validate_json(b_state)
                 self.assertEqual(len(state.presets), 1)
                 self.assertEqual(len(state.machines), 1)
-                self.assertEqual(state.gateway.lan_url, f"http://192.0.2.20:{app.config.gateway_port}")
+                self.assertEqual(state.gateway.lan_url, f"http://{LAN_IP}:{app.config.gateway_port}")
 
                 st_log, b_log = self._req(p, "GET", f"/api/machines/{mid}/log?after=0")
                 self.assertEqual(st_log, 200)
@@ -992,22 +1026,7 @@ class TestManagerServer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             app, srv, _ = _build_app(Path(td))
             fake = start_unix_http_server(Path(td) / "inst.sock", _Instance)
-            _seed_account(app, "a1@example.test", eligible=("G4",))
-            pid = app.presets.create(
-                PresetDraft(name="生图", idle_minutes=30, machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen-image-2.1-uc"])])
-            )
-            mid = app.deploy.start_preset(pid)[0]
-            app.deploy.apply_allocation_result(mid, AllocationResult(ok=True, assignment=_mk_assign("m-s-gen")))
-            wf = app.config.project_root / "comfy_assets" / "workflows" / "qwen_image_auto_api.json"
-            with app.deploy._lock:
-                m = app.deploy._machines[mid]
-                m.phase = MachinePhase.running
-                m.workflow_sha256 = {"qwen_image_auto_api.json": hashlib.sha256(wf.read_bytes()).hexdigest()}
-                m.instances[0].state = InstanceState.ready
-                m.instances[0].forward_ready = True
-                m.instances[0].sock_path = str(fake.sock_path)
-            app.listeners.start()
-            app.deploy.refresh_routes()  # the publication that opens the instance's listener
+            mid = _running_image_instance(app, fake.sock_path)
             srv.start()
             try:
                 p = srv.bound_port
@@ -1146,7 +1165,7 @@ class TestManagerServer(unittest.TestCase):
                 return app
 
             def _srv_factory(a: ManagerApp) -> ManagerServer:
-                srv = ManagerServer(a, host="127.0.0.1", port=0)
+                srv = ManagerServer(a, port=0)
                 orig_start = srv.start
 
                 def _wrapped_start() -> None:
@@ -1210,7 +1229,6 @@ class TestManagerServer(unittest.TestCase):
                     app_factory=lambda _c: _build_app(base / "busy_app", gateway_port=0)[0],
                     server_factory=lambda a: ManagerServer(
                         a,
-                        host="127.0.0.1",
                         port=busy_port,
                         port_holder_fn=lambda p, **_kw: PortHolder(
                             pid=4321, cmdline="python old.py", description="pid 4321 python old.py"
@@ -1277,7 +1295,7 @@ class TestManagerServer(unittest.TestCase):
                 app.deploy._persist_locked()
                 app.deploy._republish_routes()
 
-            srv = ManagerServer(app, host="127.0.0.1", port=0)
+            srv = ManagerServer(app, port=0)
             srv.start()
             try:
                 p = srv.bound_port
@@ -1355,7 +1373,7 @@ class TestManagerServer(unittest.TestCase):
                 app.deploy._persist_locked()
                 app.deploy._republish_routes()
 
-            srv = ManagerServer(app, host="127.0.0.1", port=0)
+            srv = ManagerServer(app, port=0)
             srv.start()
             try:
                 p = srv.bound_port
@@ -1386,6 +1404,142 @@ class TestManagerServer(unittest.TestCase):
                 self.assertEqual(len(cleanup_calls), 2)
             finally:
                 srv.stop()
+
+    def _page_access(self, port: int, body: Any, *, host: str | None = None, json_header: bool = True) -> tuple[int, Any]:
+        st, raw = self._req(port, "PUT", "/api/page-access", body=body, host=host, json_header=json_header)
+        return st, json.loads(raw)
+
+    def test_page_access_route_and_its_one_source(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, srv, _ = _build_app(Path(td))
+            srv.start()
+            try:
+                p = srv.bound_port
+                self.assertEqual(self._page_access(p, {"lan_enabled": True}), (200, {"lan_enabled": True, "lan_url": f"http://{LAN_IP}:{p}"}))
+                state = StateView.model_validate_json(self._req(p, "GET", "/api/state")[1])
+                ping = json.loads(self._req(p, "GET", "/api/ping")[1])
+                self.assertEqual(state.page_access.model_dump(), {"lan_enabled": True, "lan_url": f"http://{LAN_IP}:{p}"})
+                self.assertEqual(ping["lan_url"], state.page_access.lan_url)
+                for bad in ({"lan_enabled": "true"}, {"lan_enabled": 1}, {"lan_enabled": True, "x": 1}, {}):
+                    st, doc = self._page_access(p, bad)
+                    self.assertEqual((st, doc["error"]["code"]), (400, "invalid_request"), bad)
+                st, doc = self._page_access(p, {"lan_enabled": False}, json_header=False)
+                self.assertEqual((st, doc["error"]["code"]), (415, "unsupported_media_type"))
+                self.assertEqual(self._page_access(p, {"lan_enabled": False}), (200, {"lan_enabled": False, "lan_url": None}))
+                self.assertIsNone(json.loads(self._req(p, "GET", "/api/ping")[1])["lan_url"])
+            finally:
+                srv.stop()
+
+    def test_switching_off_from_a_lan_client_answers_it_then_closes_every_lan_connection(self) -> None:
+        ip = private_ip()
+        upstream_eof = threading.Event()
+
+        class _Instance(http.server.BaseHTTPRequestHandler):
+            """The native interface's and the 生成 stream's other end: holds a WebSocket open until EOF."""
+
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_a: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/ws?"):
+                    self.send_response(101)
+                    self.send_header("Upgrade", "websocket")
+                    self.send_header("Connection", "Upgrade")
+                    self.end_headers()
+                    while self.connection.recv(4096):
+                        pass
+                    upstream_eof.set()
+                    self.close_connection = True
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        with tempfile.TemporaryDirectory() as td:
+            app, srv, _ = _build_app(Path(td))
+            fake = start_unix_http_server(Path(td) / "inst.sock", _Instance)
+            self.addCleanup(fake.close)
+            mid = _running_image_instance(app, fake.sock_path)
+            self.addCleanup(app.listeners.stop)
+            srv.start()
+            self.addCleanup(srv.stop)
+            p = srv.bound_port
+            lp = StateView.model_validate_json(self._req(p, "GET", "/api/state")[1]).machines[0].instances[0].comfy_ui.port
+            assert lp is not None
+            self.assertEqual(self._page_access(p, {"lan_enabled": True})[0], 200)
+
+            def lan(port: int) -> RawClient:
+                c = RawClient(ip, port)
+                self.addCleanup(c.close)
+                return c
+
+            page = lan(p)
+            self.assertEqual(page.get("/api/ping")[0], 200)  # type: ignore[index]
+            stream = lan(p)
+            ws = f"/api/generate/{mid}/qwen-image-2.1-uc/ws?clientId=tab-lan"
+            self.assertEqual(stream.get(ws, headers=f"{WS_HEADERS}Origin: http://{stream.host}\r\n"), (101, b""))
+            native = lan(lp)
+            self.assertEqual(native.get("/"), (200, b"ok"))
+            caller = lan(p)
+            answer = caller.request(
+                "PUT", "/api/page-access", headers="Content-Type: application/json\r\n", body=b'{"lan_enabled": false}'
+            )
+            assert answer is not None
+            self.assertEqual((answer[0], json.loads(answer[1])), (200, {"lan_enabled": False, "lan_url": None}))
+            self.assertTrue(caller.ended_by_server())
+            self.assertTrue(page.ended_by_server())
+            self.assertTrue(stream.ended_by_server())
+            self.assertTrue(upstream_eof.wait(5), "the 生成 stream's bridge kept the instance side open")
+            self.assertTrue(native.ended_by_server())
+            self.assertIsNone(lan(p).get("/api/ping"))
+            self.assertIsNone(lan(lp).get("/"))
+            self.assertEqual(self._req(p, "GET", "/api/ping")[0], 200)  # loopback as before
+
+    def test_a_setting_that_cannot_be_saved(self) -> None:
+        ip = private_ip()
+        with tempfile.TemporaryDirectory() as td:
+            app, srv, _ = _build_app(Path(td))
+            srv.start()
+            self.addCleanup(srv.stop)
+            p = srv.bound_port
+            self.assertEqual(self._page_access(p, {"lan_enabled": True})[0], 200)
+            page = RawClient(ip, p)
+            self.addCleanup(page.close)
+            self.assertEqual(page.get("/api/ping")[0], 200)  # type: ignore[index]
+            with mock.patch.object(app.store, "update", side_effect=OSError(28, "No space left on device")):
+                st, doc = self._page_access(p, {"lan_enabled": False})
+                self.assertEqual((st, doc["error"]["code"]), (500, "internal"))
+                self.assertIn("设置未能保存，当前生效：关闭（仅本次运行有效，管理器重启后会恢复为开启）", doc["error"]["message"])
+                self.assertTrue(page.ended_by_server())  # off took effect although it was not saved
+                st, doc = self._page_access(p, {"lan_enabled": True})
+                self.assertEqual((st, doc["error"]["code"]), (500, "internal"))
+                self.assertIn("当前生效：关闭。原因：", doc["error"]["message"])
+            state = StateView.model_validate_json(self._req(p, "GET", "/api/state")[1])
+            self.assertFalse(state.page_access.lan_enabled)
+            self.assertIsNone(RawClient(ip, p).get("/api/ping"))
+
+    def test_cli_entry_refuses_a_stored_setting_that_is_not_true_or_false(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            app = _build_app(base / "app")[0]
+            app.config.state_path.parent.mkdir(parents=True, exist_ok=True)
+            app.config.state_path.write_text(json.dumps({"lan_access": "yes"}), encoding="utf-8")
+            err = io.StringIO()
+            rc = cli_main.main(
+                [],
+                config=_make_config(base / "cli"),
+                app_factory=lambda _c: app,
+                server_factory=lambda a: ManagerServer(a, port=0),
+                stderr=err,
+                install_signals=False,
+            )
+            self.assertEqual(rc, 1)
+            self.assertTrue(err.getvalue().startswith("启动失败："), err.getvalue())
+            self.assertIn("lan_access", err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
 
 
 if __name__ == "__main__":

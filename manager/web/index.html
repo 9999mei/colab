@@ -884,6 +884,22 @@
             </div>
           </div>
 
+          <div class="field" data-slot="pa-row">
+            <div class="label">
+              <label class="check-inline" data-slot="pa-switch-wrap">
+                <input type="checkbox" data-slot="pa-switch">
+                <span>局域网访问管理页</span>
+              </label>
+            </div>
+            <span class="check-sub is-warn">开启后，同一网络（包括已连接的 VPN）里的任何设备都能部署机器、读取 API 密钥、增删账号，无需口令；只在只有自己设备的网络里开启</span>
+            <div class="copyline" data-slot="pa-url-line" hidden>
+              <code data-slot="pa-url">—</code>
+              <button type="button" class="btn btn-sm" data-action="copy-text" data-copy-target="pa-url">复制</button>
+            </div>
+            <span class="check-sub is-warn" data-slot="pa-no-addr" hidden>已开启，但本机目前没有 10.x / 172.16–31.x / 192.168.x 地址，局域网设备无法访问</span>
+            <p class="fail-line" data-slot="pa-error" role="alert" hidden></p>
+          </div>
+
           <div class="field">
             <div class="label">API Key <span class="muted">（每个请求带 <code>Authorization: Bearer &lt;Key&gt;</code> 或 <code>x-api-key: &lt;Key&gt;</code>）</span></div>
             <div class="copyline">
@@ -903,7 +919,7 @@
                 <tbody data-slot="gw-base-urls"></tbody>
               </table>
             </div>
-            <p class="note">生图与视频接口 <code>/image/&lt;模型名&gt;/*</code>、<code>/video/&lt;模型名&gt;/*</code> 与 WebSocket <code>/image/&lt;模型名&gt;/ws</code>、<code>/video/&lt;模型名&gt;/ws</code> 面向带 API Key 的客户端（请求头带 <code>Authorization: Bearer &lt;Key&gt;</code> 或 <code>x-api-key: &lt;Key&gt;</code>）。要用原生 ComfyUI 界面，在本机管理页「生成」页选中模型后点「打开 ComfyUI」：只在这台电脑上打开、不需要 Key；局域网设备不能通过网关地址打开该界面。</p>
+            <p class="note">生图与视频接口 <code>/image/&lt;模型名&gt;/*</code>、<code>/video/&lt;模型名&gt;/*</code> 与 WebSocket <code>/image/&lt;模型名&gt;/ws</code>、<code>/video/&lt;模型名&gt;/ws</code> 面向带 API Key 的客户端（请求头带 <code>Authorization: Bearer &lt;Key&gt;</code> 或 <code>x-api-key: &lt;Key&gt;</code>）。要用原生 ComfyUI 界面，在管理页「生成」页选中模型后点「打开 ComfyUI」：不需要 Key；默认只在这台电脑上打开，开启「局域网访问管理页」后局域网设备也可打开；局域网设备不能通过网关地址打开该界面。</p>
           </div>
         </div>
 
@@ -1330,6 +1346,7 @@
 <script src="/api.js" defer></script>
 <script src="/generate.js" defer></script>
 <script src="/catalog_edit.js" defer></script>
+<script src="/page_access.js" defer></script>
 <script src="/app.js" defer></script>
 </body>
 </html>

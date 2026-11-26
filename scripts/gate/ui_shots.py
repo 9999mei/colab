@@ -35,6 +35,10 @@ from scripts.gate.colab_python import colab_python  # noqa: E402
 FIXTURE_T0_MS = 1795420800000  # Matches scripts/gate/ui_fixtures.py:_T0 (2026-11-23T08:00:00Z)
 DESKTOP_WIDTH = 1280
 MOBILE_WIDTH = 375
+# The live server's LAN address (a private one, so 局域网访问管理页 offers its URL); the fixtures use the same.
+LAN_IP = "192.168.1.20"
+RISK_SENTENCE = "开启后，同一网络（包括已连接的 VPN）里的任何设备都能部署机器、读取 API 密钥、增删账号，无需口令；只在只有自己设备的网络里开启"
+NO_ADDRESS_TEXT = "已开启，但本机目前没有 10.x / 172.16–31.x / 192.168.x 地址，局域网设备无法访问"
 
 
 
@@ -622,6 +626,33 @@ def _assert_health(label: str, health: dict[str, Any], console_errors: list[str]
         raise AssertionError(f"[{label}] desktop .tbl-wrap horizontal clipping: {health['clippedTables']}")
 
 
+_PAGE_ACCESS_ROW_JS = """(() => {
+  const row = document.querySelector('[data-slot="pa-row"]');
+  const sl = (n) => row.querySelector(`[data-slot="${n}"]`);
+  const shown = (el) => !el.hidden && el.offsetParent !== null;
+  return {
+    checked: sl("pa-switch").checked,
+    disabled: sl("pa-switch").disabled,
+    url: shown(sl("pa-url-line")) ? sl("pa-url").textContent : null,
+    noAddr: shown(sl("pa-no-addr")) ? sl("pa-no-addr").textContent : null,
+    error: shown(sl("pa-error")) ? sl("pa-error").textContent : null,
+    text: row.textContent,
+  };
+})()"""
+
+
+def _check_page_access_row(cdp: _CdpClient, label: str, *, checked: bool, url: str | None, no_addr: bool) -> dict[str, Any]:
+    """The 局域网访问管理页 row on the 网关 page shows the manager's page_access, with the risk sentence always."""
+    row = cdp.eval_js(_PAGE_ACCESS_ROW_JS)
+    want = {"checked": checked, "disabled": False, "url": url, "noAddr": NO_ADDRESS_TEXT if no_addr else None}
+    got = {k: row[k] for k in want}
+    if got != want:
+        raise AssertionError(f"[{label}] 局域网访问管理页 row shows {got}, expected {want}")
+    if RISK_SENTENCE not in row["text"]:
+        raise AssertionError(f"[{label}] 局域网访问管理页 row lacks the risk sentence")
+    return row
+
+
 def _capture_shot(
     cdp: _CdpClient,
     out_dir: Path,
@@ -766,6 +797,23 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path, chrome: _HeadlessChrome) -
                     cdp.select_tab(tab)
                     _capture_shot(cdp, out_dir, f"run-{tab}", DESKTOP_WIDTH, records)
 
+                # 局域网访问管理页 off; a switch the manager cannot save is redrawn from the manager, not the click.
+                cdp.select_tab("gateway")
+                _check_page_access_row(cdp, "run-gateway", checked=False, url=None, no_addr=False)
+                cdp.eval_js('document.querySelector(\'[data-slot="pa-switch"]\').click()')
+                cdp.wait_until(
+                    '(() => { const e = document.querySelector(\'[data-slot="pa-error"]\'); return !e.hidden && e.textContent.includes("设置未能保存，当前生效：关闭"); })()',
+                    desc="[run-gateway] failed save reported",
+                )
+                cdp.wait_until(
+                    '!document.querySelector(\'[data-slot="pa-switch"]\').disabled',
+                    desc="[run-gateway] switch usable again after the failed save",
+                )
+                row = cdp.eval_js(_PAGE_ACCESS_ROW_JS)
+                if row["checked"] or row["url"] is not None:
+                    raise AssertionError(f"[run-gateway] switch kept the click after a failed save: {row}")
+                _capture_shot(cdp, out_dir, "run-gateway-save-failed", DESKTOP_WIDTH, records)
+
                 # Legacy hash compatibility (NB-2): #tab=deploy & #tab=overview -> running; #tab=presets -> presets.
                 for legacy_hash, expect_tab in (("#tab=deploy", "running"), ("#tab=overview", "running"), ("#tab=presets", "presets")):
                     cdp.navigate_and_wait_ready(f"{base}/?fixture=run&legacy={legacy_hash[5:]}{legacy_hash}", DESKTOP_WIDTH)
@@ -781,6 +829,19 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path, chrome: _HeadlessChrome) -
                 _capture_shot(cdp, out_dir, "run-mobile", MOBILE_WIDTH, records)
                 cdp.select_tab("accounts")
                 _capture_shot(cdp, out_dir, "run-mobile-accounts", MOBILE_WIDTH, records)
+
+            elif name == "lan_on":
+                cdp.select_tab("gateway")
+                _check_page_access_row(cdp, "lan_on-gateway", checked=True, url=f"http://{LAN_IP}:8766", no_addr=False)
+                _capture_shot(cdp, out_dir, "lan_on-gateway", DESKTOP_WIDTH, records)
+                cdp.navigate_and_wait_ready(f"{base}/?fixture=lan_on&mobile=1#tab=gateway", MOBILE_WIDTH)
+                _check_page_access_row(cdp, "lan_on-gateway-mobile", checked=True, url=f"http://{LAN_IP}:8766", no_addr=False)
+                _capture_shot(cdp, out_dir, "lan_on-gateway-mobile", MOBILE_WIDTH, records)
+
+            elif name == "lan_on_noaddr":
+                cdp.select_tab("gateway")
+                _check_page_access_row(cdp, "lan_on_noaddr-gateway", checked=True, url=None, no_addr=True)
+                _capture_shot(cdp, out_dir, "lan_on_noaddr-gateway", DESKTOP_WIDTH, records)
 
             elif name == "refuse":
                 cdp.select_tab("presets")
@@ -1114,7 +1175,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         ssh=ssh,
         gateway=gateway,
         monitor=monitor,
-        lan_ip_fn=lambda: "192.0.2.20",
+        lan_ip_fn=lambda: LAN_IP,
         test_llm_fn=lambda **_kw: LlmTestResult(reply="接口正常", ttft_s=0.42, tok_per_s=81.0),
         test_image_fn=lambda **_kw: ImageTestResult(width=64, height=48, elapsed_s=1.25),
         test_video_fn=lambda **_kw: VideoTestResult(width=64, height=48, bytes_size=2048, elapsed_s=1.85),
@@ -1334,7 +1395,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
     )
     deploy.append_log(mid_vid, LogSource.engine, "engine", "ComfyUI MiniMax H3 video ready")
 
-    srv = ManagerServer(app, host="127.0.0.1", port=0)
+    srv = ManagerServer(app, port=0)
     srv.start()
     try:
         url = f"http://127.0.0.1:{srv.bound_port}/"
@@ -1448,6 +1509,24 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
             '!document.querySelector(\'[data-slot="gw-test-result"]\').hidden && document.querySelector(\'[data-slot="gw-test-result"]\').textContent.includes("测试通过（视频 64×48，耗时 1.85s）")',
             desc="gateway video route test result",
         )
+        # 局域网访问管理页 against the real backend: on shows the page's LAN URL, off hides it again.
+        _check_page_access_row(cdp, "live-gateway", checked=False, url=None, no_addr=False)
+        cdp.eval_js('document.querySelector(\'[data-slot="pa-switch"]\').click()')
+        lan_url = f"http://{LAN_IP}:{srv.bound_port}"
+        cdp.wait_until(
+            f'document.querySelector(\'[data-slot="pa-url"]\').textContent === {json.dumps(lan_url)} && !document.querySelector(\'[data-slot="pa-url-line"]\').hidden',
+            desc="live 局域网访问管理页 on shows the LAN URL",
+        )
+        _check_page_access_row(cdp, "live-gateway-on", checked=True, url=lan_url, no_addr=False)
+        if not app.page_access.enabled():
+            raise AssertionError("live 局域网访问管理页 on did not reach the manager")
+        cdp.eval_js('document.querySelector(\'[data-slot="pa-switch"]\').click()')
+        cdp.wait_until(
+            'document.querySelector(\'[data-slot="pa-url-line"]\').hidden && !document.querySelector(\'[data-slot="pa-switch"]\').checked && !document.querySelector(\'[data-slot="pa-switch"]\').disabled',
+            desc="live 局域网访问管理页 off hides the LAN URL",
+        )
+        if app.page_access.enabled():
+            raise AssertionError("live 局域网访问管理页 off did not reach the manager")
 
         # 6. + 部署设备 modal live chain: running preset disables update_preset + shows running-slot hint -> blank custom -> L4 refusal -> G4 POST /api/deploy -> auto-opens drawer without modifying presets
         cdp.select_tab("running")

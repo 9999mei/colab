@@ -1,4 +1,5 @@
-"""Unit tests for manager/comfy_listener.py: loopback guard, forwarding, 503 while unavailable."""
+"""Unit tests for manager/comfy_listener.py: built on the shared listener, forwarding, 503 while unavailable.
+The rule itself is tested in test_local_access.py, the listener mechanics in test_local_listener.py."""
 
 from __future__ import annotations
 
@@ -10,8 +11,8 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from manager.comfy_listener import ComfyListener, check_request
-from manager.http_handler import KeepAliveHandler
+from manager.comfy_listener import ComfyListener
+from manager.local_listener import LocalHandler, LocalHTTPServer
 from tests.fixtures.fakes import start_unix_http_server
 
 
@@ -58,7 +59,7 @@ class TestComfyListener(unittest.TestCase):
         _Upstream.seen = []
         self.sock = Path(self._td.name) / "up.sock"
         self.upstream = start_unix_http_server(self.sock, _Upstream)
-        self.listener = ComfyListener()
+        self.listener = ComfyListener(lan_enabled=lambda: False)
         self.port = self.listener.open()
         self.listener.set_forwarding(self.sock)
 
@@ -67,32 +68,12 @@ class TestComfyListener(unittest.TestCase):
         self.upstream.close()
         self._td.cleanup()
 
-    def test_handler_follows_the_keep_alive_rule(self) -> None:
-        assert self.listener._httpd is not None
-        self.assertTrue(issubclass(self.listener._httpd.RequestHandlerClass, KeepAliveHandler))
-
-    def test_guard_matrix(self) -> None:
-        p = 8123
-        ok = [
-            {"Host": f"127.0.0.1:{p}"},
-            {"Host": f"localhost:{p}"},
-            {"Host": f"127.0.0.1:{p}", "Origin": f"http://127.0.0.1:{p}"},
-            {"Host": f"LOCALHOST:{p}", "Origin": f"http://localhost:{p}"},
-            {"Host": f"localhost:{p}", "Origin": f"http://localhost:{p}", "Upgrade": "websocket"},
-        ]
-        refused = [
-            {"Host": f"evil.example:{p}"},
-            {"Host": f"127.0.0.1:{p + 1}"},
-            {"Host": f"192.168.1.5:{p}"},
-            {"Host": f"127.0.0.1:{p}", "Origin": f"http://localhost:{p}"},  # cross-site for ComfyUI too
-            {"Host": f"127.0.0.1:{p}", "Origin": "http://127.0.0.1:8766"},  # the manager page
-            {"Host": f"127.0.0.1:{p}", "Origin": "null"},
-            {"Host": f"127.0.0.1:{p}", "Upgrade": "websocket"},  # upgrade without Origin
-        ]
-        for headers in ok:
-            self.assertIsNone(check_request(headers, p), headers)
-        for headers in refused:
-            self.assertIsNotNone(check_request(headers, p), headers)
+    def test_built_on_the_shared_listener_on_the_wildcard_address(self) -> None:
+        httpd = self.listener._httpd
+        self.assertIsInstance(httpd, LocalHTTPServer)
+        assert httpd is not None
+        self.assertTrue(issubclass(httpd.RequestHandlerClass, LocalHandler))
+        self.assertEqual(httpd.server_address[0], "0.0.0.0")
 
     def test_forwards_whole_interface_with_host_origin_and_fetch_metadata_unchanged(self) -> None:
         p = self.port

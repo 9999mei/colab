@@ -5,7 +5,6 @@ from __future__ import annotations
 import http.client
 import json
 import sys
-from pathlib import Path
 from urllib.parse import quote
 
 from manager import colab_lib
@@ -60,15 +59,6 @@ def run_r0() -> int:
         print(f"[R0-1] raw ccu_info: {format_ccu(ccu_before)}", flush=True)
         print(f"[R0-1] raw list_assignments count: {len(assigns_before)}", flush=True)
         assert len(assigns_before) == 0, f"Expected 0 active sessions before R0, found {len(assigns_before)}"
-
-        # Check local accounts count (keyring provides 1; 2nd account requires interactive OAuth with user).
-        real_mgr_state = Path.home() / ".config" / "colab-manager" / "state.json"
-        existing_accounts_note = (
-            "1 keyring account available locally (2nd account OAuth requires interactive browser login)"
-            if not real_mgr_state.is_file()
-            else f"existing manager state found at {real_mgr_state}"
-        )
-        print(f"[R0-1] local accounts note: {existing_accounts_note}", flush=True)
 
         # Restart persistence: instantiate a fresh ManagerApp on the same isolated config dir.
         app2, srv2 = build_real_app(cfg, notifications=notifications)

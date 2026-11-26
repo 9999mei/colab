@@ -157,7 +157,7 @@ def build_real_app(
         async_stop=async_stop,
         **({**colab, "self_check_fn": lambda: None, "export_keyring_fn": lambda: None} if offline else {}),
     )
-    srv = ManagerServer(app, host="127.0.0.1", port=cfg.manager_port)
+    srv = ManagerServer(app, port=cfg.manager_port)
     return app, srv
 
 

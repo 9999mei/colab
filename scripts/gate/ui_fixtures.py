@@ -39,6 +39,7 @@ from manager.contract import (
     MachinePhase,
     MachineView,
     ModelKind,
+    PageAccessView,
     PresetDeployActionView,
     PresetMachineView,
     PresetRefView,
@@ -66,7 +67,11 @@ from scripts.gate import api_fixtures
 
 # Deterministic synthetic timestamp (2026-11-23T08:00:00Z) for reproducible fixtures.
 _T0 = 1795420800.0
-_LAN_URL = "http://192.0.2.20:8000"
+# One private address for both LAN URLs (gateway and page), as the manager takes both from one source.
+_LAN_IP = "192.168.1.20"
+_LAN_URL = f"http://{_LAN_IP}:8000"
+_PAGE_PORT = 8766
+_PAGE_OFF = PageAccessView(lan_enabled=False, lan_url=None)
 _LOCAL_URL = "http://127.0.0.1:8000"
 _KEY_MASKED = "sk-colab-••••••••••••••••3f9a"
 
@@ -90,11 +95,11 @@ def _instance_view(*, listener_port: int = _SAMPLE_LISTENER_PORT, **fields: Any)
     return InstanceView(**fields)
 
 
-def _base_urls() -> BaseUrlsView:
+def _base_urls(lan_url: str = _LAN_URL) -> BaseUrlsView:
     return BaseUrlsView(
-        llm=f"{_LAN_URL}{ROUTE_PREFIX[ModelKind.llm]}",
-        image=f"{_LAN_URL}{ROUTE_PREFIX[ModelKind.image]}",
-        video=f"{_LAN_URL}{ROUTE_PREFIX[ModelKind.video]}",
+        llm=f"{lan_url}{ROUTE_PREFIX[ModelKind.llm]}",
+        image=f"{lan_url}{ROUTE_PREFIX[ModelKind.image]}",
+        video=f"{lan_url}{ROUTE_PREFIX[ModelKind.video]}",
     )
 
 
@@ -422,12 +427,13 @@ def _running_machine(
 
 
 def build_all_fixtures() -> dict[str, StateView]:
-    """Build all 13 contract-validated UI fixtures (9 template + 4 extended states)."""
+    """Build every contract-validated UI state fixture."""
     cat = _sample_catalog()
     fixtures: dict[str, StateView] = {}
 
     # 1. empty
     fixtures["empty"] = StateView(
+        page_access=_PAGE_OFF,
         catalog=_sample_catalog(in_use=False),
         accounts=[],
         presets=[],
@@ -443,6 +449,7 @@ def build_all_fixtures() -> dict[str, StateView]:
 
     # 2. alloc (503 retry waiting)
     fixtures["alloc"] = StateView(
+        page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a1_rate=0.0, a2_machines=0, a2_rate=0.0),
         presets=[_preset_running(PresetStatus.allocating)],
@@ -471,6 +478,7 @@ def build_all_fixtures() -> dict[str, StateView]:
 
     # 3. deploy (step progress)
     fixtures["deploy"] = StateView(
+        page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a2_machines=0, a2_rate=0.0),
         presets=[_preset_running(PresetStatus.deploying)],
@@ -576,6 +584,7 @@ def build_all_fixtures() -> dict[str, StateView]:
         spend=SpendView(value=4.12, includes_others=False, final=False),
     )
     fixtures["run"] = StateView(
+        page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a1_machines=1, a2_machines=1),
         presets=[_preset_running(PresetStatus.running), _preset_refused()],
@@ -598,6 +607,7 @@ def build_all_fixtures() -> dict[str, StateView]:
 
     # 5. refuse
     fixtures["refuse"] = StateView(
+        page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a1_machines=0, a1_rate=0.0, a2_machines=0, a2_rate=0.0),
         presets=[_preset_running(PresetStatus.undeployed), _preset_refused()],
@@ -612,6 +622,7 @@ def build_all_fixtures() -> dict[str, StateView]:
 
     # 6. low balance (remind + release)
     fixtures["low"] = StateView(
+        page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(
             a1_balance=18.20, a1_below=True, a2_balance=9.40, a2_below=True
@@ -647,6 +658,7 @@ def build_all_fixtures() -> dict[str, StateView]:
 
     # 7. auth expired
     fixtures["auth"] = StateView(
+        page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(
             a1_auth=AuthStatus.reauth_required,
@@ -681,6 +693,7 @@ def build_all_fixtures() -> dict[str, StateView]:
 
     # 8. release_failed
     fixtures["relfail"] = StateView(
+        page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a2_machines=0, a2_rate=0.0),
         presets=[_preset_running(PresetStatus.attention)],
@@ -721,6 +734,7 @@ def build_all_fixtures() -> dict[str, StateView]:
         )
     )
     fixtures["catalog"] = StateView(
+        page_access=_PAGE_OFF,
         catalog=cat_err,
         accounts=_sample_accounts(a2_machines=0, a2_rate=0.0),
         presets=[_preset_running(PresetStatus.running)],
@@ -737,6 +751,7 @@ def build_all_fixtures() -> dict[str, StateView]:
 
     # 10. unmanaged machines (§11-2)
     fixtures["unmanaged"] = StateView(
+        page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a1_machines=0, a2_machines=0, a2_rate=0.0),
         presets=[_preset_running(PresetStatus.undeployed)],
@@ -760,6 +775,7 @@ def build_all_fixtures() -> dict[str, StateView]:
 
     # 11. ended with final spend + includes_others + no-data_at ended_at-only ad-hoc sample
     fixtures["ended"] = StateView(
+        page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a1_machines=0, a1_rate=0.0, a2_machines=0, a2_rate=0.0),
         presets=[_preset_running(PresetStatus.undeployed)],
@@ -804,6 +820,7 @@ def build_all_fixtures() -> dict[str, StateView]:
 
     # 12. deploy failed (deterministic & non-deterministic) + alloc_failed (§11-2, N9)
     fixtures["failed"] = StateView(
+        page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a2_machines=0, a2_rate=0.0),
         presets=[_preset_running(PresetStatus.partial)],
@@ -873,6 +890,7 @@ def build_all_fixtures() -> dict[str, StateView]:
 
     # 13. alerts: forward_reconnecting + task_lost + vm_unreachable (§11-2)
     fixtures["alerts"] = StateView(
+        page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(),
         presets=[_preset_running(PresetStatus.attention)],
@@ -947,6 +965,7 @@ def build_all_fixtures() -> dict[str, StateView]:
         edit=ActionView(allowed=False, reason="有未结束的机器，先停止"),
     )
     fixtures["image_deploy"] = StateView(
+        page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a1_machines=1, a2_machines=0),
         presets=[img_preset_deploy],
@@ -1058,6 +1077,7 @@ def build_all_fixtures() -> dict[str, StateView]:
         edit=ActionView(allowed=False, reason="运行中预设不可编辑"),
     )
     fixtures["image_run"] = StateView(
+        page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a1_machines=2, a2_machines=1),
         presets=[img_preset_run, vid_preset_run],
@@ -1226,7 +1246,20 @@ def build_all_fixtures() -> dict[str, StateView]:
     )
 
     fixtures.update(_generate_states(fixtures["image_run"]))
+    fixtures.update(_page_access_states(fixtures["run"]))
     return fixtures
+
+
+def _page_access_states(run: StateView) -> dict[str, StateView]:
+    """局域网访问管理页 on: with the page's LAN URL (lan_on), and on while the Mac's address is not a private one,
+    so no page URL is offered while the gateway still shows that address (lan_on_noaddr)."""
+    on = run.model_copy(deep=True)
+    on.page_access = PageAccessView(lan_enabled=True, lan_url=f"http://{_LAN_IP}:{_PAGE_PORT}")
+    no_addr = run.model_copy(deep=True)
+    no_addr.page_access = PageAccessView(lan_enabled=True, lan_url=None)
+    shared = "http://100.64.0.20:8000"  # e.g. a carrier-NAT or VPN address: the admission rule never serves it
+    no_addr.gateway = no_addr.gateway.model_copy(update={"lan_url": shared, "base_urls": _base_urls(shared)})
+    return {"lan_on": on, "lan_on_noaddr": no_addr}
 
 
 # The failure recorded when a stored plan names a bundled custom node that no longer exists; the cause is

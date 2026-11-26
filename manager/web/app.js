@@ -428,6 +428,7 @@
     renderPresetsPage(state, accountMap, gpuMap, modelMap);
     renderAccounts(state.accounts);
     renderGateway(state.gateway);
+    window.ColabPageAccess.update(state.page_access);
     renderCatalog(state.catalog);
     window.ColabGenerate.update(state);
     if (ui.modal.open) renderModal(false);
@@ -2280,7 +2281,7 @@
       data = await apiFetch("GET", "/api/state");
       setVis(connErr, false);
     } catch (err) {
-      showError(connErr, `无法连接本机管理器：${err.message}`);
+      showError(connErr, `无法连接管理器：${err.message}`);
       ui.pollInFlight = false;
       if (ui.pollPending) {
         ui.pollPending = false;
@@ -2771,6 +2772,7 @@
       gotoTab: (tab) => switchTab(tab),
       openDeploy: () => openDeployModal(),
     });
+    window.ColabPageAccess.mount(slot(document, "pa-row"), { slot, setVis, showError, refresh: () => pollState(true) });
     window.ColabCatalogEdit.mount(document.getElementById("catalog"), document.getElementById("catalog-modal"), {
       labels: { kind: MODEL_KIND_LABELS, engine: ENGINE_LABELS },
       fmtNum,

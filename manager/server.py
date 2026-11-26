@@ -1,10 +1,15 @@
-"""Local management HTTP server (127.0.0.1:8766) with single authoritative ROUTES table."""
+"""Management HTTP server (0.0.0.0:8766) with single authoritative ROUTES table.
+
+Who may use it is the one rule of manager/local_access.py, applied by manager/local_listener.py: loopback
+always, a private address only while 局域网访问管理页 is on (manager/page_access.py)."""
 
 from __future__ import annotations
 
+import functools
 import http.server
 import json
 import re
+import socket
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -31,12 +36,13 @@ from manager.contract import (
     GatewayTestRequest,
     IdleUpdateRequest,
     OAuthStartRequest,
+    PageAccessRequest,
     PresetCheckRequest,
     PresetDraft,
     UnmanagedReleaseRequest,
 )
-from manager.gateway import DROP_HEADERS, WS_DROP_HEADERS, ThreadingHTTPServer, bind_tcp_server
-from manager.http_handler import KeepAliveHandler
+from manager.gateway import DROP_HEADERS, WS_DROP_HEADERS, bind_tcp_server
+from manager.local_listener import LocalHandler, LocalHTTPServer
 from manager.proxy import ProxyRequest, UpstreamUnreachableError
 
 _MAX_MGMT_BODY = 1024 * 1024
@@ -48,15 +54,24 @@ RouteHandler = Callable[
 ]
 # A stream route answers on the handler itself (raw upload, ranged media, WebSocket frames).
 StreamHandler = Callable[[ManagerApp, dict[str, str], http.server.BaseHTTPRequestHandler], None]
+# A route that needs the request's own connection gets it as `conn` after the body (RouteSpec.connection).
+ConnectionRouteHandler = Callable[
+    [ManagerApp, dict[str, str], dict[str, list[str]], dict[str, Any], socket.socket],
+    tuple[int, Any],
+]
 
 
 @dataclass(frozen=True)
 class RouteSpec:
     method: str
     pattern: re.Pattern[str]
-    handler: RouteHandler | StreamHandler
+    handler: RouteHandler | StreamHandler | ConnectionRouteHandler
     name: str
     stream: bool = False
+    # The request must come from a page: the one request rule then also requires Origin.
+    origin_required: bool = False
+    # The handler receives the request's own connection (`conn`).
+    connection: bool = False
 
 
 def _parse_model(cls: type[BaseModel], payload: dict[str, Any]) -> Any:
@@ -171,6 +186,13 @@ def _h_clear_ended_machines(
     return 200, app.clear_ended_machines()
 
 
+def _h_page_access(
+    app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any], conn: socket.socket
+):
+    req = _parse_model(PageAccessRequest, b)
+    return 200, app.set_page_access(req, keep=conn)
+
+
 def _h_update_idle(
     app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]
 ):
@@ -252,12 +274,6 @@ def _h_generate_jobs(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]
     return 200, app.generate.jobs(p["m"], p["e"])
 
 
-def _require_origin(handler: http.server.BaseHTTPRequestHandler) -> None:
-    """The manager's Host/Origin rule already ran; these streams also need the Origin to be present."""
-    if not (handler.headers.get("Origin") or "").strip():
-        raise ApiError(ErrorCode.forbidden_origin, "此接口只接受来自管理页的请求（缺少 Origin）")
-
-
 def _instance_request(handler: http.server.BaseHTTPRequestHandler, target_path: str) -> ProxyRequest:
     te = (handler.headers.get("Transfer-Encoding") or "").lower()
     cl_raw = handler.headers.get("Content-Length")
@@ -284,7 +300,6 @@ def _forward_http(sock: Path, handler: http.server.BaseHTTPRequestHandler, targe
 
 
 def _s_generate_upload(app: ManagerApp, p: dict[str, str], handler: http.server.BaseHTTPRequestHandler) -> None:
-    _require_origin(handler)
     _forward_http(app.generate.stream_socket(p["m"], p["e"], offered=True), handler, "/upload/image")
 
 
@@ -296,7 +311,6 @@ def _s_generate_media(app: ManagerApp, p: dict[str, str], handler: http.server.B
 
 
 def _s_generate_ws(app: ManagerApp, p: dict[str, str], handler: http.server.BaseHTTPRequestHandler) -> None:
-    _require_origin(handler)
     if (handler.headers.get("Upgrade") or "").strip().lower() != "websocket":
         raise ApiError(ErrorCode.invalid_request, "此接口只接受 WebSocket 升级请求")
     sock = app.generate.stream_socket(p["m"], p["e"], offered=False)
@@ -341,9 +355,12 @@ ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", re.compile(_GENERATE + r"/schema$"), _h_generate_schema, "generate_schema"),
     RouteSpec("POST", re.compile(_GENERATE + r"/jobs$"), _h_generate_submit, "generate_submit"),
     RouteSpec("GET", re.compile(_GENERATE + r"/jobs$"), _h_generate_jobs, "generate_jobs"),
-    RouteSpec("POST", re.compile(_GENERATE + r"/upload$"), _s_generate_upload, "generate_upload", stream=True),
+    RouteSpec(
+        "POST", re.compile(_GENERATE + r"/upload$"), _s_generate_upload, "generate_upload", stream=True, origin_required=True
+    ),
     RouteSpec("GET", re.compile(_GENERATE + r"/media$"), _s_generate_media, "generate_media", stream=True),
-    RouteSpec("GET", re.compile(_GENERATE + r"/ws$"), _s_generate_ws, "generate_ws", stream=True),
+    RouteSpec("GET", re.compile(_GENERATE + r"/ws$"), _s_generate_ws, "generate_ws", stream=True, origin_required=True),
+    RouteSpec("PUT", re.compile(r"^/api/page-access$"), _h_page_access, "page_access_set", connection=True),
 )
 
 _JS = "application/javascript; charset=utf-8"
@@ -366,25 +383,8 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
     "/ui/catalog_form.js": ("ui/catalog_form.js", _JS),
     "/generate.css": ("generate.css", _CSS),
     "/catalog.css": ("catalog.css", _CSS),
+    "/page_access.js": ("page_access.js", _JS),
 }
-
-
-def _check_host_and_origin(headers: Any, bound_port: int) -> None:
-    allowed_hosts = {f"127.0.0.1:{bound_port}", f"localhost:{bound_port}"}
-    host = (headers.get("Host") or "").strip().lower()
-    if host not in allowed_hosts:
-        raise ApiError(
-            ErrorCode.forbidden_origin,
-            f"禁止访问：Host {host!r} 不在允许列表（仅允许 127.0.0.1/localhost:{bound_port}）",
-        )
-    origin = (headers.get("Origin") or "").strip().lower()
-    if origin:
-        allowed_origins = {f"http://127.0.0.1:{bound_port}", f"http://localhost:{bound_port}"}
-        if origin not in allowed_origins:
-            raise ApiError(
-                ErrorCode.forbidden_origin,
-                f"禁止访问：Origin {origin!r} 不在允许列表",
-            )
 
 
 def _check_json_content_type(headers: Any) -> None:
@@ -404,15 +404,25 @@ def _serialize_payload(payload: Any) -> bytes:
     return json.dumps(obj, ensure_ascii=False).encode("utf-8")
 
 
+def _match_route(method: str, path: str) -> tuple[RouteSpec | None, dict[str, str]]:
+    for spec in ROUTES:
+        if spec.method != method:
+            continue
+        m = spec.pattern.match(path)
+        if m is not None:
+            return spec, {k: unquote(v) for k, v in m.groupdict().items()}
+    return None, {}
+
+
 def build_manager_handler(
     app: ManagerApp,
     *,
     web_dir: Path | None = None,
 ) -> type[http.server.BaseHTTPRequestHandler]:
-    """Build the HTTP handler class for the local management server."""
+    """Build the HTTP handler class for the management server."""
     assets_dir = web_dir or (app.config.project_root / "manager" / "web")
 
-    class ManagerHandler(KeepAliveHandler):
+    class ManagerHandler(LocalHandler):
         timeout = 30.0
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -466,34 +476,28 @@ def build_manager_handler(
             return parsed
 
         def _dispatch(self) -> None:
-            bound_port = int(self.server.server_address[1])
             method = self.command.upper()
             split = urlsplit(self.path)
             path = split.path
             query = parse_qs(split.query, keep_blank_values=False)
 
             try:
-                _check_host_and_origin(self.headers, bound_port)
+                static = STATIC_FILES.get(path) if method in ("GET", "HEAD") else None
+                matched_spec, params = (None, {}) if static is not None else _match_route(method, path)
+                # Matching is pure, so the rule still decides before anything is served or reported missing;
+                # it runs after it only to know whether this route also requires Origin.
+                refusal = self.refusal(origin_required=matched_spec is not None and matched_spec.origin_required)
+                if refusal is not None:
+                    raise ApiError(ErrorCode.forbidden_origin, f"禁止访问：{refusal}")
 
                 # Static assets (GET / and GET /app.js).
-                if method in ("GET", "HEAD") and path in STATIC_FILES:
-                    filename, ctype = STATIC_FILES[path]
+                if static is not None:
+                    filename, ctype = static
                     fpath = assets_dir / filename
                     if not fpath.is_file():
                         raise ApiError(ErrorCode.not_found, f"静态资源不存在：{filename}")
                     self._send_bytes(200, ctype, fpath.read_bytes())
                     return
-
-                matched_spec: RouteSpec | None = None
-                params: dict[str, str] = {}
-                for spec in ROUTES:
-                    if spec.method != method:
-                        continue
-                    m = spec.pattern.match(path)
-                    if m is not None:
-                        matched_spec = spec
-                        params = {k: unquote(v) for k, v in m.groupdict().items()}
-                        break
 
                 if matched_spec is None:
                     if method in _WRITE_METHODS:
@@ -506,7 +510,10 @@ def build_manager_handler(
                     _check_json_content_type(self.headers)
 
                 body = self._read_json_body() if method in _WRITE_METHODS else {}
-                status, result = matched_spec.handler(app, params, query, body)
+                if matched_spec.connection:
+                    status, result = matched_spec.handler(app, params, query, body, self.connection)  # type: ignore[call-arg]
+                else:
+                    status, result = matched_spec.handler(app, params, query, body)  # type: ignore[call-arg]
                 if status == 204 or result is None:
                     self._send_bytes(status, "application/json; charset=utf-8", None)
                 else:
@@ -532,23 +539,22 @@ def build_manager_handler(
 
 
 class ManagerServer:
-    """Lifecycle wrapper around the local management HTTP server (127.0.0.1:8766)."""
+    """Lifecycle wrapper around the management HTTP server, always on the wildcard address (0.0.0.0:8766);
+    who is served is decided per connection and per request, never by rebinding."""
 
     def __init__(
         self,
         app: ManagerApp,
         *,
-        host: str = "127.0.0.1",
         port: int | None = None,
         web_dir: Path | None = None,
         port_holder_fn: Callable[..., procs.PortHolder] = procs.port_holder,
     ) -> None:
         self.app = app
-        self.host = host
         self.port = app.config.manager_port if port is None else port
         self._handler_cls = build_manager_handler(app, web_dir=web_dir)
         self._port_holder_fn = port_holder_fn
-        self._httpd: ThreadingHTTPServer | None = None
+        self._httpd: LocalHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     @property
@@ -557,13 +563,17 @@ class ManagerServer:
         return int(self._httpd.server_address[1])
 
     def start(self) -> None:
-        self._httpd = bind_tcp_server(
-            self.host,
+        httpd = bind_tcp_server(
+            "0.0.0.0",
             self.port,
             self._handler_cls,
             lsof_bin=self.app.config.lsof_bin,
             port_holder_fn=self._port_holder_fn,
+            server_factory=functools.partial(LocalHTTPServer, lan_enabled=self.app.page_access.enabled),
         )
+        assert isinstance(httpd, LocalHTTPServer)
+        self._httpd = httpd
+        self.app.page_access.serve(self.bound_port, httpd.close_lan_connections)
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
             kwargs={"poll_interval": 0.1},
@@ -573,6 +583,7 @@ class ManagerServer:
         self._thread.start()
 
     def stop(self) -> None:
+        self.app.page_access.serve(None, None)
         if self._httpd is not None:
             self._httpd.shutdown()
             self._httpd.server_close()

@@ -33,7 +33,9 @@
   function clientId(key) {
     let id = sessionStorage.getItem(storeKey("client", key));
     if (!id) {
-      id = `g${crypto.randomUUID().replace(/-/g, "")}`;
+      // getRandomValues, not randomUUID: the page may be opened on a plain-HTTP LAN address (not a secure context)
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      id = `g${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
       sessionStorage.setItem(storeKey("client", key), id);
     }
     return id;

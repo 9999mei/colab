@@ -17,6 +17,10 @@ from typing import Any, Callable
 RunFn = Callable[..., Any]
 
 
+# What port_holder says when the port is held but lsof shows no listener for it.
+NO_VISIBLE_LISTENER = "未找到监听进程：其他用户的进程，或已绑定但未监听的套接字"
+
+
 @dataclass(frozen=True)
 class PortHolder:
     pid: int | None
@@ -120,8 +124,8 @@ def port_holder(
 ) -> PortHolder:
     """Name the process listening on TCP `port`.
 
-    lsof lists only processes the current user may inspect; a bind conflict with no visible
-    holder therefore belongs to another user's process.
+    lsof lists only listening sockets of processes the current user may inspect, so a held port with
+    no visible listener belongs to another user's process or to a socket bound without listening.
     """
     try:
         proc = run_fn(
@@ -135,5 +139,5 @@ def port_holder(
         return PortHolder(pid=None, cmdline=None, description=f"无法查询占用者（{lsof_bin} 无法运行：{exc}）")
     holder = parse_lsof_port_holder(getattr(proc, "stdout", "") or "", cmdline_fn=cmdline_fn)
     if holder is None:
-        return PortHolder(pid=None, cmdline=None, description="其他用户的进程")
+        return PortHolder(pid=None, cmdline=None, description=NO_VISIBLE_LISTENER)
     return holder

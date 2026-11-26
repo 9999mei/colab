@@ -1,4 +1,4 @@
-"""Unit tests for manager/gateway.py (auth, /v1 & prefix routing, 404/503, logs, bind error — 11 tests)."""
+"""Unit tests for manager/gateway.py (auth, /v1 & prefix routing, 404/503, logs, held port, address reuse)."""
 
 from __future__ import annotations
 
@@ -14,9 +14,9 @@ from pathlib import Path
 
 from manager.catalog import CatalogStore
 from manager.contract import ModelKind, ROUTE_PREFIX, RouteState
-from manager.gateway import GatewayKeyStore, GatewayServer, PortInUseError
+from manager.gateway import GatewayKeyStore, GatewayServer, PortInUseError, ThreadingHTTPServer
 from manager.http_handler import KeepAliveHandler
-from manager.procs import PortHolder
+from manager.procs import NO_VISIBLE_LISTENER, PortHolder
 from manager.routes import RouteTarget, RoutesSnapshot
 from tests.fixtures.catalog import PROJECT_ROOT, write_catalog_copy
 from tests.fixtures.fakes import start_unix_http_server
@@ -441,35 +441,53 @@ class TestGateway(unittest.TestCase):
             finally:
                 gw.stop()
 
-    def test_port_in_use_reports_port_holder_description(self) -> None:
+    def test_a_held_port_is_refused_at_start_by_the_loopback_probe(self) -> None:
+        """The shared construction: a wildcard listener (the gateway here) whose port answers on loopback
+        refuses to start with the existing message, whether lsof names the holder, sees nobody, or cannot run.
+        No __cause__: the probe refused it, not a bind error (on macOS that bind would even succeed)."""
+        namers = {
+            "named": PortHolder(pid=9876, cmdline="ssh -L 8000", description="pid 9876 ssh -L 8000"),
+            "lsof sees nobody": PortHolder(pid=None, cmdline=None, description=NO_VISIBLE_LISTENER),
+            "lsof cannot run": PortHolder(
+                pid=None, cmdline=None, description="无法查询占用者（/nonexistent/lsof 无法运行：not found）"
+            ),
+        }
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
-            # Occupy an ephemeral port on 127.0.0.1 first.
+            cat_store = CatalogStore(write_catalog_copy(base / "models.json"), PROJECT_ROOT)
+            cat_store.reload()
             blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             blocker.bind(("127.0.0.1", 0))
-            blocker.listen(1)
+            blocker.listen(8)
             busy_port = blocker.getsockname()[1]
             try:
-                cat_store = CatalogStore(write_catalog_copy(base / "models.json"), PROJECT_ROOT)
-                cat_store.reload()
-                gw = GatewayServer(
-                    host="127.0.0.1",
-                    port=busy_port,
-                    key_store=GatewayKeyStore(base / "gateway.key"),
-                    routes_fn=lambda: _snapshot_from_targets([]),
-                    catalog_store=cat_store,
-                    max_body=1024,
-                    lsof_bin=Path("/usr/sbin/lsof"),
-                    port_holder_fn=lambda p, **_kw: PortHolder(
-                        pid=9876, cmdline="ssh -L 8000", description="pid 9876 ssh -L 8000"
-                    ),
-                )
-                with self.assertRaises(PortInUseError) as ctx:
-                    gw.start()
-                self.assertIn(str(busy_port), str(ctx.exception))
-                self.assertIn("pid 9876 ssh -L 8000", str(ctx.exception))
+                for name, holder in namers.items():
+                    with self.subTest(name):
+                        gw = GatewayServer(
+                            host="0.0.0.0",
+                            port=busy_port,
+                            key_store=GatewayKeyStore(base / "gateway.key"),
+                            routes_fn=lambda: _snapshot_from_targets([]),
+                            catalog_store=cat_store,
+                            max_body=1024,
+                            lsof_bin=Path("/nonexistent/lsof"),
+                            port_holder_fn=lambda p, holder=holder, **_kw: holder,
+                        )
+                        with self.assertRaises(PortInUseError) as ctx:
+                            gw.start()
+                        self.assertEqual(str(ctx.exception), f"端口 {busy_port} 被占用：{holder.description}")
+                        self.assertIsNone(ctx.exception.__cause__)
             finally:
                 blocker.close()
+
+    def test_address_reuse_only_on_fixed_ports(self) -> None:
+        with ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler) as assigned:
+            self.assertFalse(assigned.allow_reuse_address)
+            self.assertEqual(assigned.socket.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR), 0)
+            free_port = assigned.server_address[1]
+        with ThreadingHTTPServer(("127.0.0.1", free_port), KeepAliveHandler) as fixed:
+            self.assertTrue(fixed.allow_reuse_address)
+            self.assertNotEqual(fixed.socket.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR), 0)
 
     def test_phase2_ws_upgrade_requires_key_forwards_image_and_blocks_v1(self) -> None:
         import base64

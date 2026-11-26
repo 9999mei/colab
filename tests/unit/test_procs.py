@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from manager.procs import (
+    NO_VISIBLE_LISTENER,
     is_matching_process,
     parse_lsof_port_holder,
     port_holder,
@@ -91,10 +92,10 @@ class TestProcs(unittest.TestCase):
         assert fallback is not None
         self.assertEqual(fallback.description, "pid 31872 Python")
 
-    def test_port_holder_reports_other_user_and_unrunnable_lsof(self) -> None:
+    def test_port_holder_reports_no_visible_listener_and_unrunnable_lsof(self) -> None:
         hidden = _runner({"lsof": SimpleNamespace(returncode=1, stdout="", stderr="")}, [])
         holder = port_holder(8000, lsof_bin=Path("/usr/sbin/lsof"), run_fn=hidden)
-        self.assertEqual((holder.pid, holder.description), (None, "其他用户的进程"))
+        self.assertEqual((holder.pid, holder.description), (None, NO_VISIBLE_LISTENER))
 
         def missing(*_a: Any, **_k: Any) -> Any:
             raise FileNotFoundError("lsof")

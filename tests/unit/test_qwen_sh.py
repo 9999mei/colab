@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from manager.contract import PingView
 from manager.gateway import GatewayKeyStore
 from tests.fixtures.shell_env import BASH, ShellEnv
 
@@ -29,9 +30,10 @@ class _ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
-def _ping_server(pid: int | None = 123) -> tuple[_ThreadingServer, list[str]]:
+def _ping_server(pid: int = 123, lan_url: str | None = None) -> tuple[_ThreadingServer, list[str]]:
+    """The manager's /api/ping, serialized from the contract the way manager/server.py answers it."""
     hits: list[str] = []
-    body = json.dumps({"ok": True, "pid": pid} if pid is not None else {"ok": True}).encode()
+    body = json.dumps(PingView(pid=pid, lan_url=lan_url).model_dump(mode="json"), ensure_ascii=False).encode()
 
     class _Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_a: Any) -> None:
@@ -263,7 +265,9 @@ class TestQwenSh(unittest.TestCase):
             env = ShellEnv(Path(td))
             pid_file = env.home / ".cache" / "colab-manager" / "manager.pid"
             pid_file.parent.mkdir(parents=True, exist_ok=True)
-            pid_file.write_text("4242\n", encoding="utf-8")
+            # Above every pid_max (macOS 99998, Linux at most 2**22): even a quit that got as far as the
+            # kill path could not name a live process.
+            pid_file.write_text("99999999\n", encoding="utf-8")
             for args in (["quit"], ["claude"]):
                 res = _run(env, args)
                 self.assertEqual(res.returncode, 1, args)
@@ -540,6 +544,35 @@ class TestQwenSh(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+    def test_lan_line_on_start_and_on_reuse_only_while_the_manager_reports_one(self) -> None:
+        lan_url = "http://192.168.1.20:8766"
+        live_pid = 424242
+        with_lan, _ = _ping_server(pid=live_pid, lan_url=lan_url)
+        without_lan, _ = _ping_server(pid=live_pid)
+        try:
+            for httpd, expected in ((with_lan, f"局域网访问已开启：{lan_url}"), (without_lan, None)):
+                url = f"http://127.0.0.1:{httpd.server_address[1]}"
+                with self.subTest(lan=expected), tempfile.TemporaryDirectory() as td:
+                    env = ShellEnv(Path(td))
+                    env.all_present(str(_fake_manager_python(env, url)))
+                    started = _run(env, [])
+                    self.assertEqual(started.returncode, 0, started.stderr)
+                    cache_dir = env.home / ".cache" / "colab-manager"
+                    (cache_dir / "manager.pid").write_text(f"{live_pid}\n", encoding="utf-8")
+                    reused = _run(env, [])
+                    self.assertEqual(reused.returncode, 0, reused.stderr)
+                    self.assertIn("复用", reused.stdout)
+                    for res, ready in ((started, f"管理页已就绪：{url}"), (reused, f"管理页已就绪（复用运行中实例）：{url}")):
+                        lines = res.stdout.splitlines()
+                        self.assertEqual(lines[: 2 if expected else 1], [ready, expected] if expected else [ready])
+                        if expected is None:
+                            self.assertNotIn("局域网", res.stdout)
+        finally:
+            for httpd in (with_lan, without_lan):
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":

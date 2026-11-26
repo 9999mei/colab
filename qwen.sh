@@ -40,27 +40,45 @@ _cleanup_start_files() {
   if [[ -n "$_START_ERR_FILE" ]]; then rm -f "${_START_ERR_FILE:?}"; fi
 }
 
+# The manager's answer to /api/ping (PingView), one request; fails when nothing answers.
+_ping_body() {
+  curl -fsS --noproxy '*' --max-time 2 "${1}/api/ping" 2>/dev/null
+}
+
 # Decision #13: the reuse path starts no Python and reads no command line. The saved address
 # must answer its ping with the process id recorded in the PID file (PingView.pid).
 _ping_matches_pid() {
-  local url="$1" pid="$2" ping_pid
+  local body="$1" pid="$2" ping_pid
   [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 0 )) || return 1
-  ping_pid=$(curl -fsS --noproxy '*' --max-time 2 "${url}/api/ping" 2>/dev/null \
-    | sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+  ping_pid=$(printf '%s' "$body" | sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
   [[ -n "$ping_pid" && "$ping_pid" == "$pid" ]]
 }
 
+# 局域网访问管理页: the page's LAN address, printed while the manager reports one (PingView.lan_url;
+# null while the switch is off or the Mac has no private address).
+_print_lan_line() {
+  local lan_url
+  lan_url=$(printf '%s' "$1" | sed -n 's/.*"lan_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  if [[ -n "$lan_url" ]]; then
+    echo "局域网访问已开启：${lan_url}"
+  fi
+}
+
 cmd_start() {
-  local py bg_pid url rc i ping_ok existing_pid saved_url
+  local py bg_pid url rc i ping_ok existing_pid saved_url body=""
 
   # Decision #13: reuse already-running healthy manager without forking a new Python process.
   if [[ -f "$PID_FILE" && -f "$URL_FILE" ]]; then
     existing_pid=$(head -n 1 "$PID_FILE" 2>/dev/null | tr -d '[:space:]')
     saved_url=$(head -n 1 "$URL_FILE" 2>/dev/null | tr -d '\r\n')
-    if [[ -n "$saved_url" ]] && _ping_matches_pid "$saved_url" "$existing_pid"; then
-      echo "管理页已就绪（复用运行中实例）：${saved_url}"
-      open_url "$saved_url"
-      return 0
+    if [[ -n "$saved_url" ]]; then
+      body=$(_ping_body "$saved_url") || body=""
+      if _ping_matches_pid "$body" "$existing_pid"; then
+        echo "管理页已就绪（复用运行中实例）：${saved_url}"
+        _print_lan_line "$body"
+        open_url "$saved_url"
+        return 0
+      fi
     fi
   fi
 
@@ -114,7 +132,7 @@ cmd_start() {
 
   ping_ok=0
   for i in $(seq 1 50); do
-    if curl -fsS --noproxy '*' --max-time 2 "${url}/api/ping" >/dev/null 2>&1; then
+    if body=$(_ping_body "$url"); then
       ping_ok=1
       break
     fi
@@ -133,6 +151,7 @@ cmd_start() {
   # Per-process temp name: two starts at once must not move each other's file away.
   printf '%s\n' "$url" > "${URL_FILE}.tmp.$$" && mv -f "${URL_FILE}.tmp.$$" "$URL_FILE"
   echo "管理页已就绪：${url}"
+  _print_lan_line "$body"
   open_url "$url"
 }
 

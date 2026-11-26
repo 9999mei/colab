@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from manager import procs, proxy
+from manager import netinfo, procs, proxy
 from manager.atomic_file import write_atomic
 from manager.catalog import CatalogStore
 from manager.contract import ModelKind, ROUTE_PREFIX, RouteState
@@ -68,7 +68,19 @@ _PREFIX_TO_KIND: dict[str, ModelKind] = {
 
 
 class PortInUseError(RuntimeError):
-    """Raised when binding the gateway or manager TCP port fails due to an existing listener."""
+    """Raised when the gateway or manager TCP port is already held by a listener."""
+
+    def __init__(self, port: int, message: str) -> None:
+        super().__init__(message)
+        self.port = port
+
+    @classmethod
+    def held_by(cls, port: int, holder: procs.PortHolder) -> PortInUseError:
+        return cls(port, f"端口 {port} 被占用：{holder.description}")
+
+
+class PortCheckError(RuntimeError):
+    """Raised when whether a fixed port is held cannot be established before binding it."""
 
     def __init__(self, port: int, message: str) -> None:
         super().__init__(message)
@@ -77,8 +89,19 @@ class PortInUseError(RuntimeError):
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
     request_queue_size = 64
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[http.server.BaseHTTPRequestHandler],
+        bind_and_activate: bool = True,
+    ) -> None:
+        # A fixed port keeps address reuse, so a restart binds while the last run's connections sit in
+        # TIME_WAIT. An OS-assigned port binds without it: with it, BSD may hand a wildcard socket a port
+        # that another socket holds on a specific address.
+        self.allow_reuse_address = server_address[1] != 0
+        super().__init__(server_address, handler_cls, bind_and_activate)
 
 
 def bind_tcp_server(
@@ -88,14 +111,26 @@ def bind_tcp_server(
     *,
     lsof_bin: Path,
     port_holder_fn: Callable[..., procs.PortHolder] = procs.port_holder,
+    server_factory: Callable[..., ThreadingHTTPServer] = ThreadingHTTPServer,
 ) -> ThreadingHTTPServer:
-    """Bind a ThreadingHTTPServer; on EADDRINUSE raise PortInUseError naming the holder."""
+    """Bind `server_factory((host, port), handler_cls)`; a held port raises PortInUseError naming the holder.
+
+    A fixed port is first probed on loopback: on macOS a wildcard bind with address reuse succeeds while
+    another process listens on that port on loopback, and that process then gets this machine's local
+    traffic. A port that answers is held, whoever owns it; the holder is named as after a bind error.
+    """
+    if port != 0:
+        try:
+            held = netinfo.loopback_answers(port)
+        except OSError as exc:
+            raise PortCheckError(port, f"无法检查端口 {port} 是否被占用：{exc}") from exc
+        if held:
+            raise PortInUseError.held_by(port, port_holder_fn(port, lsof_bin=lsof_bin))
     try:
-        return ThreadingHTTPServer((host, port), handler_cls)
+        return server_factory((host, port), handler_cls)
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
-            holder = port_holder_fn(port, lsof_bin=lsof_bin)
-            raise PortInUseError(port, f"端口 {port} 被占用：{holder.description}") from exc
+            raise PortInUseError.held_by(port, port_holder_fn(port, lsof_bin=lsof_bin)) from exc
         raise
 
 

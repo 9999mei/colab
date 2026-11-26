@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 IdleMinutes = Literal[0, 15, 30, 60]
 ALLOWED_IDLE_MINUTES: tuple[int, ...] = (0, 15, 30, 60)
@@ -230,6 +230,7 @@ class ErrorResponse(ContractModel):
 class PingView(ContractModel):
     ok: Literal[True] = True
     pid: int
+    lan_url: str | None  # == StateView.page_access.lan_url; the start script's only source for its LAN line
 
 
 class LogLineView(ContractModel):
@@ -752,6 +753,19 @@ class GatewayView(ContractModel):
     routes: list[RouteView] = Field(default_factory=list)
 
 
+class PageAccessView(ContractModel):
+    """局域网访问管理页 as in force now (manager/page_access.py is its one producer)."""
+
+    lan_enabled: bool
+    # "http://<10.x | 172.16-31.x | 192.168.x IPv4>:<page port>"; null when off, while the page server does not
+    # serve, when no LAN address is found, or when the address found is not one the admission rule serves.
+    lan_url: str | None
+
+
+class PageAccessRequest(ContractModel):
+    lan_enabled: StrictBool
+
+
 class UnmanagedView(ContractModel):
     account: str
     accelerator: str
@@ -770,6 +784,7 @@ class StateView(ContractModel):
     presets: list[PresetView] = Field(default_factory=list)
     machines: list[MachineView] = Field(default_factory=list)
     gateway: GatewayView
+    page_access: PageAccessView
     unmanaged: list[UnmanagedView] = Field(default_factory=list)
     todo: list[TodoView] = Field(default_factory=list)
 

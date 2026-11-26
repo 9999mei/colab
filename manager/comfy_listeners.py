@@ -6,6 +6,7 @@ gateway's route publication (DeployManager._republish_routes calls `apply` under
   same machine's route present but not forwardable              -> stay open, answer 503 with the reason
   route gone (machine ended) or now another machine's           -> close
   stop (manager shutdown)                                       -> close all
+  LAN access switched off (PageAccess runs this closing)        -> every listener closes its LAN connections
 
 A listener that cannot be opened becomes that instance's 打开 ComfyUI reason; it affects nothing else.
 Building the page state only reads this (`view`); it never opens or closes a listener.
@@ -13,6 +14,7 @@ Building the page state only reads this (`view`); it never opens or closes a lis
 
 from __future__ import annotations
 
+import socket
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -32,7 +34,13 @@ class _Entry:
 
 
 class ComfyUiListeners:
-    def __init__(self, *, listener_factory: Callable[[], ComfyListener] = ComfyListener) -> None:
+    def __init__(
+        self,
+        *,
+        lan_enabled: Callable[[], bool],
+        listener_factory: Callable[..., ComfyListener] = ComfyListener,
+    ) -> None:
+        self._lan_enabled = lan_enabled
         self._factory = listener_factory
         self._lock = threading.Lock()
         self._started = False
@@ -50,6 +58,20 @@ class ComfyUiListeners:
         for entry in entries:
             if entry.listener is not None:
                 entry.listener.close()
+
+    def close_lan_connections(self, keep: socket.socket | None = None) -> None:
+        """LAN access went off: every open listener closes the connections that arrived on a LAN address."""
+        with self._lock:
+            listeners = [e.listener for e in self._entries.values() if e.listener is not None]
+        first_error: OSError | None = None
+        for listener in listeners:  # each one, so a failure leaves no other listener's connections open
+            try:
+                listener.close_lan_connections(keep)
+            except OSError as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
     def apply(self, snap: RoutesSnapshot) -> None:
         """Follow one route publication: open, switch, or close as in the module table."""
@@ -84,7 +106,7 @@ class ComfyUiListeners:
             if entry.listener.forwarding_to != target.sock_path:
                 entry.listener.set_forwarding(target.sock_path)
             return
-        listener = self._factory()
+        listener = self._factory(lan_enabled=self._lan_enabled)
         try:
             listener.open()
         except OSError as exc:

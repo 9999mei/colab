@@ -16,7 +16,8 @@ from manager import procs
 from manager.app import ManagerApp
 from manager.colab_lib import ColabLibIncompatibleError
 from manager.config import Config
-from manager.gateway import GatewayKeyStore, PortInUseError
+from manager.gateway import GatewayKeyStore, PortCheckError, PortInUseError
+from manager.page_access import StoredSettingError
 from manager.server import ManagerServer
 
 
@@ -155,7 +156,7 @@ def main(
             app.startup(start_gateway=True, start_monitor=False)
             srv.start()
             app.monitor.start()
-        except (PortInUseError, ColabLibIncompatibleError) as exc:
+        except (PortInUseError, PortCheckError, StoredSettingError, ColabLibIncompatibleError) as exc:
             print(f"启动失败：{exc}", file=err, flush=True)
             return 1
 

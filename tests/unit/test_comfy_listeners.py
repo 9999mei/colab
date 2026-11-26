@@ -17,7 +17,9 @@ class _FakeListener:
     opened: list[_FakeListener] = []
     fail_next_open = False
 
-    def __init__(self) -> None:
+    def __init__(self, *, lan_enabled: object) -> None:
+        self.lan_enabled = lan_enabled
+        self.lan_closings: list[object] = []
         self.port: int | None = None
         self.forwarding_to: Path | None = None
         self.reason = ""
@@ -40,6 +42,9 @@ class _FakeListener:
 
     def close(self) -> None:
         self.closed = True
+
+    def close_lan_connections(self, keep: object = None) -> None:
+        self.lan_closings.append(keep)
 
 
 def _snap(machine_id: str | None = "m1", *, phase: MachinePhase = MachinePhase.running, ready: bool = True,
@@ -68,7 +73,8 @@ class TestComfyUiListeners(unittest.TestCase):
     def setUp(self) -> None:
         _FakeListener.opened = []
         _FakeListener.fail_next_open = False
-        self.listeners = ComfyUiListeners(listener_factory=_FakeListener)  # type: ignore[arg-type]
+        self.lan_enabled = lambda: False
+        self.listeners = ComfyUiListeners(lan_enabled=self.lan_enabled, listener_factory=_FakeListener)  # type: ignore[arg-type]
 
     def view(self, snap: RoutesSnapshot, machine_id: str = "m1"):
         return self.listeners.view(snap.lookup(*KEY), *KEY, machine_id)
@@ -142,6 +148,18 @@ class TestComfyUiListeners(unittest.TestCase):
         self.listeners.apply(_snap())
         self.assertEqual(len(_FakeListener.opened), 1)  # the image instance only
 
+
+    def test_switching_off_closes_lan_connections_on_every_open_listener(self) -> None:
+        self.listeners.start()
+        self.listeners.apply(_snap())
+        (opened,) = _FakeListener.opened
+        self.assertIs(opened.lan_enabled, self.lan_enabled)  # each listener reads the one setting
+        caller = object()
+        self.listeners.close_lan_connections(caller)  # type: ignore[arg-type]
+        self.assertEqual(opened.lan_closings, [caller])
+        self.listeners.apply(_snap(machine_id=None))  # route gone: listener closed and forgotten
+        self.listeners.close_lan_connections()
+        self.assertEqual(opened.lan_closings, [caller])
 
 if __name__ == "__main__":
     unittest.main()

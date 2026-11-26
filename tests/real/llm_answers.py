@@ -40,6 +40,26 @@ def message(*blocks: dict[str, Any]) -> dict[str, Any]:
             "usage": {"input_tokens": 18, "output_tokens": 2}}
 
 
+def anthropic_events(*blocks: tuple[str, str]) -> list[dict[str, Any]]:
+    """The events of an Anthropic-shape stream (vLLM's /v1/messages with stream): message_start; each (type, text)
+    block started, given its text in two deltas, and stopped; then message_delta and message_stop."""
+    events: list[dict[str, Any]] = [{"type": "message_start", "message": {**message(), "stop_reason": None,
+                                                                          "usage": {"input_tokens": 18, "output_tokens": 0}}}]
+    for index, (kind, text) in enumerate(blocks):
+        delta_type, field_name = ("text_delta", "text") if kind == "text" else ("thinking_delta", "thinking")
+        events.append({"type": "content_block_start", "index": index, "content_block": {"type": kind, field_name: ""}})
+        for part in (text[: len(text) // 2], text[len(text) // 2 :]):
+            events.append({"type": "content_block_delta", "index": index, "delta": {"type": delta_type, field_name: part}})
+        events.append({"type": "content_block_stop", "index": index})
+    events.append({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 12}})
+    events.append({"type": "message_stop"})
+    return events
+
+
+def anthropic_sse(events: list[dict[str, Any]]) -> bytes:
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e, ensure_ascii=False)}\n\n" for e in events).encode()
+
+
 def sse(*deltas: dict[str, Any]) -> bytes:
     """An OpenAI-shape event stream of these deltas, then the finishing chunk and [DONE]."""
     events = [{"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": d, "finish_reason": None}]} for d in deltas]
@@ -47,17 +67,21 @@ def sse(*deltas: dict[str, Any]) -> bytes:
     return "".join(f"data: {json.dumps(e, ensure_ascii=False)}\n\n" for e in events).encode() + b"data: [DONE]\n\n"
 
 
-# The run's answers, each holding what its check expects for its prompt (llm.CHAT, MESSAGE, STREAM, TOOL_PROMPT).
-CHAT_ANSWER = chat(llm.CHAT[1])
-MESSAGE_ANSWER = message({"type": "thinking", "thinking": ""}, {"type": "text", "text": llm.MESSAGE[1]})
-STREAM_ANSWER = sse({"role": "assistant", "content": ""}, *({"content": part} for part in (llm.STREAM[1][:2], llm.STREAM[1][2:])))
+# The run's answers, each holding what its check expects for its prompt (llm.CHAT, MESSAGE, MESSAGE_STREAM,
+# STREAM, TOOL_PROMPT). Some carry thinking, as a model that thinks anyway would, so its parsing runs too.
+CHAT_ANSWER = chat(llm.CHAT[1], reasoning_content="1 加 1 等于 2。")
+MESSAGE_ANSWER = message({"type": "thinking", "thinking": "法国的首都是巴黎。", "signature": ""}, {"type": "text", "text": llm.MESSAGE[1]})
+MESSAGE_STREAM_ANSWER = anthropic_sse(anthropic_events(("thinking", "德国的首都是柏林。"), ("text", llm.MESSAGE_STREAM[1])))
+STREAM_ANSWER = sse({"role": "assistant", "content": ""}, {"reasoning_content": "要回复四个字。"},
+                    *({"content": part} for part in (llm.STREAM[1][:2], llm.STREAM[1][2:])))
 TOOL_ANSWER = tool_call(llm.TOOL["function"]["name"], json.dumps({"city": llm.TOOL_PROMPT[1]}, ensure_ascii=False))
 
 
 class Instance(http.server.BaseHTTPRequestHandler):
-    """The stand-in instance: every streamed request (the run's stream step and the page's self-test, which ask
-    for the same four characters) gets STREAM_ANSWER, a request offering tools TOOL_ANSWER, any other chat
-    CHAT_ANSWER, and /v1/messages MESSAGE_ANSWER. `seen` records each request as "<path> <kind>"."""
+    """The stand-in instance: every streamed chat request (the run's stream step and the page's self-test, which
+    ask for the same four characters) gets STREAM_ANSWER, a request offering tools TOOL_ANSWER, any other chat
+    CHAT_ANSWER; /v1/messages gets MESSAGE_STREAM_ANSWER when streamed, else MESSAGE_ANSWER. `seen` records
+    each request as "<path> <kind>"."""
 
     protocol_version = "HTTP/1.1"
     seen: list[str] = []
@@ -67,7 +91,9 @@ class Instance(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
-        if self.path == "/v1/messages":
+        if self.path == "/v1/messages" and body.get("stream"):
+            self._send("message-stream", "text/event-stream", MESSAGE_STREAM_ANSWER)
+        elif self.path == "/v1/messages":
             self._send("message", "application/json", json.dumps(MESSAGE_ANSWER, ensure_ascii=False).encode())
         elif self.path == "/v1/chat/completions" and body.get("stream"):
             self._send("stream", "text/event-stream", STREAM_ANSWER)

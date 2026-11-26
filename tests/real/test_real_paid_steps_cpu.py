@@ -42,6 +42,7 @@ from unittest import mock
 
 from manager.colab_lib import ServerAssignment
 from manager.contract import LogSource
+from manager.logbook import DEFAULT_INITIAL_LINES
 from scripts.gate import comfy_cpu
 from tests.fixtures.fakes import CommandResult, FakeColabAccount, FakeRunner, start_unix_http_server
 from tests.real import isolated_real_dir, llm_answers, paid, persist_running_machine
@@ -58,11 +59,14 @@ ACCOUNT = "paid-steps@example.test"
 # The paid timing, shortened where it waits on Colab (each read is answered at once here).
 ZERO = Timing(check_s=1.0, read_timeout_s=2.0, release_allowance_s=0.0, settle_s=1.0, quiet_settle_s=0.2,
               list_interval_s=0.1, children_wait_s=3.0, stale_tolerance_s=900.0)
-# The machine's log lines a real deployment writes (manager/deploy.py, manager/agent_launch.py, the agent).
+# The machine's log a real deployment writes (manager/deploy.py, manager/agent_launch.py, the agent), as long as
+# one is: the launch lines first, then more install and download lines than the page's first read returns
+# (DEFAULT_INITIAL_LINES; a real image deployment logged 172 between them), then READY.
 DEPLOYMENT_LOG = (
     (LogSource.local, "本机", "已上传代理包"),
     (LogSource.local, "本机", "第 1/3 次启动远端 agent，等待它写出状态文件（最多 120 秒）"),
     (LogSource.local, "本机", "远端 agent 已运行（第 1 次启动）"),
+    *((LogSource.agent, "agent", f"    下载权重 {i}/{DEFAULT_INITIAL_LINES + 50}") for i in range(1, DEFAULT_INITIAL_LINES + 51)),
     (LogSource.agent, "agent", "[00:11:30] READY"),
 )
 
@@ -211,11 +215,12 @@ class TestRealPaidStepsCpu(unittest.TestCase):
         with self._paid_run("llm", "LLM_GPU", [llm_checks.MODEL], default_gpu="L4") as m:
             llm_checks.after_deploy(m.session, m.app, m.srv, m.cfg, m.mid, start=m.start, holder=llm_checks.agent_lock_holder)
             self.assertIsNot(m.session.app, m.app)  # any exit from here stops the machine through the second manager
-            # Every request reached the instance through the gateway: the run's four, the page's self-test (a
+            # Every request reached the instance through the gateway: the run's five, the page's self-test (a
             # stream), and the chat that shows the second manager's gateway answering again.
             self.assertEqual(llm_answers.Instance.seen, [
-                "/v1/chat/completions chat", "/v1/messages message", "/v1/chat/completions stream",
-                "/v1/chat/completions tools", "/v1/chat/completions stream", "/v1/chat/completions chat",
+                "/v1/chat/completions chat", "/v1/messages message", "/v1/messages message-stream",
+                "/v1/chat/completions stream", "/v1/chat/completions tools", "/v1/chat/completions stream",
+                "/v1/chat/completions chat",
             ])
             self.assertEqual(m.account.live, [])  # released by the VM itself, with no manager left
 

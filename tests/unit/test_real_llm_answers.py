@@ -22,13 +22,32 @@ class TestAnswerChecks(unittest.TestCase):
                 llm.check_chat(answers.chat(content), llm.CHAT[1])
 
     def test_a_message_answer_is_read_from_its_text_blocks(self) -> None:
-        self.assertEqual(llm.check_message(answers.MESSAGE_ANSWER, llm.MESSAGE[1]), llm.MESSAGE[1])
+        self.assertEqual(llm.check_message(answers.MESSAGE_ANSWER, llm.MESSAGE[1]), (llm.MESSAGE[1], True))
+        self.assertEqual(llm.check_message(answers.message({"type": "text", "text": llm.MESSAGE[1]}), llm.MESSAGE[1]), (llm.MESSAGE[1], False))
         for blocks in ([{"type": "thinking", "thinking": llm.MESSAGE[1]}], [{"type": "text", "text": "伦敦"}]):
             with self.subTest(blocks=blocks), self.assertRaises(AssertionError):
                 llm.check_message(answers.message(*blocks), llm.MESSAGE[1])
 
     def test_a_stream_is_assembled_from_its_content_chunks(self) -> None:
-        self.assertEqual(llm.stream_text(answers.STREAM_ANSWER), (llm.STREAM[1], 2))
+        self.assertEqual(llm.stream_text(answers.STREAM_ANSWER), (llm.STREAM[1], 2, True))  # reasoning kept apart
+
+    def test_an_anthropic_stream_must_be_well_formed_and_its_text_is_read_from_text_blocks(self) -> None:
+        self.assertEqual(llm.anthropic_stream(answers.MESSAGE_STREAM_ANSWER), (llm.MESSAGE_STREAM[1], True, 12))
+        good = answers.anthropic_events(("thinking", "想一想"), ("text", llm.MESSAGE_STREAM[1]))
+        self.assertEqual(llm.anthropic_stream(answers.anthropic_sse(answers.anthropic_events(("thinking", "只想")))), ("", True, 12))
+        delta_in_thinking = [dict(e, delta={"type": "text_delta", "text": "x"}) if e["type"] == "content_block_delta" and e["index"] == 0 else e
+                             for e in good]
+        broken = {
+            "no message_stop": good[:-1],
+            "no message_start": good[1:],
+            "a block never stopped": [e for e in good if not (e["type"] == "content_block_stop" and e["index"] == 1)],
+            "a delta of another block": [dict(e, index=1) if e["type"] == "content_block_delta" and e["index"] == 0 else e for e in good],
+            "a text delta in a thinking block": delta_in_thinking,
+            "an unknown event": good[:-1] + [{"type": "surprise"}, good[-1]],
+        }
+        for name, events in broken.items():
+            with self.subTest(name), self.assertRaises(AssertionError):
+                llm.anthropic_stream(answers.anthropic_sse(events))
 
     def test_a_tool_call_must_be_one_well_formed_call_of_the_offered_tool(self) -> None:
         name, city = llm.TOOL["function"]["name"], llm.TOOL_PROMPT[1]

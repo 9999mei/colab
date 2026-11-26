@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import io
 import itertools
 import json
 import shlex
@@ -88,7 +89,11 @@ class _OneAccount:
         self.on_new: Any = lambda _session: None
         self.on_list: Any = lambda: None
         self.list_error: Exception | None = None
+        self.local: dict[str, ServerAssignment] = {}  # what `colab new` saved under each session's name
         self._lock = threading.Lock()
+
+    def get_local(self, _sessions_path: Path, session: str) -> ServerAssignment | None:
+        return self.local.get(session)
 
     def list_fn(self, _cred: Path) -> list[ServerAssignment]:
         self.on_list()
@@ -107,6 +112,8 @@ class _OneAccount:
             self.started.append(session)
             if endpoint is not None:
                 self.live.append(ServerAssignment(endpoint, "G4", "GPU", "STANDARD", "t", "u"))
+                if case == "ok":  # the CLI saves what it was given only when it succeeds
+                    self.local[session] = ServerAssignment(endpoint, "G4", "GPU", "STANDARD", "t", "u")
         if case == "blocked":
             return _FakePopen(rc=0, block_on=threading.Event())
         rc, out = recorded_new(case)
@@ -550,10 +557,12 @@ class TestDeploy(unittest.TestCase):
         self, base: Path, outcomes: list[str], *, assignments: Any, max_window_s: float = 60.0,
         clock_fn: Any = None, logs: list[str] | None = None, check_credentials: Any = None,
         waits: list[tuple[int, Any]] | None = None, cancel: threading.Event | None = None,
+        local: Any = None,
     ) -> tuple[allocation.AllocationResult, list[str], list[str]]:
         """run_allocation with `colab new` answering the recorded `outcomes` in turn; `assignments(n)` is the
-        account's list as read after n attempts have started (0: the snapshot and the look before the first).
-        Returns the result, the attempts started, and the endpoints adopted."""
+        account's list as read after n attempts have started (0: the snapshot and the look before the first),
+        and `local(n)` the session's local record then (none by default). Returns the result, the attempts
+        started, and the endpoints adopted."""
         cred = base / "a.json"
         cred.write_text("{}", encoding="utf-8")
         started: list[str] = []
@@ -569,6 +578,7 @@ class TestDeploy(unittest.TestCase):
             session_name="cm-p1-m1-feedf00d", gpu="G4", high_mem=False, cancel_event=cancel or threading.Event(),
             list_fn=lambda _p: assignments(len(started)),
             adopt_fn=lambda _p, _n, a: adopted.append(a.endpoint),
+            get_local_fn=lambda _p, _n: local(len(started)) if local is not None else None,
             popen_fn=popen, retry_interval_s=0.01, max_window_s=max_window_s,
             **({"clock_fn": clock_fn} if clock_fn is not None else {}),
             check_credentials_fn=check_credentials or self._no_credential_check,
@@ -727,6 +737,40 @@ class TestDeploy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             res, _started, adopted = self._allocate_through(Path(td), ["ok"], assignments=lambda n: [a2, a1] if n else [])
         self.assertEqual((res.ok, res.assignment, adopted), (True, a1, ["m-new-1"]))
+
+    def test_a_successful_colab_new_takes_the_machine_it_recorded(self) -> None:
+        other = ServerAssignment("m-a-other", "G4", "GPU", "STANDARD", "t", "u")
+        mine = ServerAssignment("m-z-mine", "G4", "GPU", "STANDARD", "t2", "u2")
+        logs: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            res, _started, adopted = self._allocate_through(
+                Path(td), ["ok"], assignments=lambda n: [other, mine] if n else [],
+                local=lambda n: mine if n else None, logs=logs,
+            )
+        self.assertEqual((res.assignment, adopted), (mine, ["m-z-mine"]))
+        self.assertIn("另有 1 台可接管的 G4 机器未接管：m-a-other；它们会出现在未受管理机器列表中（同账号仍有机器在申请时，可能先被该申请接管）", logs)
+
+    def test_a_record_from_before_the_attempt_is_not_taken_for_this_attempts(self) -> None:
+        stale = ServerAssignment("m-z-stale", "G4", "GPU", "STANDARD", "t", "u")
+        new = ServerAssignment("m-a-new", "G4", "GPU", "STANDARD", "t", "u")
+        logs: list[str] = []
+        with tempfile.TemporaryDirectory() as td:  # the session's record is the same before and after the attempt
+            res, _started, adopted = self._allocate_through(
+                Path(td), ["ok"], assignments=lambda n: [new, stale] if n else [], local=lambda _n: stale, logs=logs,
+            )
+        self.assertEqual(adopted, ["m-a-new"])  # first by endpoint
+        self.assertTrue(any("未接管：m-z-stale" in m for m in logs), logs)
+
+    def test_a_recorded_machine_that_is_not_adoptable_leaves_the_choice_to_endpoint_order(self) -> None:
+        other = ServerAssignment("m-a-other", "G4", "GPU", "STANDARD", "t", "u")
+        mine = ServerAssignment("m-z-mine", "G4", "GPU", "STANDARD", "t2", "u2")
+        logs: list[str] = []
+        with tempfile.TemporaryDirectory() as td:  # the list does not show the recorded machine yet
+            res, _started, adopted = self._allocate_through(
+                Path(td), ["ok"], assignments=lambda n: [other] if n else [], local=lambda n: mine if n else None, logs=logs,
+            )
+        self.assertEqual(adopted, ["m-a-other"])
+        self.assertIn("本次 colab new 记录的机器 m-z-mine 不在可接管之列（不在账号列表中、申请前已在账号下，或已属于其他机器记录）", logs)
 
     def test_a_machine_of_another_accelerator_appearing_is_not_taken(self) -> None:
         t4 = ServerAssignment("m-t4-elsewhere", "T4", "GPU", "STANDARD", "t", "u")
@@ -963,10 +1007,18 @@ class TestDeploy(unittest.TestCase):
             env = _Env(Path(td), list_fn=acct.list_fn, popen_fn=acct.popen, unassign_fn=acct.unassign, adopt_fn=adopt)
             [(mid, session)] = self._g4_machines(env, 1)
             acct.outcomes = {session: [("ok", "m-s-given")]}
-            env.deploy.run_machine_worker(mid)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                env.deploy.run_machine_worker(mid)
             rec = env.deploy.get_record(mid)
             self.assertEqual((rec.phase, rec.endpoint, acct.unassigned), (MachinePhase.alloc_failed, None, []))
             self.assertEqual(rec.failure["message"], "申请过程出错：OSError: [Errno 28] No space left on device")
+            self._assert_located(env, mid, err.getvalue(), "申请过程出错：OSError: [Errno 28] No space left on device")
+
+    def _assert_located(self, env: "_Env", machine_id: str, stderr: str, line: str) -> None:
+        """A converted exception: one line in the machine log, and its traceback on stderr."""
+        self.assertIn(line, self._machine_log(env, machine_id))
+        self.assertIn("Traceback (most recent call last):", stderr)
+        self.assertIn(line.split("：", 1)[1], stderr)  # the exception's last line
 
     def _break_after_the_claim(self, env: "_Env") -> None:
         """The log line written after a look took a machine (so after its claim) fails, as a full disk would."""
@@ -989,7 +1041,8 @@ class TestDeploy(unittest.TestCase):
                 if not release_works:
                     acct.unassign_error = RuntimeError("unassign refused")
                 self._break_after_the_claim(env)
-                env.deploy.run_machine_worker(mid)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    env.deploy.run_machine_worker(mid)
                 rec = env.deploy.get_record(mid)
                 self.assertEqual(acct.unassigned, ["m-s-given"])
                 message = rec.failure["message"]
@@ -1009,7 +1062,8 @@ class TestDeploy(unittest.TestCase):
             acct.outcomes = {session: [("post_read_timeout", "m-s-given")]}
             self._break_after_the_claim(env)  # the end look takes the machine, then its log line fails
             env.on_wait = lambda _stop, _s: env.deploy.stop_account_machines("a1@example.test")
-            env.deploy.run_machine_worker(mid)
+            with contextlib.redirect_stderr(io.StringIO()):
+                env.deploy.run_machine_worker(mid)
             rec = env.deploy.get_record(mid)
             self.assertEqual((rec.phase, rec.ended_reason, acct.unassigned), (MachinePhase.ended, "low_balance", ["m-s-given"]))
             self.assertEqual(rec.failure["message"], "申请过程出错：OSError: [Errno 28] No space left on device")
@@ -1021,11 +1075,13 @@ class TestDeploy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             env = _Env(Path(td), remove_local_fn=remove_local)
             [(mid, _session)] = self._g4_machines(env, 1)
-            env.deploy.stop_machine(mid, reason="user_stop", async_run=False)  # its worker never started
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                env.deploy.stop_machine(mid, reason="user_stop", async_run=False)  # its worker never started
             rec = env.deploy.get_record(mid)
             self.assertEqual(
                 (rec.phase, rec.release_error), (MachinePhase.release_failed, "释放过程出错：PermissionError: [Errno 13] Permission denied")
             )
+            self._assert_located(env, mid, err.getvalue(), "释放过程出错：PermissionError: [Errno 13] Permission denied")
 
     def test_an_exception_in_the_bootstrap_releases_the_machine(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1034,7 +1090,9 @@ class TestDeploy(unittest.TestCase):
             [(mid, session)] = self._g4_machines(env, 1)
             acct.outcomes = {session: [("ok", "m-s-given")]}
             with mock.patch("manager.vm.collect_comfy_bundle_files", side_effect=PermissionError(13, "Permission denied")):
-                env.deploy.run_machine_worker(mid)
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    env.deploy.run_machine_worker(mid)
+            self._assert_located(env, mid, err.getvalue(), "初始化 VM 失败：PermissionError: [Errno 13] Permission denied")
             rec = env.deploy.get_record(mid)
             self.assertEqual((rec.phase, rec.ended_reason, acct.unassigned), (MachinePhase.ended, "not_serving", ["m-s-given"]))
             self.assertTrue(rec.failure["message"].startswith("初始化 VM 失败：PermissionError: [Errno 13] Permission denied（"), rec.failure)
@@ -1213,6 +1271,22 @@ class TestDeploy(unittest.TestCase):
                 rec = env.deploy.get_record(mid)
                 self.assertEqual((rec.phase, rec.ended_reason), (MachinePhase.ended, reason))
                 self.assertEqual(acct.unassigned, ["m-s-given"] if found else [])
+
+    def test_the_machine_a_successful_colab_new_was_given_is_the_one_taken(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            acct = _OneAccount()
+            env = _Env(Path(td), list_fn=acct.list_fn, popen_fn=acct.popen, get_local_fn=acct.get_local)
+            [(mid, session)] = self._g4_machines(env, 1)
+            acct.outcomes = {session: [("ok", "m-s-mine")]}
+            # A machine left by an allocation that already ended appears during the attempt.
+            acct.on_new = lambda _s: acct.live.append(ServerAssignment("m-a-left", "G4", "GPU", "STANDARD", "t", "u"))
+            env.deploy.run_machine_worker(mid)
+            self.assertEqual((env.deploy.get_record(mid).endpoint, env.adopted), ("m-s-mine", [(session, "m-s-mine")]))
+            self.assertTrue(any("未接管：m-a-left" in line for line in self._machine_log(env, mid)))
+
+    @staticmethod
+    def _machine_log(env: "_Env", machine_id: str) -> list[str]:
+        return [line.text for line in env.deploy.logbook(machine_id).read(after=0).lines]
 
     def test_an_endpoint_another_record_holds_is_never_given_to_a_second_record(self) -> None:
         with tempfile.TemporaryDirectory() as td:

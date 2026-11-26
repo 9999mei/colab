@@ -92,20 +92,29 @@ def _take(
     session_name: str,
     adopt_fn: Callable[[Path, str, ServerAssignment], None],
     cancelled: bool,
+    log: Callable[[str], None],
+    own: str | None = None,
 ) -> AllocationResult | None:
     """Inside the account's exclusion: an adoptable machine is adopted and claimed (and, for a cancelled
-    allocation, handed back to be released); none returns None. Any adoptable machine serves the allocation
-    (two allocations of one GPU on one account that both lost an answer find each other's machine too): the
-    first by endpoint is taken, the rest left to the other allocation or the unmanaged list. One take ends
-    the allocation, and the claim refuses an endpoint another record holds, so an allocation never takes two
+    allocation, handed back to be released); none returns None. `own` is the endpoint a successful `colab new`
+    of this allocation recorded: taken when adoptable. Otherwise (a look, where nothing names the owner) any
+    adoptable machine serves (two allocations of one GPU on one account that both lost an answer find each
+    other's machine too): the first by endpoint. What is left is named in the log. One take ends the
+    allocation, and the claim refuses an endpoint another record holds, so an allocation never takes two
     machines and two allocations never take one."""
     found = adoptable(
         after, before_endpoints=before_endpoints, held_endpoints=claims.held_endpoints(), accelerator=accelerator
     )
     after_tuple = tuple(after)
+    if own is not None and own not in {a.endpoint for a in found}:
+        log(f"本次 colab new 记录的机器 {own} 不在可接管之列（不在账号列表中、申请前已在账号下，或已属于其他机器记录）")
     if not found:
         return None
-    chosen = min(found, key=lambda a: a.endpoint)
+    chosen = next((a for a in found if a.endpoint == own), None) or min(found, key=lambda a: a.endpoint)
+    left = sorted(a.endpoint for a in found if a is not chosen)
+    if left:
+        log(f"另有 {len(left)} 台可接管的 {accelerator} 机器未接管：{'、'.join(left)}；"
+            "它们会出现在未受管理机器列表中（同账号仍有机器在申请时，可能先被该申请接管）")
     adopt_fn(sessions_path, session_name, chosen)
     claims.claim(chosen)
     if cancelled:
@@ -158,6 +167,7 @@ def run_allocation(
     cancel_event: threading.Event,
     list_fn: Callable[[Path], list[ServerAssignment]] = colab_lib.list_assignments,
     adopt_fn: Callable[[Path, str, ServerAssignment], None] = colab_lib.adopt_session,
+    get_local_fn: Callable[[Path, str], ServerAssignment | None] = colab_lib.get_local_session,
     check_credentials_fn: Callable[[Path], None] = colab_lib.check_credentials,
     popen_fn: Callable[..., Any] = subprocess.Popen,
     clock_fn: Callable[[], float] = time.time,
@@ -200,12 +210,21 @@ def run_allocation(
     last_cause = {kind: "" for kind in _RETRIED}
     attempt = 0
 
-    def take(after: Sequence[ServerAssignment]) -> AllocationResult | None:
+    def take(after: Sequence[ServerAssignment], own: str | None = None) -> AllocationResult | None:
         return _take(
             after, before_endpoints=before_endpoints, accelerator=accelerator, claims=claims,
             sessions_path=sessions_path, session_name=session_name, adopt_fn=adopt_fn,
-            cancelled=cancel_event.is_set(),
+            cancelled=cancel_event.is_set(), log=log, own=own,
         )
+
+    def recorded() -> tuple[bool, ServerAssignment | None]:
+        """(read, the session's local record): `colab new` writes it under the session's name only when it
+        succeeds, after its own reconcile (colab_cli/commands/session.py:215-232)."""
+        try:
+            return True, get_local_fn(sessions_path, session_name)
+        except Exception as exc:  # noqa: BLE001 - the take then cannot tell this run's machine; it is logged
+            log(f"读取本次会话的本地记录失败（{exc}），无法据此认出本次申请的机器")
+            return False, None
 
     def lost_answer(found: AllocationResult) -> AllocationResult:
         if found.assignment is not None:
@@ -280,6 +299,7 @@ def run_allocation(
                 except Exception as exc:  # noqa: BLE001
                     return AllocationResult(ok=False, error=f"构造 colab new 命令失败：{exc}")
                 log(f"第 {attempt} 次申请 {label}（会话 {session_name}）")
+                prior = recorded()  # a record already there is not this attempt's
                 proc = popen_fn(
                     argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, start_new_session=True,
@@ -297,7 +317,9 @@ def run_allocation(
                         return unreadable(f"申请后查询服务器列表时授权失效（{exc}）", auth_expired=True)
                     except Exception as exc:  # noqa: BLE001
                         return unreadable(f"申请后查询服务器列表失败（{exc}）")
-                    found = take(after)
+                    now = recorded()
+                    mine = now[1] if prior[0] and now[0] and now[1] is not None and now[1] != prior[1] else None
+                    found = take(after, own=mine.endpoint if mine is not None else None)
                     return found if found is not None else AllocationResult(
                         ok=False, assignments_after=tuple(after),
                         error=f"colab new 成功，但服务器列表里没有属于本次申请的 {accelerator} 机器",
@@ -381,6 +403,7 @@ def wait_restarted_allocation(
     list_fn: Callable[[Path], list[ServerAssignment]] = colab_lib.list_assignments,
     adopt_fn: Callable[[Path, str, ServerAssignment], None] = colab_lib.adopt_session,
     claims: AccountClaims = AccountClaims(),
+    on_log: Callable[[str], None] | None = None,
     poll_interval_s: float = 0.2,
 ) -> AllocationResult:
     """On manager restart, wait for an in-flight cmdline-verified `colab new` PID, then look at the account once
@@ -411,6 +434,7 @@ def wait_restarted_allocation(
         found = _take(
             after, before_endpoints=frozenset(before_endpoints), accelerator=accelerator, claims=claims,
             sessions_path=sessions_path, session_name=session_name, adopt_fn=adopt_fn, cancelled=cancelled,
+            log=on_log or (lambda _m: None),
         )
     if found is not None:
         return found

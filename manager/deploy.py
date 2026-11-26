@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import secrets
 import subprocess
+import sys
 import threading
 import time
+import traceback
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -722,8 +724,20 @@ class DeployManager:
         try:
             res = run()
         except Exception as exc:  # noqa: BLE001 - shown on the record; the machine, if claimed, is released
-            res = allocation.AllocationResult(ok=False, error=f"申请过程出错：{type(exc).__name__}: {exc}")
+            res = allocation.AllocationResult(ok=False, error=self._converted(machine_id, "申请过程出错", exc))
         self._complete_allocation_and_bootstrap(machine_id, res)
+
+    def _converted(self, machine_id: str, what: str, exc: Exception) -> str:
+        """The one place a worker's exception becomes its record's text: the traceback goes to stderr as an
+        unhandled error's would, one line to the machine log; returns the text for the record."""
+        text = f"{what}：{type(exc).__name__}: {exc}"
+        print(f"Exception in thread {threading.current_thread().name} (machine {machine_id}, {what}):", file=sys.stderr)
+        traceback.print_exception(exc, file=sys.stderr)
+        try:
+            self.append_log(machine_id, LogSource.local, "本机", text)
+        except Exception as log_exc:  # noqa: BLE001 - the log may be what failed; the record still shows the text
+            print(f"machine {machine_id}: the log line could not be written: {log_exc!r}", file=sys.stderr)
+        return text
 
     def _allocate(
         self,
@@ -746,6 +760,7 @@ class DeployManager:
             list_fn=self._list_fn,
             check_credentials_fn=self._check_credentials_fn,
             adopt_fn=self._adopt_fn,
+            get_local_fn=self._get_local_fn,
             popen_fn=self._popen_fn,
             clock_fn=self._clock,
             wait_fn=self._wait_fn,
@@ -844,7 +859,7 @@ class DeployManager:
         try:
             self._bootstrap_steps(machine_id)
         except Exception as exc:  # noqa: BLE001 - a worker never ends without its record ending
-            self._fail_before_agent(machine_id, f"初始化 VM 失败：{type(exc).__name__}: {exc}", deterministic=False)
+            self._fail_before_agent(machine_id, self._converted(machine_id, "初始化 VM 失败", exc), deterministic=False)
         finally:
             with self._lock:
                 self._bootstrapping.discard(machine_id)
@@ -1374,6 +1389,7 @@ class DeployManager:
             list_fn=self._list_fn,
             adopt_fn=self._adopt_fn,
             claims=self._allocation_claims(rec.id, rec.account),
+            on_log=lambda msg: self.append_log(rec.id, LogSource.local, "本机", msg),
         )
 
     def startup_adopt(self) -> None:
@@ -1480,7 +1496,7 @@ class DeployManager:
                 remove_local_fn=self._remove_local_fn,
             )
         except Exception as exc:  # noqa: BLE001 - shown as the release's error
-            res = release.StopResult(ok=False, error=f"释放过程出错：{type(exc).__name__}: {exc}")
+            res = release.StopResult(ok=False, error=self._converted(machine_id, "释放过程出错", exc))
         if res.assignments_after is not None:
             self._accounts.record_facts(rec.account, assignments=list(res.assignments_after))
         if res.auth_expired:

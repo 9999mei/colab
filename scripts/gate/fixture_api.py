@@ -28,6 +28,7 @@ from the real backend code) and from the current state fixture, with the manager
   PUT    /api/page-access                      500 internal: the manager's answer when the setting cannot be
                                                saved, stating the state's value as the one in force (the page
                                                must redraw the switch from the state, not from the click)
+  POST   /api/unmanaged/*                      the take-over endpoints (scripts/gate/fixture_takeover.py)
 
 Stdlib only (runs inside the screenshot tool).
 """
@@ -46,6 +47,8 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
+
+from scripts.gate.fixture_takeover import TakeoverAnswers
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _GENERATE = re.compile(r"^/api/generate/(?P<m>[^/]+)/(?P<e>[^/]+)/(?P<what>schema|jobs|upload|media|ws)$")
@@ -77,8 +80,12 @@ def _ws_frame(text: str) -> bytes:
 
 
 class FixtureApi:
-    def __init__(self, project_root: Path, state: Callable[[], dict[str, Any]]) -> None:
+    def __init__(
+        self, project_root: Path, state: Callable[[], dict[str, Any]],
+        select_state: Callable[[str], None] = lambda _name: None,
+    ) -> None:
         self._state = state
+        self.takeover = TakeoverAnswers(project_root, select_state)
         self._catalog = self._load(project_root / "tests" / "fixtures" / "catalog")
         self._generate = self._load(project_root / "tests" / "fixtures" / "generate")
         self._png = _tiny_png()
@@ -95,7 +102,9 @@ class FixtureApi:
 
     @staticmethod
     def handles(path: str) -> bool:
-        return path.startswith(("/api/catalog/options", "/api/catalog/check", "/api/catalog/models", "/api/generate/", "/__fixture/"))
+        return path.startswith(
+            ("/api/catalog/options", "/api/catalog/check", "/api/catalog/models", "/api/generate/", "/api/unmanaged/", "/__fixture/")
+        )
 
     # ---------------------------------------------------------------- dispatch
 
@@ -106,6 +115,8 @@ class FixtureApi:
         body = self._json_body(handler) if method in ("POST", "PUT", "DELETE") and not upload else {}
         if path == "/__fixture/ws" and method == "POST":
             return self._json(handler, 200, {"sent": self.release_frames(body.get("client_id", ""), body.get("count"))})
+        if path.startswith("/api/unmanaged/") and method == "POST":
+            return self._json(handler, *self.takeover.answer(path, body))
         if path.startswith("/api/catalog/"):
             return self._catalog_route(handler, method, path, body)
         if path == "/api/page-access" and method == "PUT":

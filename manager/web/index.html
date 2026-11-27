@@ -1037,7 +1037,8 @@
           <label class="choice"><input type="radio" name="dm-idle" value="30"> 30 分钟</label>
           <label class="choice"><input type="radio" name="dm-idle" value="60"> 60 分钟</label>
         </div>
-        <p class="note">设为关闭时，部署失败也不会自动释放。</p>
+        <p class="note" data-slot="dm-idle-note">设为关闭时，部署失败也不会自动释放。</p>
+        <p class="note" data-slot="dm-idle-note-takeover" hidden>设为关闭时，部署失败也不会释放这台机器；其它取值下失败会自动释放</p>
       </div>
 
       <div class="fit-box" data-slot="dm-fit-box">
@@ -1090,7 +1091,11 @@
         <span class="tag tag-warn"><i class="dot"></i>未受管理</span>
         <span><strong data-slot="um-accelerator"></strong> · <span data-slot="um-account"></span> · <code data-slot="um-endpoint"></code> <span class="muted">（非本管理器创建，可能仍在计费）</span></span>
       </span>
-      <button type="button" class="btn btn-sm btn-danger-ghost" data-action="release-unmanaged">释放</button>
+      <span class="subbar-right">
+        <span class="muted" data-slot="um-takeover-reason" hidden></span>
+        <button type="button" class="btn btn-sm" data-action="takeover-unmanaged" data-slot="um-takeover" hidden>接管并部署</button>
+        <button type="button" class="btn btn-sm btn-danger-ghost" data-action="release-unmanaged">释放</button>
+      </span>
     </div>
     <p class="fail-line" data-slot="um-error" role="alert" hidden></p>
   </div>
@@ -1102,6 +1107,7 @@
       <div class="dev-title">
         <span data-slot="mr-title"></span>
         <span class="gpu-chip num" data-slot="mr-gpu"></span>
+        <span class="mini-pill" data-slot="mr-takeover-tag" hidden>网页接管</span>
       </div>
       <div class="model-lines" data-slot="mr-models"></div>
       <div class="compact-acct num" data-slot="mr-compact-acct"></div>
@@ -1221,13 +1227,17 @@
   <div class="machine-edit" data-dm-machine-index="">
     <div class="machine-edit-head">
       <h3 data-slot="dmm-title"></h3>
-      <label class="em-account">账号 <select data-slot="dmm-account" aria-label="选择账号"></select></label>
+      <label class="em-account">账号 <select data-slot="dmm-account" aria-label="选择账号"></select><span data-slot="dmm-account-text" hidden></span></label>
       <button type="button" class="btn btn-sm btn-link" data-action="remove-dm-machine" data-slot="dmm-remove">删除这台</button>
     </div>
     <p class="em-running-hint" data-slot="dmm-running-hint" hidden>该机位当前运行中：未微调时将自动跳过；若需仅微调其余机器，可移除此行。</p>
-    <div>
+    <div data-slot="dmm-gpu-wrap">
       <div class="flabel">GPU <span class="muted">（按所选账号资格过滤）</span></div>
       <div class="choices" data-slot="dmm-gpus"></div>
+    </div>
+    <div data-slot="dmm-measured-wrap" hidden>
+      <p class="note" data-slot="dmm-measured"></p>
+      <p class="note">接管后请不要在该网页笔记本中运行单元格，也不要重启它的运行时</p>
     </div>
     <div>
       <div class="flabel">模型 <span class="muted">（可多选；目录来自 models.json）</span></div>

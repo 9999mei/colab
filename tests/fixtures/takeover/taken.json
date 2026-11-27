@@ -1,0 +1,9 @@
+{
+  "status": 200,
+  "body": {
+    "machine_ids": [
+      "adhoc-m1-web1"
+    ],
+    "preset_id": null
+  }
+}

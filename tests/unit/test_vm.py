@@ -17,6 +17,7 @@ from agent import protocol
 from manager import vm
 from manager.ssh_link import MachineSshTarget, SshLink
 from tests.fixtures.fakes import CommandResult, FakeRunner
+from tests.fixtures.locks import hold_flock, lock_key
 
 
 def _valid_status_dict() -> dict:
@@ -218,21 +219,48 @@ class TestVm(unittest.TestCase):
             self.assertNotIsInstance(ctx.exception, vm.VmProtocolError)
             self.assertEqual(len(runner.calls), calls_before)
 
-    def test_write_idle_minutes_validates_and_writes_atomic_file(self) -> None:
+    def test_write_idle_minutes_sends_the_guarded_write_and_reads_its_answer(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             target = _target(Path(td))
             runner = FakeRunner()
             ssh = SshLink(runner)
+            runner.enqueue(CommandResult(stdout='{"written": true}\n'))
+            vm.write_idle_minutes(ssh, target, 60, "dep-1234")
+            argv = shlex.split(runner.calls[0].argv[-1])
+            self.assertEqual(argv[3:], ["/content/colab-agent/plan.json", "/content/colab-agent/idle-minutes", "60", "dep-1234"])
 
-            vm.write_idle_minutes(ssh, target, 60)
-            self.assertEqual(len(runner.calls), 1)
-            remote_cmd = runner.calls[0].argv[-1]
-            self.assertIn("60", remote_cmd)
-            self.assertIn("/content/colab-agent/idle-minutes.tmp", remote_cmd)
-            self.assertIn("mv -f", remote_cmd)
-
+            runner.enqueue(CommandResult(stdout='{"written": false, "plan_deployment_id": "dep-old"}\n'))
+            with self.assertRaisesRegex(vm.AgentNotUploaded, "plan.json 属于 'dep-old'"):
+                vm.write_idle_minutes(ssh, target, 60, "dep-1234")
+            for out in ("garbage", ""):  # an empty answer (a stand-in that knows nothing of the guard) is no write
+                runner.enqueue(CommandResult(stdout=out))
+                with self.assertRaises(vm.VmProtocolError):
+                    vm.write_idle_minutes(ssh, target, 60, "dep-1234")
             with self.assertRaises(ValueError):
-                vm.write_idle_minutes(ssh, target, 25)
+                vm.write_idle_minutes(ssh, target, 25, "dep-1234")
+
+    def test_clear_other_deployment_sends_its_paths_and_reads_each_answer(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            target = _target(Path(td))
+            runner = FakeRunner()
+            ssh = SshLink(runner)
+            answers = [
+                ('{"result": "absent"}', vm.ClearResult("absent")),
+                ('{"result": "own"}', vm.ClearResult("own")),
+                ('{"result": "foreign_agent", "pid": 812}', vm.ClearResult("foreign_agent", pid=812)),
+                ('{"result": "cleared", "removed": ["agent.log", "plan.json"]}',
+                 vm.ClearResult("cleared", removed=("agent.log", "plan.json"))),
+            ]
+            for out, expected in answers:
+                runner.enqueue(CommandResult(stdout=out))
+                self.assertEqual(vm.clear_other_deployment(ssh, target, "dep-new"), expected)
+            argv = shlex.split(runner.calls[0].argv[-1])
+            self.assertEqual(argv[3:], ["/content/colab-agent", "/content/colab-agent/plan.json",
+                                        "/content/colab-agent/agent.lock", "/proc/locks", "dep-new"])
+            for out in ('{"result": "error", "error": "cannot read the lock table: x"}', '{"result": "cleared"}', "x"):
+                runner.enqueue(CommandResult(stdout=out))
+                with self.assertRaises(vm.VmProtocolError):
+                    vm.clear_other_deployment(ssh, target, "dep-new")
 
     def test_cleanup_smoke_outputs_deletes_only_matching_prefix_and_rejects_traversal(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -365,6 +393,132 @@ class TestVm(unittest.TestCase):
             ]
             with self.assertRaises(ValueError):
                 vm.collect_comfy_bundle_files(root, plan)
+
+
+
+class _AgentDir:
+    """A VM's /content laid out in a temp dir: the agent's directory with what a deployment leaves there,
+    the model caches beside it, and a lock table file in the kernel's format."""
+
+    def __init__(self, root: Path) -> None:
+        self.content = root / "content"
+        self.agent = self.content / "colab-agent"
+        self.locks = root / "proc-locks"
+        self.locks.write_text("", encoding="utf-8")
+        self.models = self.content / "models" / "vllm" / "qwen3-8b-fp8"
+
+    def fill(self, plan_deployment: str | None) -> None:
+        """What a deployment leaves: code, plan, bundled ComfyUI assets, status, logs, idle-minutes, lock."""
+        (self.agent / "agent").mkdir(parents=True)
+        (self.agent / "agent" / "main.py").write_text("# agent\n", encoding="utf-8")
+        if plan_deployment is not None:
+            (self.agent / "plan.json").write_text(json.dumps({"deployment_id": plan_deployment}), encoding="utf-8")
+        (self.agent / "comfy_assets" / "custom_nodes" / "old_node").mkdir(parents=True)
+        (self.agent / "comfy_assets" / "custom_nodes" / "old_node" / "__init__.py").write_text("", encoding="utf-8")
+        (self.agent / "status.json").write_text(json.dumps({"deployment_id": plan_deployment or "x"}), encoding="utf-8")
+        (self.agent / "agent.log").write_text("[10:00:00] old line\n", encoding="utf-8")
+        (self.agent / "qwen3-8b-fp8.log").write_text("engine\n", encoding="utf-8")
+        (self.agent / "idle-minutes").write_text("30\n", encoding="utf-8")
+        (self.agent / "agent.lock").write_text("4242\n", encoding="utf-8")
+        self.models.mkdir(parents=True)
+        (self.models / "weights.safetensors").write_bytes(b"w")
+
+    def clear(self, dep: str) -> dict:
+        import subprocess
+
+        proc = subprocess.run(
+            [sys.executable, "-c", vm._REMOTE_CLEAR_OTHER_SCRIPT, str(self.agent), str(self.agent / "plan.json"),
+             str(self.agent / "agent.lock"), str(self.locks), dep],
+            capture_output=True, text=True, timeout=60, check=True,
+        )
+        return json.loads(proc.stdout)
+
+    def write_idle(self, minutes: int, dep: str) -> dict:
+        import subprocess
+
+        proc = subprocess.run(
+            [sys.executable, "-c", vm._REMOTE_WRITE_IDLE_SCRIPT, str(self.agent / "plan.json"),
+             str(self.agent / "idle-minutes"), str(minutes), dep],
+            capture_output=True, text=True, timeout=60, check=True,
+        )
+        return json.loads(proc.stdout)
+
+    def entries(self) -> list[str]:
+        return sorted(p.name for p in self.agent.iterdir()) if self.agent.is_dir() else []
+
+
+class TestAgentDirectoryScripts(unittest.TestCase):
+    """The leftover step and the guarded idle write, run as written against a temp tree."""
+
+    ALL = ["agent", "agent.lock", "agent.log", "comfy_assets", "idle-minutes", "plan.json", "qwen3-8b-fp8.log",
+           "status.json"]
+
+    def test_a_machine_with_no_agent_directory_finds_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = _AgentDir(Path(td))
+            d.content.mkdir()
+            self.assertEqual(d.clear("dep-new"), {"result": "absent"})
+            self.assertFalse(d.agent.exists())
+
+    def test_this_deployments_directory_is_kept_whole(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = _AgentDir(Path(td))
+            d.fill("dep-new")
+            self.assertEqual(d.clear("dep-new"), {"result": "own"})
+            self.assertEqual(d.entries(), self.ALL)
+            self.assertEqual((d.agent / "idle-minutes").read_text(encoding="utf-8"), "30\n")
+
+    def test_another_deployments_directory_is_emptied_and_the_caches_kept(self) -> None:
+        for owner in ("dep-old", None, "garbage"):
+            with self.subTest(plan=owner), tempfile.TemporaryDirectory() as td:
+                d = _AgentDir(Path(td))
+                d.fill(None if owner in (None, "garbage") else owner)
+                expected = [n for n in self.ALL if owner is not None or n != "plan.json"]
+                if owner == "garbage":
+                    (d.agent / "plan.json").write_text("{not json", encoding="utf-8")
+                    expected = self.ALL
+                self.assertEqual(d.clear("dep-new"), {"result": "cleared", "removed": expected})
+                self.assertEqual(d.entries(), [])
+                self.assertTrue((d.models / "weights.safetensors").is_file())
+
+    def test_nothing_is_removed_under_an_agent_that_holds_its_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = _AgentDir(Path(td))
+            d.fill("dep-old")
+            d.locks.write_text(f"5: FLOCK  ADVISORY  WRITE 4242 {lock_key(d.agent / 'agent.lock')} 0 EOF\n", encoding="utf-8")
+            self.assertEqual(d.clear("dep-new"), {"result": "foreign_agent", "pid": 4242})
+            self.assertEqual(d.entries(), self.ALL)
+
+    def test_an_unreadable_lock_table_removes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = _AgentDir(Path(td))
+            d.fill("dep-old")
+            d.locks.unlink()
+            out = d.clear("dep-new")
+            self.assertEqual(out["result"], "error")
+            self.assertEqual(d.entries(), self.ALL)
+
+    def test_idle_minutes_are_written_only_beside_this_deployments_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = _AgentDir(Path(td))
+            d.fill("dep-old")
+            self.assertEqual(d.write_idle(0, "dep-new"), {"written": False, "plan_deployment_id": "dep-old"})
+            self.assertEqual((d.agent / "idle-minutes").read_text(encoding="utf-8"), "30\n")
+            self.assertEqual(d.write_idle(0, "dep-old"), {"written": True})
+            self.assertEqual((d.agent / "idle-minutes").read_text(encoding="utf-8"), "0\n")
+            self.assertFalse((d.agent / "idle-minutes.tmp").exists())
+            (d.agent / "plan.json").unlink()
+            self.assertEqual(d.write_idle(15, "dep-old"), {"written": False, "plan_deployment_id": None})
+
+    @unittest.skipUnless(Path("/proc/locks").is_file(), "Linux only: the kernel's lock table")
+    def test_a_real_lock_holder_keeps_its_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = _AgentDir(Path(td))
+            d.fill("dep-old")
+            d.locks = Path("/proc/locks")
+            holder = hold_flock(self, d.agent / "agent.lock")
+            self.assertEqual(d.clear("dep-new"), {"result": "foreign_agent", "pid": holder.pid})
+            self.assertEqual(d.entries(), self.ALL)
 
 
 if __name__ == "__main__":

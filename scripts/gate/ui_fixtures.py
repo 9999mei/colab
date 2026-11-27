@@ -60,11 +60,15 @@ from manager.contract import (
     UnmanagedView,
     VramFitView,
 )
+from manager.accounts import mask_email
+from manager.app import account_anchor, unmanaged_todo_message
 from manager.deploy import unbuildable_plan_message
 from manager.deploy_models import machine_label
 from manager.generate import NO_ENTRY_WORKFLOW, OLD_DEPLOYMENT, WORKFLOW_UPDATED
 from manager.routes import derive_route_state, not_ready_text
+from manager.takeover import offered
 from scripts.gate import api_fixtures
+from scripts.gate.api_fixtures import ACCOUNT_1, ACCOUNT_2, TAKEN_MACHINE_ID, TAKEOVER_NAME, WEB_A100, WEB_CPU
 
 # Deterministic synthetic timestamp (2026-11-23T08:00:00Z) for reproducible fixtures.
 _T0 = 1795420800.0
@@ -110,9 +114,9 @@ def _base_urls(lan_url: str = _LAN_URL) -> BaseUrlsView:
 _P1 = PresetRefView(id="p1", name="日常对话")
 _P_REFUSE = PresetRefView(id="p-refuse", name="超限演示")
 _SAMPLE_USAGE: dict[str, tuple[list[str], list[PresetRefView]]] = {
-    "qwen3.8-27b-uc-1m": (["机器 1 · G4 · ac***"], [_P1, _P_REFUSE]),
+    "qwen3.8-27b-uc-1m": ([machine_label(0, "G4", ACCOUNT_1)], [_P1, _P_REFUSE]),
     "qwen3.8-27b-official-1m": ([], [_P_REFUSE]),
-    "qwen3-8b-fp8": (["机器 1 · G4 · ac***"], [_P1, _P_REFUSE]),
+    "qwen3-8b-fp8": ([machine_label(0, "G4", ACCOUNT_1)], [_P1, _P_REFUSE]),
 }
 _CATALOG_UNAVAILABLE = "models.json 读取失败，请修复后重新加载"
 
@@ -184,8 +188,8 @@ def _sample_accounts(
     )
     return [
         AccountView(
-            email_masked="a1***@example.test",
-            email="acct1@example.test",
+            email_masked=mask_email(ACCOUNT_1),
+            email=ACCOUNT_1,
             auth=a1_auth,
             balance=a1_balance,
             rate_hourly=a1_rate,
@@ -205,8 +209,8 @@ def _sample_accounts(
             delete_reason="有运行中的机器，先释放" if a1_machines else None,
         ),
         AccountView(
-            email_masked="a2***@example.test",
-            email="acct2@example.test",
+            email_masked=mask_email(ACCOUNT_2),
+            email=ACCOUNT_2,
             auth=AuthStatus.ok,
             balance=a2_balance,
             rate_hourly=a2_rate,
@@ -253,7 +257,7 @@ def _preset_running(status: PresetStatus = PresetStatus.running) -> PresetView:
         machines=[
             PresetMachineView(
                 index=0,
-                account="acct1@example.test",
+                account=ACCOUNT_1,
                 gpu="G4",
                 models=["qwen3.8-27b-uc-1m", "qwen3-8b-fp8"],
                 machine_id="p1-m1" if busy else None,
@@ -307,13 +311,13 @@ def _preset_refused() -> PresetView:
         machines=[
             PresetMachineView(
                 index=0,
-                account="acct1@example.test",
+                account=ACCOUNT_1,
                 gpu="G4",
                 models=["qwen3.8-27b-uc-1m", "qwen3.8-27b-official-1m"],
             ),
             PresetMachineView(
                 index=1,
-                account="acct2@example.test",
+                account=ACCOUNT_2,
                 gpu="A100",
                 models=["qwen3-8b-fp8"],
             ),
@@ -359,7 +363,7 @@ def _running_machine(
     machine_id: str = "p1-m1",
     preset_id: str | None = "p1",
     preset_name: str = "日常对话",
-    account: str = "acct1@example.test",
+    account: str = ACCOUNT_1,
     phase: MachinePhase = MachinePhase.running,
     alert: MachineAlertView | None = None,
     includes_others: bool = False,
@@ -427,6 +431,40 @@ def _running_machine(
     )
 
 
+def _unmanaged_views(listed: list[Any]) -> list[UnmanagedView]:
+    """The unmanaged rows of ACCOUNT_1's listed machines, each offered or not by the manager's own rule."""
+    return [UnmanagedView(account=ACCOUNT_1, accelerator=a.accelerator, endpoint=a.endpoint,
+                          takeover=offered(a.accelerator)) for a in listed]
+
+
+def _unmanaged_todo(listed: list[Any]) -> TodoView:
+    return TodoView(kind=TodoKind.unmanaged, anchor="#unmanaged",
+                    message=unmanaged_todo_message(ACCOUNT_1, len(listed), [a.accelerator for a in listed]))
+
+
+def _taken_machine() -> MachineView:
+    """The record a take-over of the web A100 creates (manager/deploy.py take_over): no preset, the listed
+    accelerator, deploying from its claim, and the inspection's facts (the measured card)."""
+    return _machine_view(
+        id=TAKEN_MACHINE_ID,
+        preset_id=None,
+        preset_name=TAKEOVER_NAME,
+        index=0,
+        account=ACCOUNT_1,
+        gpu=WEB_A100.accelerator,
+        session_name=f"cm-{TAKEN_MACHINE_ID}-0f1e2d3c",
+        phase=MachinePhase.deploying,
+        instances=[
+            _instance_view(entry_id="qwen3.8-27b-uc-1m", name="Qwen3.8-27B 无审查版", kind=ModelKind.llm,
+                           served_name="qwen3.8-27b", state=InstanceState.pending),
+        ],
+        started_at=_T0 - 40.0,
+        data_at=None,
+        spend=SpendView(value=0.0, includes_others=True, final=False),
+        takeover=api_fixtures.taken_facts(_T0 - 60.0).view(),
+    )
+
+
 def build_all_fixtures() -> dict[str, StateView]:
     """Build every contract-validated UI state fixture."""
     cat = _sample_catalog()
@@ -460,7 +498,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 preset_id="p1",
                 preset_name="日常对话",
                 index=0,
-                account="acct1@example.test",
+                account=ACCOUNT_1,
                 gpu="G4",
                 session_name="cm-p1-m1-a1b2c3d4",
                 phase=MachinePhase.allocating,
@@ -490,7 +528,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 preset_id="p1",
                 preset_name="日常对话",
                 index=0,
-                account="acct1@example.test",
+                account=ACCOUNT_1,
                 gpu="G4",
                 session_name="cm-p1-m1-a1b2c3d4",
                 phase=MachinePhase.deploying,
@@ -554,7 +592,7 @@ def build_all_fixtures() -> dict[str, StateView]:
         preset_id=None,
         preset_name="生图测试（临时微调）",
         index=0,
-        account="acct2@example.test",
+        account=ACCOUNT_2,
         gpu="G4",
         session_name="cm-adhoc-m1-9f2a1024",
         phase=MachinePhase.running,
@@ -634,7 +672,7 @@ def build_all_fixtures() -> dict[str, StateView]:
             _running_machine(),
             _running_machine(
                 machine_id="p2-m1",
-                account="acct2@example.test",
+                account=ACCOUNT_2,
                 phase=MachinePhase.releasing,
             ),
         ],
@@ -648,12 +686,12 @@ def build_all_fixtures() -> dict[str, StateView]:
             TodoView(
                 kind=TodoKind.low_balance,
                 message="a2***@example.test 余额 9.40 低于阈值 10：按设置自动释放机器",
-                anchor="#acct-acct2",
+                anchor=account_anchor(ACCOUNT_2),
             ),
             TodoView(
                 kind=TodoKind.low_balance,
                 message="a1***@example.test 余额 18.20 低于阈值 20：按设置只提醒",
-                anchor="#acct-acct1",
+                anchor=account_anchor(ACCOUNT_1),
             ),
         ],
     )
@@ -688,7 +726,7 @@ def build_all_fixtures() -> dict[str, StateView]:
             TodoView(
                 kind=TodoKind.reauth_required,
                 message="a1***@example.test 授权已过期：机器可能仍在计费",
-                anchor="#acct-acct1",
+                anchor=account_anchor(ACCOUNT_1),
             )
         ],
     )
@@ -759,20 +797,23 @@ def build_all_fixtures() -> dict[str, StateView]:
         presets=[_preset_running(PresetStatus.undeployed)],
         machines=[],
         gateway=_gateway([_route("qwen3.8-27b", RouteState.not_running, None, None)]),
-        unmanaged=[
-            UnmanagedView(
-                account="acct1@example.test",
-                accelerator="G4",
-                endpoint="m-s-unmanaged01",
-            )
-        ],
-        todo=[
-            TodoView(
-                kind=TodoKind.unmanaged,
-                message="a1***@example.test 存在 1 台未受管理机器（G4），可能仍在计费",
-                anchor="#unmanaged",
-            )
-        ],
+        # the web-started A100 (offered for take-over) and a CPU runtime (not), as the manager lists them
+        unmanaged=_unmanaged_views([WEB_A100, WEB_CPU]),
+        todo=[_unmanaged_todo([WEB_A100, WEB_CPU])],
+    )
+
+    # 10b. the A100 just taken over: its record deploying with the measured hardware; the CPU runtime is
+    # still unmanaged
+    fixtures["takeover_running"] = StateView(
+        page_access=_PAGE_OFF,
+        catalog=cat,
+        accounts=_sample_accounts(a1_machines=1, a2_machines=0, a2_rate=0.0),
+        presets=[_preset_running(PresetStatus.undeployed)],
+        machines=[_taken_machine()],
+        gateway=_gateway([_route("qwen3.8-27b", RouteState.deploying, TAKEN_MACHINE_ID,
+                                 machine_label(0, WEB_A100.accelerator, ACCOUNT_1))]),
+        unmanaged=_unmanaged_views([WEB_CPU]),
+        todo=[_unmanaged_todo([WEB_CPU])],
     )
 
     # 11. ended with final spend + includes_others + no-data_at ended_at-only ad-hoc sample
@@ -794,7 +835,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 preset_id=None,
                 preset_name="临时微调 · L4",
                 index=0,
-                account="acct2@example.test",
+                account=ACCOUNT_2,
                 gpu="L4",
                 session_name="cm-adhoc-m1-nodata01",
                 phase=MachinePhase.ended,
@@ -832,7 +873,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 preset_id="p1",
                 preset_name="日常对话",
                 index=0,
-                account="acct1@example.test",
+                account=ACCOUNT_1,
                 gpu="G4",
                 session_name="cm-p1-m1-det00001",
                 phase=MachinePhase.failed,
@@ -847,7 +888,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 preset_id="p1",
                 preset_name="日常对话",
                 index=1,
-                account="acct2@example.test",
+                account=ACCOUNT_2,
                 gpu="G4",
                 session_name="cm-p1-m2-nondet02",
                 phase=MachinePhase.failed,
@@ -862,7 +903,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 preset_id="p2",
                 preset_name="备用",
                 index=0,
-                account="acct2@example.test",
+                account=ACCOUNT_2,
                 gpu="G4",
                 session_name="cm-p2-m1-alloc003",
                 phase=MachinePhase.alloc_failed,
@@ -906,7 +947,7 @@ def build_all_fixtures() -> dict[str, StateView]:
             ),
             _running_machine(
                 machine_id="p2-m1",
-                account="acct2@example.test",
+                account=ACCOUNT_2,
                 alert=MachineAlertView(
                     kind=MachineAlert.task_lost,
                     message="VM 代理心跳超时超过 90 秒，不自动重拉，请停止并释放",
@@ -914,7 +955,7 @@ def build_all_fixtures() -> dict[str, StateView]:
             ),
             _running_machine(
                 machine_id="p3-m1",
-                account="acct2@example.test",
+                account=ACCOUNT_2,
                 alert=MachineAlertView(
                     kind=MachineAlert.vm_unreachable,
                     message="探测 VM 状态暂时失败，稍后重试",
@@ -945,7 +986,7 @@ def build_all_fixtures() -> dict[str, StateView]:
         machines=[
             PresetMachineView(
                 index=0,
-                account="acct1@example.test",
+                account=ACCOUNT_1,
                 gpu="G4",
                 models=["qwen-image-2.1-uc"],
                 machine_id="p-img-m1",
@@ -977,7 +1018,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 preset_id="p-img",
                 preset_name="生图与 4K 放大",
                 index=0,
-                account="acct1@example.test",
+                account=ACCOUNT_1,
                 gpu="G4",
                 session_name="cm-p-img-m1-img001",
                 phase=MachinePhase.deploying,
@@ -1057,7 +1098,7 @@ def build_all_fixtures() -> dict[str, StateView]:
         machines=[
             PresetMachineView(
                 index=0,
-                account="acct2@example.test",
+                account=ACCOUNT_2,
                 gpu="G4",
                 models=["minimax-h3"],
                 machine_id="p-vid-m1",
@@ -1089,7 +1130,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 preset_id="p-img",
                 preset_name="生图与 4K 放大",
                 index=0,
-                account="acct1@example.test",
+                account=ACCOUNT_1,
                 gpu="G4",
                 session_name="cm-p-img-m1-img001",
                 phase=MachinePhase.running,
@@ -1148,7 +1189,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 preset_id="p-vid",
                 preset_name="MiniMax H3 视频生成",
                 index=0,
-                account="acct2@example.test",
+                account=ACCOUNT_2,
                 gpu="G4",
                 session_name="cm-p-vid-m1-vid001",
                 phase=MachinePhase.running,
@@ -1203,7 +1244,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 preset_id="p-img",
                 preset_name="生图与 4K 放大",
                 index=1,
-                account="acct1@example.test",
+                account=ACCOUNT_1,
                 gpu="G4",
                 session_name="cm-p-img-m2-img002",
                 phase=MachinePhase.ended,
@@ -1309,7 +1350,7 @@ def _ended_old_plan_machine() -> MachineView:
         preset_id=None,
         preset_name="旧计划 · G4",
         index=0,
-        account="acct2@example.test",
+        account=ACCOUNT_2,
         gpu="G4",
         session_name="cm-p-vid-old-m1-old001",
         phase=MachinePhase.ended,
@@ -1381,6 +1422,8 @@ def _fixture_sets(project_root: Path) -> list[tuple[str, dict[str, str]]]:
         ("states", {name: render_fixture(state) for name, state in build_all_fixtures().items()}),
         ("catalog", {name: _render_payload(p) for name, p in api_fixtures.build_catalog_fixtures(project_root).items()}),
         ("generate", {name: _render_payload(p) for name, p in api_fixtures.build_generate_fixtures(project_root, _T0).items()}),
+        ("takeover", {name: _render_payload(p) for name, p in api_fixtures.build_takeover_fixtures(
+            project_root, _T0, balance=_sample_accounts()[0].balance).items()}),
     ]
 
 

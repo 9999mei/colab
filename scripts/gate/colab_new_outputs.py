@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Record what `colab new` of the installed google-colab-cli prints for each way an assignment can end.
+"""Record what `colab new` of the installed google-colab-cli prints for each way an assignment can end, and what
+its `colab ssh --proxy-mode` bridge prints when the runtime refuses the connection because its SSH session is taken.
 
 The real CLI (`colab_cli.cli.main`, the code the `colab` command runs) is started in a child process with its HTTP
 layer replaced: requests' transport adapter answers the assignment GET/POST (and a token refresh) with a chosen
@@ -9,6 +10,10 @@ urllib3 would raise it. Nothing leaves the machine and no credential is used: go
 token, HOME and the sessions file are temporary. Each output is
 written as tests/fixtures/colab_new/<case>.txt (combined stdout + stderr, as the manager reads it), with the
 installation's own paths replaced by `<site-packages>` / `<python>`.
+
+The SSH cases (SSH_CASES) run `colab ssh --proxy-mode -s <name>`, as the manager's ProxyCommand does
+(manager/colab_cmd.py build_proxy_command), against a session record whose URL is a local socket that answers the
+WebSocket upgrade with HTTP 429 and a chosen body; HOME holds a stand-in public key.
 
 `colab new` is recorded as the manager runs it (manager/colab_cmd.py build_new_cmd: plain tracebacks through
 TYPER_STANDARD_TRACEBACK), except the `_rich` case, the boxed traceback the user saw before that. The `_prefix`
@@ -66,6 +71,13 @@ CASES: dict[str, tuple[str, str, str, bool, bool]] = {
     # same sentence for both (colab_cli/auth.py:323-346).
     "start_refresh_reset": ("200", "200", "reset", True, False),
     "start_refresh_refused": ("200", "200", "400", True, False),
+}
+
+# case -> the body of the runtime's HTTP 429 answer to the WebSocket upgrade: a plain one, and the server's
+# `already-active-session` error with its limit (colab_cli/commands/ssh.py _session_limit)
+SSH_CASES: dict[str, str] = {
+    "ssh_busy": "Too Many Requests",
+    "ssh_session_limit": json.dumps({"error": "already-active-session", "limit": 1}),
 }
 
 # Runs in the child: patch the transport, then run the CLI's own entry point.
@@ -148,6 +160,43 @@ main()
 """
 
 
+# Runs in the child for an SSH case: a local socket answers the upgrade with 429, then the CLI's own entry point.
+_SSH_CHILD = r"""
+import datetime, socket, sys, threading
+import google.auth, google.oauth2.credentials
+
+body, sessions_path = sys.argv[1].encode(), sys.argv[2]
+creds = google.oauth2.credentials.Credentials(token="recorded-token")
+google.auth.default = lambda *a, **k: (creds, "recorded")  # never needed: the session's token is still valid
+listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+listener.bind(("127.0.0.1", 0))
+listener.listen(8)
+
+def run():
+    while True:
+        conn, _ = listener.accept()
+        request = b""
+        while b"\r\n\r\n" not in request:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            request += chunk
+        conn.sendall(b"HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n"
+                     b"Connection: close\r\n\r\n%s" % (len(body), body))
+        conn.close()
+
+threading.Thread(target=run, daemon=True).start()
+from colab_cli import state
+state.StateStore(sessions_path).add(state.SessionState(
+    name="cm-recorded", token="recorded-proxy", url=f"http://127.0.0.1:{listener.getsockname()[1]}",
+    endpoint="gpu-a100-s-recorded", accelerator="A100", variant="GPU",
+    token_expires_at=datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=1)))
+sys.argv = ["colab", "--auth", "adc", "--config", sessions_path, "ssh", "--proxy-mode", "-s", "cm-recorded"]
+from colab_cli.cli import main
+main()
+"""
+
+
 # Where a boxed traceback wraps a long path onto the next box line: " │", a line break, "│ ".
 _BOX_WRAP = r"(?: *│\n│ ?)?"
 
@@ -189,8 +238,27 @@ def record(case: str, *, tmp_root: Path = PROJECT_ROOT / ".pp" / "tmp") -> str:
     return f"exit={proc.returncode}\n{_sanitize(proc.stdout)}"
 
 
+def record_ssh(case: str, *, tmp_root: Path = PROJECT_ROOT / ".pp" / "tmp") -> str:
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=tmp_root) as td:
+        ssh_dir = Path(td) / ".ssh"
+        ssh_dir.mkdir()
+        (ssh_dir / "id_ed25519.pub").write_text("ssh-ed25519 AAAArecorded recorded@example.test\n", encoding="utf-8")
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": td, "NO_COLOR": "1"}
+        proc = subprocess.run(
+            [sys.executable, "-c", _SSH_CHILD, SSH_CASES[case], str(Path(td) / "sessions.json")],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            timeout=120, check=False,
+        )
+    return f"exit={proc.returncode}\n{_sanitize(proc.stdout)}"
+
+
 def main() -> int:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    for case in SSH_CASES:
+        text = record_ssh(case)
+        (OUT_DIR / f"{case}.txt").write_text(text, encoding="utf-8")
+        print(f"wrote tests/fixtures/colab_new/{case}.txt ({text.splitlines()[0]})")
     for case in CASES:
         text = record(case)
         (OUT_DIR / f"{case}.txt").write_text(text, encoding="utf-8")

@@ -20,15 +20,19 @@ from urllib.parse import quote
 
 from comfy_assets.custom_nodes.colab_routers import NODE_CLASS_MAPPINGS
 from manager import __main__ as cli_main
+from manager import colab_lib
 from manager.accounts import AccountManager
 from manager.allocation import AllocationResult
 from manager.app import ManagerApp
 from manager.catalog import CatalogStore
-from manager.colab_lib import CcuSnapshot, ServerAssignment
+from manager.colab_lib import AuthExpiredError, CcuSnapshot, ServerAssignment
 from manager.config import Config
 from manager.contract import (
     AuthStatus,
+    DeployResponse,
     ErrorResponse,
+    FitView,
+    InspectionView,
     InstanceState,
     LlmTestResult,
     MachinePhase,
@@ -51,8 +55,9 @@ from manager.ssh_link import SshLink
 from manager.store import JsonStore
 from manager.vm import VmStatus
 from tests.fixtures.catalog import write_catalog_copy
-from tests.fixtures.fakes import FakeRunner, start_unix_http_server
+from tests.fixtures.fakes import CommandResult, FakeRunner, fresh_vm_answer, start_unix_http_server
 from tests.fixtures.lan import WS_HEADERS, RawClient, private_ip
+from tests.fixtures.web_machine import probe_inspection_output
 
 # The LAN address the app is told it has (a private one, so the page's LAN URL is offered); the LAN flow tests
 # connect through this machine's real private address instead.
@@ -380,7 +385,7 @@ class TestManagerServer(unittest.TestCase):
             srv.start()
             try:
                 p = srv.bound_port
-                self.assertEqual(len(ROUTES), 35)
+                self.assertEqual(len(ROUTES), 38)
 
                 # Static index.html + ping
                 st_idx, html = self._req(p, "GET", "/")
@@ -454,7 +459,6 @@ class TestManagerServer(unittest.TestCase):
                 app.deploy.apply_allocation_result(
                     mid, AllocationResult(ok=True, assignment=assigned_log, assignments_after=(assigned_log,))
                 )
-                from tests.fixtures.fakes import CommandResult
                 app.ssh._runner._handler = lambda call: CommandResult(
                     returncode=0,
                     stdout=json.dumps(
@@ -821,6 +825,181 @@ class TestManagerServer(unittest.TestCase):
             finally:
                 srv.stop()
 
+    # ---- taking over a machine started from the Colab web page ----
+
+    WEB_A100 = _mk_assign("m-s-web-a100", "A100")
+    WEB_CPU = _mk_assign("m-s-web-cpu", "NONE")
+    def _web_vm(self, call: Any) -> CommandResult:
+        """The web-started machine as the manager's SSH commands see it: the inspection, then a fresh VM."""
+        if "/proc/meminfo" in call.argv[-1]:
+            return CommandResult(stdout=probe_inspection_output())
+        return fresh_vm_answer(call)
+
+    def _takeover_app(self, td: str, **kw: Any) -> tuple[ManagerApp, ManagerServer, FakeRunner]:
+        listed = [self.WEB_A100, self.WEB_CPU]
+        app, srv, runner = _build_app(
+            Path(td), list_fn=kw.pop("list_fn", lambda _c: list(listed)), runner=FakeRunner(handler=self._web_vm), **kw
+        )
+        _seed_account(app, "a1@example.test", assignments=list(listed))
+        return app, srv, runner
+
+    def _error(self, raw: bytes) -> tuple[str, str]:
+        err = ErrorResponse.model_validate_json(raw).error
+        return err.code, err.message
+
+    def test_a_web_machine_is_offered_inspected_checked_and_taken_over(self) -> None:
+        ref = {"account": "a1@example.test", "endpoint": "m-s-web-a100"}
+        order = {**ref, "name": "网页 A100", "idle_minutes": 30, "models": ["qwen3.8-27b-uc-1m"]}
+        with tempfile.TemporaryDirectory() as td:
+            app, srv, _ = self._takeover_app(td)
+            srv.start()
+            try:
+                p = srv.bound_port
+                state = StateView.model_validate_json(self._req(p, "GET", "/api/state")[1])
+                self.assertEqual(
+                    [(u.endpoint, u.takeover.model_dump()) for u in state.unmanaged],
+                    [("m-s-web-a100", {"allowed": True, "reason": None}),
+                     ("m-s-web-cpu", {"allowed": False, "reason": "不是 NVIDIA GPU 机器，不能接管"})],
+                )
+                [todo] = [t for t in state.todo if t.kind == TodoKind.unmanaged]
+                self.assertEqual(todo.message, "a***@example.test 有 2 台未受管理机器（A100、NONE），仍在计费；"
+                                               "管理器不会自动释放它们（余额低于阈值时也不会），请接管或释放")
+
+                st, raw = self._req(p, "POST", "/api/unmanaged/takeover/check", body=order)
+                self.assertEqual((st, self._error(raw)[0]), (409, "inspection_required"))
+
+                st, raw = self._req(p, "POST", "/api/unmanaged/inspect", body=ref)
+                self.assertEqual(st, 200)
+                view = InspectionView.model_validate_json(raw)
+                self.assertEqual(
+                    view.model_dump(exclude={"inspected_at", "expires_at"}),
+                    {"account": "a1@example.test", "endpoint": "m-s-web-a100", "accelerator": "A100",
+                     "gpu_name": "NVIDIA A100-SXM4-80GB", "gpu_count": 1, "vram_total_gib": 80.0, "vram_used_gib": 0.0,
+                     "ram_total_gib": 167.0, "disk_total_gib": 235.62, "disk_free_gib": 230.04,
+                     "agent_deployment_id": None, "leftovers": [], "refusal": None},
+                )
+                self.assertEqual(view.expires_at - view.inspected_at, 600.0)
+
+                st, raw = self._req(p, "POST", "/api/unmanaged/takeover/check", body=order)
+                self.assertEqual(st, 200)
+                fit = FitView.model_validate_json(raw)
+                self.assertTrue(fit.ok, fit.reasons)  # 65 GB on the measured 80 (the catalog's A100 has 40)
+
+                st, raw = self._req(p, "POST", "/api/unmanaged/takeover", body=order)
+                self.assertEqual(st, 200)
+                taken = DeployResponse.model_validate_json(raw)
+                self.assertEqual(taken.preset_id, None)
+                [mid] = taken.machine_ids
+
+                state = StateView.model_validate_json(self._req(p, "GET", "/api/state")[1])
+                [machine] = state.machines
+                self.assertEqual((machine.id, machine.phase, machine.preset_id), (mid, MachinePhase.deploying, None))
+                self.assertEqual((machine.takeover.gpu_name, machine.takeover.vram_gib), ("NVIDIA A100-SXM4-80GB", 80.0))
+                self.assertEqual([u.endpoint for u in state.unmanaged], ["m-s-web-cpu"])
+
+                st, raw = self._req(p, "POST", "/api/unmanaged/takeover", body=order)
+                self.assertEqual((st, self._error(raw)[0]), (409, "not_unmanaged"))
+            finally:
+                srv.stop()
+
+    def test_takeover_refusals(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            expired = [False]
+
+            def list_fn(_c: Path) -> list[ServerAssignment]:
+                if expired[0]:
+                    raise AuthExpiredError("刷新 Google 凭据失败：invalid_grant")
+                return [self.WEB_A100, self.WEB_CPU]
+
+            app, srv, _ = self._takeover_app(td, list_fn=list_fn)
+            srv.start()
+            try:
+                p = srv.bound_port
+                cases = [
+                    ({"account": "ghost@example.test", "endpoint": "m-s-web-a100"}, 404, "not_found"),
+                    ({"account": "a1@example.test", "endpoint": "m-s-web-cpu"}, 409, "not_offered"),
+                    ({"account": "a1@example.test", "endpoint": "m-s-gone"}, 409, "not_unmanaged"),
+                ]
+                for body, status, code in cases:
+                    with self.subTest(code=code):
+                        st, raw = self._req(p, "POST", "/api/unmanaged/inspect", body=body)
+                        self.assertEqual((st, self._error(raw)[0]), (status, code))
+                expired[0] = True
+                st, raw = self._req(p, "POST", "/api/unmanaged/inspect",
+                                    body={"account": "a1@example.test", "endpoint": "m-s-web-a100"})
+                self.assertEqual((st, self._error(raw)[0]), (409, "reauth_required"))
+                self.assertEqual(app.accounts.get_facts("a1@example.test").auth, AuthStatus.reauth_required)
+            finally:
+                srv.stop()
+
+    def test_a_machine_being_released_is_refused_to_a_take_over_and_a_second_release(self) -> None:
+        ref = {"account": "a1@example.test", "endpoint": "m-s-web-a100"}
+        order = {**ref, "name": "网页 A100", "idle_minutes": 30, "models": ["qwen3-8b-fp8"]}
+        inside, release = threading.Event(), threading.Event()
+
+        def unassign(_c: Path, _ep: str) -> None:
+            inside.set()
+            self.assertTrue(release.wait(timeout=10))
+
+        with tempfile.TemporaryDirectory() as td:
+            app, srv, _ = self._takeover_app(td, unassign_fn=unassign)
+            srv.start()
+            try:
+                p = srv.bound_port
+                answers: list[int] = []
+                releasing = threading.Thread(
+                    target=lambda: answers.append(self._req(p, "POST", "/api/unmanaged/release", body=ref)[0])
+                )
+                releasing.start()
+                self.assertTrue(inside.wait(timeout=10))
+                for path, body in (("/api/unmanaged/takeover", order), ("/api/unmanaged/inspect", ref),
+                                   ("/api/unmanaged/release", ref)):
+                    with self.subTest(path=path):
+                        st, raw = self._req(p, "POST", path, body=body)
+                        self.assertEqual((st, self._error(raw)), (409, ("not_unmanaged", "这台机器正在释放：m-s-web-a100")))
+                release.set()
+                releasing.join(timeout=10)
+                self.assertEqual(len(answers), 1)  # the release itself went on to its own answer
+                self.assertFalse(app.deploy.is_being_released("a1@example.test", "m-s-web-a100"))
+            finally:
+                release.set()
+                srv.stop()
+
+    def test_startup_sweeps_what_an_interrupted_inspection_left(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, _srv, _ = self._takeover_app(td)
+            ssh_dir = app.config.ssh_dir
+            ssh_dir.mkdir(parents=True, exist_ok=True)
+            (ssh_dir / "insp-0badf00d.sock").write_bytes(b"")
+            sessions = app.config.account_sessions_path("a1@example.test")
+            colab_lib.adopt_session(sessions, "cm-insp-0badf00d", self.WEB_A100)
+            app.startup(start_gateway=False, start_monitor=False)
+            try:
+                self.assertEqual(list(ssh_dir.iterdir()), [])
+                self.assertIsNone(colab_lib.get_local_session(sessions, "cm-insp-0badf00d"))
+            finally:
+                app.shutdown()
+
+    def test_an_inspection_longer_than_the_socket_timeout_is_still_answered(self) -> None:
+        ref = {"account": "a1@example.test", "endpoint": "m-s-web-a100"}
+        with tempfile.TemporaryDirectory() as td:
+            app, srv, runner = self._takeover_app(td)
+
+            def slow_open(call: Any) -> CommandResult:
+                if "-M" in call.argv:
+                    time.sleep(1.0)  # the master's 37 s, scaled to the shortened timeout below
+                return self._web_vm(call)
+
+            runner._handler = slow_open
+            srv._handler_cls.timeout = 0.3
+            srv.start()
+            try:
+                st, raw = self._req(srv.bound_port, "POST", "/api/unmanaged/inspect", body=ref)
+                self.assertEqual(st, 200)
+                self.assertIsNone(InspectionView.model_validate_json(raw).refusal)
+            finally:
+                srv.stop()
+
     def test_gateway_test_not_running_409_and_midstream_drop_502_nb4(self) -> None:
         drop_midstream = [True]
 
@@ -1100,7 +1279,7 @@ class TestManagerServer(unittest.TestCase):
     def test_update_idle_and_catalog_reload_error_todo(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
-            runner = FakeRunner()
+            runner = FakeRunner(handler=fresh_vm_answer)  # the guarded idle write is done
             app, srv, _ = _build_app(base, runner=runner)
             _seed_account(app, "a1@example.test")
             from manager.contract import PresetDraft

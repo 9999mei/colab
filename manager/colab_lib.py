@@ -282,6 +282,20 @@ def get_local_session(sessions_path: Path, session_name: str) -> ServerAssignmen
     )
 
 
+def remove_local_sessions(sessions_path: Path, *, prefix: str) -> list[str]:
+    """Delete every session record whose name starts with `prefix` from an account's sessions.json; the names
+    removed. A blank prefix is refused (it would remove every record)."""
+    if not prefix.strip():
+        raise ValueError("remove_local_sessions needs a non-blank prefix")
+    if not sessions_path.is_file():
+        return []
+    store = cc_state.StateStore(str(sessions_path))
+    names = sorted(name for name in store.list() if name.startswith(prefix))
+    for name in names:
+        store.remove(name)
+    return names
+
+
 def remove_local_session(sessions_path: Path, session_name: str) -> None:
     """Delete a session record from an account's sessions.json."""
     if not sessions_path.is_file():

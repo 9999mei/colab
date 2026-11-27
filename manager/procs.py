@@ -1,7 +1,8 @@
 """Process identity before signaling, and listening-port holder lookup (Linux and macOS).
 
 One implementation per capability, using tools both systems ship: `ps -ww -o stat= -o command= -p <pid>`
-for a process's state and command line and `lsof -nP -iTCP:<port> -sTCP:LISTEN -Fpc` for a port's holder.
+for a process's state and command line, `ps -ww -A -o pid= -o stat= -o command=` for the processes that carry
+given tokens, and `lsof -nP -iTCP:<port> -sTCP:LISTEN -Fpc` for a port's holder.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,6 +57,12 @@ def read_cmdline(pid: int, *, run_fn: RunFn = subprocess.run) -> list[str] | Non
     return tokens[1:]
 
 
+def _require_tokens(required_tokens: Sequence[str]) -> None:
+    """An empty token list, or a blank token, would match every process; refuse it."""
+    if isinstance(required_tokens, str) or not required_tokens or any(not str(tok).strip() for tok in required_tokens):
+        raise ValueError(f"process identity needs non-blank tokens, got {required_tokens!r}")
+
+
 def is_matching_process(
     pid: int,
     required_tokens: Sequence[str],
@@ -62,6 +70,7 @@ def is_matching_process(
     run_fn: RunFn = subprocess.run,
 ) -> bool:
     """Return True iff pid exists and its command line contains every required token."""
+    _require_tokens(required_tokens)
     cmdline = read_cmdline(pid, run_fn=run_fn)
     if not cmdline:
         return False
@@ -90,6 +99,67 @@ def terminate_verified(
     except ProcessLookupError:
         return False
     return True
+
+
+def find_pids(required_tokens: Sequence[str], *, run_fn: RunFn = subprocess.run) -> list[int]:
+    """Pids of the live processes whose command line contains every required token (zombies excluded).
+
+    Failing to run `ps` raises, for the reason read_cmdline gives."""
+    _require_tokens(required_tokens)
+    try:
+        proc = run_fn(
+            ["ps", "-ww", "-A", "-o", "pid=", "-o", "stat=", "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"无法运行 ps 列出进程：{exc}") from exc
+    if getattr(proc, "returncode", 1) != 0:
+        raise RuntimeError(f"ps 列出进程失败（退出码 {proc.returncode}）：{(proc.stderr or '').strip()}")
+    pids: list[int] = []
+    for line in (getattr(proc, "stdout", "") or "").splitlines():
+        fields = line.split(None, 2)
+        if len(fields) < 3 or fields[1].startswith("Z"):
+            continue
+        if all(tok in fields[2] for tok in required_tokens):
+            pids.append(int(fields[0]))
+    return pids
+
+
+@dataclass(frozen=True)
+class EndResult:
+    found: tuple[int, ...]  # the processes carrying the tokens when first looked for
+    remaining: tuple[int, ...]  # those still there after SIGTERM, SIGKILL, and a wait after each
+
+
+def end_matching(
+    required_tokens: Sequence[str],
+    *,
+    wait_s: float = 5.0,
+    poll_s: float = 0.2,
+    run_fn: RunFn = subprocess.run,
+    kill_fn: Callable[[int, int], None] = os.kill,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> EndResult:
+    """End every process whose command line carries all `required_tokens`: SIGTERM, wait up to `wait_s` for
+    them to be gone, then SIGKILL and wait again. Each signal is sent through terminate_verified, so a pid
+    reused meanwhile by another process is left alone. `found` empty means nothing had to be ended."""
+    found = tuple(find_pids(required_tokens, run_fn=run_fn))
+    left = list(found)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if not left:
+            break
+        for pid in left:
+            terminate_verified(pid, required_tokens, sig=sig, run_fn=run_fn, kill_fn=kill_fn)
+        deadline = clock_fn() + wait_s
+        left = find_pids(required_tokens, run_fn=run_fn)
+        while left and clock_fn() < deadline:
+            sleep_fn(poll_s)
+            left = find_pids(required_tokens, run_fn=run_fn)
+    return EndResult(found=found, remaining=tuple(left))
 
 
 def parse_lsof_port_holder(

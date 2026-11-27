@@ -17,7 +17,7 @@ from typing import Any
 
 from manager import allocation
 from manager.accounts import AccountManager
-from manager.catalog import CatalogStore
+from manager.catalog import CatalogStore, GpuSpec
 from manager.colab_lib import AuthExpiredError, CcuSnapshot, CredentialsUnreachableError, ServerAssignment
 from manager.contract import (
     AllocationWaitReason,
@@ -33,7 +33,8 @@ from manager.contract import (
     PresetMachineDraft,
     RouteState,
 )
-from manager.deploy import DeployManager, HEARTBEAT_STALE_S, PersistedRecordError
+from manager.deploy import DeployManager, HEARTBEAT_STALE_S, PersistedRecordError, Taken
+from manager.deploy_models import MachineRecord, TakeoverFacts
 from manager.generate import NO_ENTRY_WORKFLOW, GenerateService
 from manager.routes import not_ready_text
 from manager.monitor import Monitor
@@ -44,7 +45,8 @@ from manager.store import JsonStore
 from manager.vm import VmStatus
 from tests.fixtures.catalog import write_catalog_copy
 from tests.fixtures.colab_new_outputs import recorded_new
-from tests.fixtures.fakes import CommandResult, FakeClock, FakeRunner, make_test_config
+from tests.fixtures.colab_new_outputs import recorded_new
+from tests.fixtures.fakes import CommandResult, FakeClock, FakeRunner, fresh_vm_answer, make_test_config
 
 
 class _FakePopen:
@@ -154,7 +156,7 @@ class _Env:
         self.oauth = OAuthManager(clock_fn=self.clock.monotonic)
         self.accounts = AccountManager(self.cfg, self.store, self.oauth, clock_fn=self.clock.now)
         self.presets = PresetManager(self.store)
-        self.ssh_runner = ssh_runner or FakeRunner(handler=lambda call: self.agent_status(call) or CommandResult())
+        self.ssh_runner = ssh_runner or FakeRunner(handler=lambda call: self.agent_status(call) or fresh_vm_answer(call))
         self.ssh = SshLink(self.ssh_runner)
         self.adopted: list[tuple[str, str]] = []
         self.notified: list[tuple[str, str]] = []
@@ -1288,6 +1290,26 @@ class TestDeploy(unittest.TestCase):
     def _machine_log(env: "_Env", machine_id: str) -> list[str]:
         return [line.text for line in env.deploy.logbook(machine_id).read(after=0).lines]
 
+    def test_idle_minutes_are_refused_until_this_deployments_plan_is_on_the_vm(self) -> None:
+        answers = iter(['{"written": false, "plan_deployment_id": null}', '{"written": true}'])
+        runner = FakeRunner(handler=lambda call: CommandResult(stdout=next(answers))
+                            if "idle-minutes" in call.argv[-1] else CommandResult())
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td), ssh_runner=runner)
+            [(mid, _session)] = self._g4_machines(env, 1)
+            env.deploy.apply_allocation_result(
+                mid, allocation.AllocationResult(ok=True, assignment=ServerAssignment("m-s-idle", "G4", "GPU", "STANDARD", "t", "u"))
+            )
+            with self.assertRaises(ApiError) as caught:
+                env.deploy.update_idle(mid, 0)
+            self.assertEqual(caught.exception.code, ErrorCode.not_running)
+            self.assertIn("代理尚未上传，稍后再改", str(caught.exception))
+            self.assertEqual(env.deploy.get_record(mid).idle_minutes, 30)  # unchanged
+            env.deploy.update_idle(mid, 0)
+            self.assertEqual(env.deploy.get_record(mid).idle_minutes, 0)
+            sent = [c.argv[-1] for c in runner.calls if "idle-minutes" in c.argv[-1]]
+            self.assertTrue(all(env.deploy.get_record(mid).deployment_id in cmd for cmd in sent))
+
     def test_an_endpoint_another_record_holds_is_never_given_to_a_second_record(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             acct = _OneAccount()
@@ -1299,6 +1321,67 @@ class TestDeploy(unittest.TestCase):
                 env.deploy.apply_allocation_result(m2, allocation.AllocationResult(ok=True, assignment=taken))
             rec2 = env.deploy.get_record(m2)
             self.assertEqual((rec2.phase, rec2.endpoint), (MachinePhase.allocating, None))  # untouched
+
+    def test_only_a_machine_a_waiting_allocation_could_adopt_is_hidden(self) -> None:
+        """The one rule its look uses (allocation.adoptable): not in its snapshot, held by no record, the
+        accelerator it asked for. Hidden machines are those; everything else is listed."""
+        account = "a1@example.test"
+        same = ServerAssignment("m-s-g4", "G4", "GPU", "STANDARD", "t", "u")
+        other_gpu = ServerAssignment("m-s-t4", "T4", "GPU", "STANDARD", "t", "u")
+        being_released = ServerAssignment("m-s-releasing", "G4", "GPU", "STANDARD", "t", "u")
+
+        with tempfile.TemporaryDirectory() as td:
+            acct = _OneAccount()
+            env = _Env(Path(td), list_fn=acct.list_fn, popen_fn=acct.popen)
+            [(mid, session)] = self._g4_machines(env, 1)
+            acct.outcomes = {session: [("post_503", None)]}
+
+            def listed() -> list[str]:
+                return [a.endpoint for a in env.accounts.unmanaged_assignments(
+                    account, managed_endpoints=set(), hidden=env.deploy.adoptable_by_waiting_allocation)]
+
+            env.accounts.record_facts(account, assignments=[same, other_gpu])
+            self.assertEqual(listed(), ["m-s-g4", "m-s-t4"])  # no snapshot yet: it can adopt nothing there
+            seen: list[list[str]] = []
+
+            def during_the_wait(_stop: threading.Event, _s: float) -> None:
+                # Both appeared after the snapshot (taken on an empty account).
+                env.accounts.record_facts(account, assignments=[same, other_gpu, being_released])
+                with env.deploy.unmanaged_release(account, being_released.endpoint, being_released):
+                    seen.append(listed())  # a machine being released is held: not adoptable, so listed
+                seen.append(listed())
+                env.deploy.stop_machine(mid, reason="user_stop")
+
+            env.on_wait = during_the_wait
+            env.deploy.run_machine_worker(mid)
+            self.assertEqual(seen, [["m-s-t4", "m-s-releasing"], ["m-s-t4"]])
+            self.assertFalse(env.deploy.adoptable_by_waiting_allocation(account, same))  # the allocation has ended
+
+    def test_a_machine_being_released_is_refused_to_claims_and_to_a_second_release(self) -> None:
+        account = "a1@example.test"
+        releasing = ServerAssignment("m-s-releasing", "G4", "GPU", "STANDARD", "t", "u")
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td))
+            [(mid, _session)] = self._g4_machines(env, 1)
+            with env.deploy.unmanaged_release(account, releasing.endpoint, releasing) as facts:
+                self.assertEqual(facts, (False, True))  # not managed, not hidden; in the unmanaged list
+                self.assertTrue(env.deploy.is_being_released(account, releasing.endpoint))
+                with self.assertRaisesRegex(ApiError, "这台机器正在释放"):
+                    with env.deploy.unmanaged_release(account, releasing.endpoint, releasing):
+                        pass
+                with self.assertRaisesRegex(RuntimeError, "已属于记录 正在释放"):
+                    env.deploy.apply_allocation_result(mid, allocation.AllocationResult(ok=True, assignment=releasing))
+            self.assertFalse(env.deploy.is_being_released(account, releasing.endpoint))
+
+    def test_the_release_mark_is_cleared_when_the_release_raises(self) -> None:
+        account = "a1@example.test"
+        releasing = ServerAssignment("m-s-releasing", "G4", "GPU", "STANDARD", "t", "u")
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td))
+            with self.assertRaisesRegex(OSError, "boom"):
+                with env.deploy.unmanaged_release(account, releasing.endpoint, releasing):
+                    raise OSError("boom")
+            self.assertFalse(env.deploy.is_being_released(account, releasing.endpoint))
 
     def test_restart_allocating_waits_for_live_pid_and_hides_alloc_window_from_unmanaged(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1314,15 +1397,10 @@ class TestDeploy(unittest.TestCase):
                 )
             )
             mid = env.deploy.start_preset(pid)[0]
-            # While machine is allocating with before=[], new endpoint m-new is hidden from unmanaged!
+            # An allocating record with no snapshot yet has made no attempt and can adopt nothing already on
+            # the account, so nothing is hidden for it.
             env.accounts.record_facts("a1@example.test", assignments=[a_new])
-            self.assertTrue(env.deploy.is_in_allocation_window("a1@example.test", "m-new"))
-            unmanaged = env.accounts.unmanaged_assignments(
-                "a1@example.test",
-                managed_endpoints=set(),
-                in_alloc_window=env.deploy.is_in_allocation_window,
-            )
-            self.assertEqual(unmanaged, [])
+            self.assertFalse(env.deploy.adoptable_by_waiting_allocation("a1@example.test", a_new))
 
             # wait_restarted_allocation waits while PID matches cmdline, then adopts single new machine.
             checks = iter([True, True, False])
@@ -2246,7 +2324,7 @@ class TestDeploy(unittest.TestCase):
                     finally:
                         with guard:
                             active_open_master -= 1
-                return env.agent_status(call) or CommandResult(returncode=0)
+                return env.agent_status(call) or fresh_vm_answer(call)
 
             env = _Env(
                 Path(td),
@@ -2736,10 +2814,10 @@ class TestDeploy(unittest.TestCase):
 
                 def ssh(call: Any) -> CommandResult:
                     if shows_on is not None and len(launches) >= shows_on:
-                        return env.agent_status(call) or CommandResult()
+                        return env.agent_status(call) or fresh_vm_answer(call)
                     if "cat /content/colab-agent/status.json" in call.argv[-1]:
                         return CommandResult(returncode=1, stderr="cat: /content/colab-agent/status.json: No such file or directory")
-                    return CommandResult()
+                    return fresh_vm_answer(call)
 
                 env = _Env(
                     Path(td),
@@ -2792,8 +2870,8 @@ class TestDeploy(unittest.TestCase):
                     probes.append(len(masters))
                     if len(masters) < 2:  # the bootstrap's master dropped right after the launch
                         return CommandResult(returncode=255, stderr="Control socket connect: No such file or directory")
-                    return env.agent_status(call) or CommandResult()
-                return CommandResult()
+                    return env.agent_status(call) or fresh_vm_answer(call)
+                return fresh_vm_answer(call)
 
             env = _Env(Path(td), ssh_runner=FakeRunner(handler=ssh))
             env.add_ready_account("a1@example.test")
@@ -2893,7 +2971,7 @@ class TestDeploy(unittest.TestCase):
             def _handler(call):
                 if isinstance(call.input_data, bytes):
                     uploaded_tars.append(call.input_data)
-                return env.agent_status(call) or CommandResult()
+                return env.agent_status(call) or fresh_vm_answer(call)
 
             env = _Env(base, ssh_runner=FakeRunner(handler=_handler))
             env.add_ready_account("a1@example.test", balance=100.0)
@@ -2922,6 +3000,231 @@ class TestDeploy(unittest.TestCase):
             self.assertIn("comfy_assets/custom_nodes/colab_routers/__init__.py", names)
             self.assertIn("comfy_assets/custom_nodes/colab_routers/h3.py", names)
             self.assertIn("comfy_assets/workflows/h3_auto_api.json", names)
+
+
+
+class TestTakeOver(unittest.TestCase):
+    """deploy.take_over (the locked step a take-over's claim runs) and what every bootstrap now does first: write a
+    taken machine's session record, retry a busy SSH session slot, and clear another deployment's leftovers."""
+
+    ACCOUNT = "a1@example.test"
+    A100 = ServerAssignment("m-s-web-a100", "A100", "GPU", "STANDARD", "tok", "https://p.example.test")
+    FIGURE = GpuSpec(id="A100", vram_gib=80.0, disk_gib=230.04, disk_estimated=False)
+    FACTS = TakeoverFacts(gpu_name="NVIDIA A100-SXM4-80GB", vram_total_gib=80.0, vram_used_gib=0.0,
+                          ram_total_gib=167.0, disk_total_gib=235.62, disk_free_gib=230.04, inspected_at=1_700_000_000.0)
+
+    def _env(self, td: str, **kw: Any) -> _Env:
+        env = _Env(Path(td), **kw)
+        env.add_ready_account(self.ACCOUNT, assignments=[self.A100])
+        return env
+
+    def _draft(self, models: tuple[str, ...] = ("qwen3.8-27b-uc-1m",), idle: int = 30) -> PresetDraft:
+        return PresetDraft(name="网页 A100", idle_minutes=idle,
+                           machines=[PresetMachineDraft(account=self.ACCOUNT, gpu="A100", models=list(models))])
+
+    def _take(self, env: _Env, **draft: Any) -> str:
+        return env.deploy.take_over(self._draft(**draft), Taken(self.A100, self.FIGURE, self.FACTS))
+
+    @staticmethod
+    def _verbs(env: _Env) -> list[str]:
+        """The SSH commands in order: open (the master), clear (the leftover step), upload, or other."""
+        out = []
+        for c in env.ssh_runner.calls:
+            cmd = c.argv[-1]
+            if "-M" in c.argv:
+                out.append("open")
+            elif "/content/colab-agent/plan.json" in cmd and "/proc/locks" in cmd:
+                out.append("clear")
+            elif isinstance(c.input_data, bytes):
+                out.append("upload")
+        return out
+
+    def test_a_take_over_starts_a_deploying_record_on_the_measured_figure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td)
+            mid = self._take(env)  # 65 GB: refused on the catalog's A100 (40), allowed on the measured 80
+            rec = env.deploy.get_record(mid)
+            self.assertTrue(mid.startswith("adhoc-m1-"))
+            self.assertEqual(
+                (rec.phase, rec.endpoint, rec.preset_id, rec.preset_name, rec.gpu, rec.takeover),
+                (MachinePhase.deploying, "m-s-web-a100", None, "网页 A100", "A100", self.FACTS),
+            )
+            self.assertEqual((rec.alloc_pid, rec.alloc_before_endpoints, rec.allocating), (None, None, None))
+            self.assertEqual(rec.plan["gpu"], {"id": "A100", "vram_gib": 80.0})
+            self.assertTrue(env.deploy.is_bootstrapping(mid))  # the monitor leaves it to its bootstrap
+            [view] = env.deploy.build_machine_views(lambda _r, _i: (None, None))
+            self.assertEqual(view.takeover.model_dump(), {"gpu_name": "NVIDIA A100-SXM4-80GB", "vram_gib": 80.0,
+                                                          "ram_gib": 167.0, "disk_free_gib": 230.04,
+                                                          "inspected_at": 1_700_000_000.0})
+            self.assertEqual(MachineRecord.from_dict(rec.to_dict()).takeover, self.FACTS)  # persisted
+
+            env.deploy._bootstrap_vm(mid, adopt=self.A100)
+            self.assertEqual(env.adopted, [(rec.session_name, "m-s-web-a100")])  # its session record, first
+            self.assertEqual(self._verbs(env)[:3], ["open", "clear", "upload"])
+            self.assertEqual(env.deploy.get_record(mid).phase, MachinePhase.deploying)
+            self.assertFalse(env.deploy.is_bootstrapping(mid))
+
+    def test_a_machine_that_is_no_longer_unmanaged_is_refused(self) -> None:
+        cases = {
+            "gone": lambda env: env.accounts.record_facts(self.ACCOUNT, assignments=[]),
+            "taken already": lambda env: self._take(env),
+            "held by an ended record": lambda env: self._ended_holder(env),
+        }
+        texts = {"gone": "不在未受管理机器列表中", "taken already": "不在未受管理机器列表中",
+                 "held by an ended record": "这台机器已属于机器记录 "}
+        for what, arrange in cases.items():
+            with self.subTest(what), tempfile.TemporaryDirectory() as td:
+                env = self._env(td)
+                arrange(env)
+                before = env.deploy.list_records()
+                with self.assertRaises(ApiError) as caught:
+                    self._take(env)
+                self.assertEqual(caught.exception.code, ErrorCode.not_unmanaged)
+                self.assertIn(texts[what], caught.exception.message)
+                self.assertEqual(len(env.deploy.list_records()), len(before))
+
+    def _ended_holder(self, env: _Env) -> None:
+        mid = self._take(env)
+        with env.deploy._lock:
+            m = env.deploy._machines[mid]
+            env.deploy._mark_terminal_locked(m, MachinePhase.ended, ended_reason="user_stop")
+
+    def test_a_take_over_is_refused_while_the_machine_is_being_released(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td)
+            with env.deploy.unmanaged_release(self.ACCOUNT, self.A100.endpoint, self.A100):
+                with self.assertRaises(ApiError) as caught:
+                    self._take(env)
+            self.assertEqual((caught.exception.code, caught.exception.message),
+                             (ErrorCode.not_unmanaged, "这台机器正在释放：m-s-web-a100"))
+            self.assertEqual(env.deploy.list_records(), [])
+
+    def test_a_machine_a_waiting_allocation_could_adopt_is_not_taken_over(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td)
+            env.accounts.record_facts(self.ACCOUNT, assignments=[], ccu=CcuSnapshot(100.0, 0.0, 0, ("A100",), ()))
+            pid = env.presets.create(PresetDraft(name="等 A100", idle_minutes=30, machines=[
+                PresetMachineDraft(account=self.ACCOUNT, gpu="A100", models=["qwen3-8b-fp8"])]))
+            [waiting] = env.deploy.start_preset(pid)
+            with env.deploy._lock:  # its snapshot taken on the empty account; the web machine came after
+                env.deploy._machines[waiting].alloc_before_endpoints = []
+                env.deploy._adopting.add(waiting)
+            env.accounts.record_facts(self.ACCOUNT, assignments=[self.A100])
+            with self.assertRaisesRegex(ApiError, "不在未受管理机器列表中"):
+                self._take(env)
+
+    def test_the_fit_still_refuses_on_the_measured_figure_and_the_account(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td)
+            with self.assertRaises(ApiError) as caught:  # two 27B models need more than 80 GB
+                self._take(env, models=("qwen3.8-27b-uc-1m", "qwen3.8-27b-official-1m"))
+            self.assertEqual(caught.exception.code, ErrorCode.deploy_refused)
+            self.assertIn("显存", caught.exception.message)
+            self.assertFalse(caught.exception.details["ok"])
+            env.accounts.record_facts(self.ACCOUNT, ccu=CcuSnapshot(5.0, 0.0, 1, ("G4",), ()))
+            with self.assertRaisesRegex(ApiError, "余额") as caught:
+                self._take(env)
+            self.assertEqual(env.deploy.list_records(), [])
+
+    def test_a_taken_over_machine_counts_once_in_the_overlap_flag(self) -> None:
+        other = ServerAssignment("m-s-other", "T4", "GPU", "STANDARD", "tok", "https://p.example.test")
+        for listed, overlap in (([self.A100], False), ([self.A100, other], True)):
+            with self.subTest(listed=len(listed)), tempfile.TemporaryDirectory() as td:
+                env = self._env(td)
+                env.accounts.record_facts(self.ACCOUNT, assignments=listed)
+                self.assertEqual(env.deploy.get_record(self._take(env)).includes_others, overlap)
+
+    def test_the_leftover_step_clears_another_deployment_and_a_foreign_agent_fails_the_bootstrap(self) -> None:
+        answers = {
+            "cleared": '{"result": "cleared", "removed": ["agent.log", "plan.json"]}',
+            "foreign_agent": '{"result": "foreign_agent", "pid": 812}',
+        }
+        for result, answer in answers.items():
+            with self.subTest(result), tempfile.TemporaryDirectory() as td:
+                def ssh(call: Any, answer: str = answer) -> CommandResult:
+                    cmd = call.argv[-1]
+                    if "/content/colab-agent/plan.json" in cmd and "/proc/locks" in cmd:
+                        return CommandResult(stdout=answer + "\n")
+                    return env.agent_status(call) or fresh_vm_answer(call)
+
+                env = self._env(td, ssh_runner=FakeRunner(handler=ssh))
+                mid = self._take(env)
+                env.deploy._bootstrap_vm(mid, adopt=self.A100)
+                rec = env.deploy.get_record(mid)
+                if result == "cleared":
+                    self.assertEqual(self._verbs(env)[:3], ["open", "clear", "upload"])
+                    self.assertIn("已清除 VM 上另一个部署留下的代理目录内容：['agent.log', 'plan.json']",
+                                  TestDeploy._machine_log(env, mid))
+                else:
+                    self.assertEqual(self._verbs(env), ["open", "clear"])  # nothing uploaded
+                    self.assertEqual(
+                        rec.failure["message"],
+                        "初始化 VM 失败：VM 上有另一个部署的代理正在运行（pid 812），未部署"
+                        "（本次部署的代理未启动，已通过停止流程释放机器）",
+                    )
+                    self.assertEqual(rec.phase, MachinePhase.ended)  # released: idle release is 30
+
+    def test_a_foreign_agent_with_idle_release_off_keeps_the_machine_and_says_what_was_found(self) -> None:
+        def ssh(call: Any) -> CommandResult:
+            cmd = call.argv[-1]
+            if "/content/colab-agent/plan.json" in cmd and "/proc/locks" in cmd:
+                return CommandResult(stdout='{"result": "foreign_agent", "pid": 812}\n')
+            return env.agent_status(call) or fresh_vm_answer(call)
+
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td, ssh_runner=FakeRunner(handler=ssh))
+            mid = self._take(env, idle=0)
+            env.deploy._bootstrap_vm(mid, adopt=self.A100)
+            rec = env.deploy.get_record(mid)
+            self.assertEqual((rec.phase, rec.failure["message"]), (
+                MachinePhase.failed,
+                "初始化 VM 失败：VM 上有另一个部署的代理正在运行（pid 812），未部署"
+                "（本次部署的代理未启动；空闲释放为 0，机器保留并持续计费，请手动停止）",
+            ))
+
+    def _busy_env(self, td: str, refusals: list[str]) -> _Env:
+        """A VM whose master opens only after `refusals` (stderr each) have been answered."""
+        left = list(refusals)
+
+        def ssh(call: Any) -> CommandResult:
+            if "-M" in call.argv and left:
+                return CommandResult(returncode=255, stderr=left.pop(0))
+            return env.agent_status(call) or fresh_vm_answer(call)
+
+        env = self._env(td, ssh_runner=FakeRunner(handler=ssh))
+        return env
+
+    def test_the_bootstrap_retries_a_busy_slot_within_its_bound(self) -> None:
+        busy = recorded_new("ssh_busy")[1] + "Connection closed by UNKNOWN port 65535\n"
+        with tempfile.TemporaryDirectory() as td:
+            env = self._busy_env(td, [busy, busy])
+            mid = self._take(env)
+            env.deploy._bootstrap_vm(mid, adopt=self.A100)
+            self.assertEqual(self._verbs(env)[:5], ["open", "open", "open", "clear", "upload"])
+            waits = [x for x in TestDeploy._machine_log(env, mid) if x.startswith("这台机器的 SSH 会话仍被占用，5 秒后重试")]
+            self.assertEqual(len(waits), 2)
+            self.assertEqual(env.deploy.get_record(mid).phase, MachinePhase.deploying)
+
+    def test_the_bootstrap_fails_after_the_bound(self) -> None:
+        limit = recorded_new("ssh_session_limit")[1]
+        with tempfile.TemporaryDirectory() as td:
+            env = self._busy_env(td, [limit] * 100)
+            mid = self._take(env)
+            started = env.clock.now()
+            env.deploy._bootstrap_vm(mid, adopt=self.A100)
+            rec = env.deploy.get_record(mid)
+            self.assertEqual(self._verbs(env), ["open"] * 13)  # at 0, 5, ..., 60 s
+            self.assertEqual(env.clock.now() - started, 60.0)
+            self.assertIn("[colab] SSH session limit reached (HTTP 429)", rec.failure["message"])
+            self.assertEqual(rec.phase, MachinePhase.ended)
+
+    def test_another_ssh_error_is_not_retried(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = self._busy_env(td, ["kex_exchange_identification: Connection closed by remote host\n"])
+            mid = self._take(env)
+            env.deploy._bootstrap_vm(mid, adopt=self.A100)
+            self.assertEqual(self._verbs(env), ["open"])
+            self.assertIn("kex_exchange_identification", env.deploy.get_record(mid).failure["message"])
 
 
 if __name__ == "__main__":

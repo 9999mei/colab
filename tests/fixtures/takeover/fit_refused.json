@@ -1,0 +1,36 @@
+{
+  "models": [
+    "qwen3.8-27b-uc-1m",
+    "qwen3.8-27b-official-1m"
+  ],
+  "status": 200,
+  "body": {
+    "ok": false,
+    "reasons": [
+      {
+        "code": "vram_over",
+        "message": "机器 1 显存需要 130 GB，A100 只有 80 GB"
+      }
+    ],
+    "machines": [
+      {
+        "ok": false,
+        "vram": {
+          "need": 130.0,
+          "have": 80.0
+        },
+        "disk": {
+          "need": 74.0,
+          "have": 230.04,
+          "estimated": false
+        },
+        "reasons": [
+          {
+            "code": "vram_over",
+            "message": "机器 1 显存需要 130 GB，A100 只有 80 GB"
+          }
+        ]
+      }
+    ]
+  }
+}

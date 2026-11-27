@@ -96,11 +96,13 @@ def build_real_app(
     offline: bool = False,
     account: Any = None,
     ssh_runner: CommandRunner | None = None,
+    popen_fn: Callable[..., Any] | None = None,
 ) -> tuple[ManagerApp, ManagerServer]:
     """offline: no Colab, for zero-unit tests: every Colab call fails (the monitor skips the account), or,
     with `account`, is answered by that stand-in (tests/fixtures/fakes.py FakeColabAccount); the start
     self-check and the keyring import find nothing. ssh_runner: what runs the manager's SSH commands
-    (SshLink's CommandRunner; a scripted one in zero-unit tests). The rest of the manager is real."""
+    (SshLink's CommandRunner; a scripted one in zero-unit tests). popen_fn: what starts the processes the
+    deployment starts (`colab exec`; a stand-in in zero-unit tests). The rest of the manager is real."""
     if offline:
         listing, unassign, ccu = (account.list_assignments, account.unassign, account.ccu_info) if account else (_offline_colab,) * 3
     colab = {"list_fn": listing, "unassign_fn": unassign} if offline else {}
@@ -122,6 +124,7 @@ def build_real_app(
         on_notify=lambda t, b: notifs.append((t, b)),
         spawn_workers=spawn_workers,
         **colab,
+        **({"popen_fn": popen_fn} if popen_fn is not None else {}),
     )
     key_store = GatewayKeyStore(cfg.gateway_key_path)
     gateway = GatewayServer(
@@ -161,6 +164,14 @@ def build_real_app(
     return app, srv
 
 
+def register_account(app: ManagerApp, account: str, assignments: list[ServerAssignment]) -> None:
+    """An account added to the manager, with the facts the monitor's first fetches give it: authorized, 100
+    units, G4 eligible, and `assignments` listed."""
+    app.accounts._store.update(lambda d: d.setdefault("accounts", {}).__setitem__(account, {"threshold": 0.0, "action": "remind"}))
+    app.accounts.record_facts(account, auth=AuthStatus.ok, assignments=list(assignments),
+                              ccu=CcuSnapshot(100.0, 0.0, len(assignments), frozenset({"G4"}), frozenset()))
+
+
 def persist_running_machine(
     app: ManagerApp, account: str, sockets: dict[str, Path], *, deployment_id: str | None = None, endpoint: str | None = None
 ) -> str:
@@ -171,8 +182,7 @@ def persist_running_machine(
     folders were laid out for a given id (the ComfyUI identity check and self-test cleanup look there).
     `endpoint` gives it the session a real machine has: the manager then reaches its VM over SSH (scripted in
     zero-unit tests) and the account must list it."""
-    app.accounts._store.update(lambda d: d.setdefault("accounts", {}).__setitem__(account, {"threshold": 0.0, "action": "remind"}))
-    app.accounts.record_facts(account, auth=AuthStatus.ok, assignments=[], ccu=CcuSnapshot(100.0, 0.0, 0, frozenset({"G4"}), frozenset()))
+    register_account(app, account, [])
     pid = app.presets.create(PresetDraft(name="零成本", idle_minutes=30, machines=[
         PresetMachineDraft(account=account, gpu="G4", models=list(sockets))]))
     mid = app.deploy.start_preset(pid)[0]

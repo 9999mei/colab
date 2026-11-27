@@ -413,11 +413,15 @@ class _FixtureServer:
         self.web_dir = web_dir
         self.fixtures = fixtures
         self.current_name = next(iter(fixtures))
-        self.api = FixtureApi(PROJECT_ROOT, lambda: self.fixtures[self.current_name])
+        self.api = FixtureApi(PROJECT_ROOT, lambda: self.fixtures[self.current_name], self._select)
         self.state_requests = 0
         self.log_requests = 0
         self._httpd: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+
+    def _select(self, name: str) -> None:
+        """The state the next /api/state answers with (a take-over's answer moves the page to the record it made)."""
+        self.current_name = name
 
     def start(self) -> int:
         from manager.server import STATIC_FILES  # after _ensure_venv_if_needed (needs pydantic)
@@ -1069,7 +1073,7 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path, chrome: _HeadlessChrome) -
                 if dur_after != dur_before:
                     raise AssertionError(f"[ended] NB-1 regression: duration ticked {dur_before} -> {dur_after}")
 
-        from scripts.gate import ui_shots_catalog, ui_shots_generate
+        from scripts.gate import ui_shots_catalog, ui_shots_generate, ui_shots_takeover
 
         def shot(name: str, width: int) -> None:
             _capture_shot(cdp, out_dir, f"{name}-{width}", width, records)
@@ -1077,6 +1081,7 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path, chrome: _HeadlessChrome) -
         widths = (DESKTOP_WIDTH, MOBILE_WIDTH)
         ui_shots_generate.run(cdp, srv, chrome, base, shot, widths)
         ui_shots_catalog.run(cdp, srv, base, shot, widths)
+        ui_shots_takeover.run(cdp, srv, base, shot, widths)
         for width in widths:
             _check_ended_failure(cdp, srv, base, shot, width)
     finally:
@@ -1111,7 +1116,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
     from manager.store import JsonStore
     from manager.vm import VmStatus
     from tests.fixtures.catalog import write_catalog_copy
-    from tests.fixtures.fakes import FakeRunner
+    from tests.fixtures.fakes import FakeRunner, fresh_vm_answer
 
     live_dir = work_dir / "live_srv"
     live_dir.mkdir(parents=True, exist_ok=True)
@@ -1134,7 +1139,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
     oauth = OAuthManager()
     accounts = AccountManager(cfg, store, oauth)
     presets = PresetManager(store)
-    ssh = SshLink(runner=FakeRunner())
+    ssh = SshLink(runner=FakeRunner(handler=fresh_vm_answer))
 
     managed_assign = ServerAssignment(
         endpoint="m-s-live-managed",

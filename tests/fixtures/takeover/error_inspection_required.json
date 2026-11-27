@@ -1,0 +1,10 @@
+{
+  "status": 409,
+  "body": {
+    "error": {
+      "code": "inspection_required",
+      "message": "检查结果已过期或不存在，请重新检查这台机器",
+      "details": null
+    }
+  }
+}

@@ -9,14 +9,15 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Callable, Sequence
-from dataclasses import replace
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
 from manager import agent_launch, allocation, colab_cmd, colab_lib, deploy_models, placement, procs, release, vm
 from manager.accounts import AccountManager
-from manager.catalog import CatalogStore
+from manager.catalog import CatalogStore, GpuSpec
 from manager.colab_lib import AuthExpiredError, CcuSnapshot, ServerAssignment
 from manager.config import Config
 from manager.contract import (
@@ -40,6 +41,7 @@ from manager.deploy_models import (
     IDENTITY_TIMEOUT_S,
     MachineInstanceRecord,
     MachineRecord,
+    TakeoverFacts,
     format_step_label,
     verify_comfyui_identity,
     verify_llm_identity,
@@ -70,12 +72,44 @@ from manager.store import JsonStore
 from manager.vm import VmProtocolError, VmStatus
 
 HEARTBEAT_STALE_S = 90.0
+# Why nothing on the VM will release a machine whose bootstrap failed (the failure texts, _fail_before_agent).
+NO_AGENT_ON_VM = "VM 上没有运行中的代理"
+OWN_AGENT_NOT_STARTED = "本次部署的代理未启动"  # another deployment's agent runs there: not "no agent"
+# The bootstrap's connection is retried while the CLI says the machine's one SSH session is taken
+# (colab_cmd.ssh_slot_busy): Colab may free a closed session's slot only seconds later (mapping §3.5a).
+SLOT_RETRY_INTERVAL_S = 5.0
+SLOT_WAIT_S = 60.0
 T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class Taken:
+    """An inspected unmanaged machine a take-over claims instead of allocating one."""
+
+    assignment: ServerAssignment
+    figure: GpuSpec  # takeover.gpu_figure: the measured card and free disk
+    facts: TakeoverFacts
 
 
 def unbuildable_plan_message(exc: Exception) -> str:
     """The failure of a deployment whose stored plan names bundled assets that no longer exist."""
     return f"该部署由旧版本发起，内置节点已变更，请重新部署（{exc}）"
+
+
+class ForeignAgentRunning(RuntimeError):
+    """The bootstrap's leftover step found another deployment's agent running on the VM: nothing is deployed."""
+
+    def __init__(self, pid: int) -> None:
+        super().__init__(f"VM 上有另一个部署的代理正在运行（pid {pid}），未部署")
+        self.pid = pid
+
+
+class EndpointHeld(RuntimeError):
+    """A claim refused: another machine record holds the endpoint, or it is being released as unmanaged."""
+
+    def __init__(self, endpoint: str, holder: str, claimant: str) -> None:
+        super().__init__(f"机器 {endpoint} 已属于记录 {holder}，不能再分给 {claimant}")
+        self.holder = holder
 
 
 class PersistedRecordError(RuntimeError):
@@ -133,7 +167,10 @@ class DeployManager:
         self._machines: dict[str, MachineRecord] = {}
         self._logbooks: dict[str, MachineLogBook] = {}
         self._cancel_events: dict[str, threading.Event] = {}
-        self._alloc_windows: dict[str, tuple[str, set[str]]] = {}  # machine_id -> (account, before_eps)
+        # Allocations that may still adopt a machine: their loop has saved its snapshot and not yet returned.
+        self._adopting: set[str] = set()
+        # Unmanaged machines being released (account, endpoint): nobody may claim or inspect one meanwhile.
+        self._releasing_unmanaged: set[tuple[str, str]] = set()
         # One allocation per account at a time inside "look, attempt, record" (allocation.AccountClaims).
         self._account_sections: dict[str, threading.Lock] = {}
         # Machines whose allocation worker is running: a stop only cancels it and leaves its reason here; the
@@ -164,16 +201,25 @@ class DeployManager:
             return self._account_sections.setdefault(account, threading.Lock())
 
     def _held_endpoints(self, *, other_than: str) -> set[str]:
-        """Endpoints held by the machine records (any phase) other than `other_than`: an allocation never takes
-        one of them, and may take back the one its own record claimed before a restart."""
+        """Endpoints no allocation may take: held by a machine record (any phase) other than `other_than`, or
+        being released as unmanaged. An allocation may take back the one its own record claimed before a
+        restart."""
         with self._lock:
-            return {m.endpoint for m in self._machines.values() if m.endpoint and m.id != other_than}
+            held = {m.endpoint for m in self._machines.values() if m.endpoint and m.id != other_than}
+            return held | {ep for _acct, ep in self._releasing_unmanaged}
+
+    def _holder_locked(self, endpoint: str, *, other_than: str | None) -> str | None:
+        """Who holds `endpoint`: a machine record's id, "正在释放" while it is released as unmanaged, or None."""
+        holder = next((o.id for o in self._machines.values() if o.endpoint == endpoint and o.id != other_than), None)
+        if holder is None and any(ep == endpoint for _acct, ep in self._releasing_unmanaged):
+            return "正在释放"
+        return holder
 
     def _claim_locked(self, m: MachineRecord, endpoint: str) -> None:
         """The one write of an allocated endpoint onto its record; no two records may hold one endpoint."""
-        holder = next((o.id for o in self._machines.values() if o.endpoint == endpoint and o.id != m.id), None)
+        holder = self._holder_locked(endpoint, other_than=m.id)
         if holder is not None:
-            raise RuntimeError(f"机器 {endpoint} 已属于记录 {holder}，不能再分给 {m.id}")
+            raise EndpointHeld(endpoint, holder, m.id)
         m.endpoint = endpoint
 
     def _allocation_claims(self, machine_id: str, account: str) -> allocation.AccountClaims:
@@ -331,24 +377,57 @@ class DeployManager:
                     out.setdefault(m.account, set()).add(m.endpoint)
         return out
 
-    def is_in_allocation_window(self, account: str, endpoint: str) -> bool:
+    def adoptable_by_waiting_allocation(self, account: str, assignment: ServerAssignment) -> bool:
+        """True while an allocation on `account` could still adopt this machine, by the one rule its look uses
+        (allocation.adoptable): not in its snapshot, held by no other record, the accelerator it asked for.
+        Such a machine is hidden from the unmanaged list; any other is shown."""
         norm = account.strip().lower()
         with self._lock:
-            for mid, (acct, before_eps) in self._alloc_windows.items():
-                if acct == norm and endpoint not in before_eps:
+            for mid in self._adopting:
+                m = self._machines.get(mid)
+                if m is None or m.account != norm or m.alloc_before_endpoints is None:
+                    continue
+                if allocation.adoptable(
+                    [assignment],
+                    before_endpoints=frozenset(m.alloc_before_endpoints),
+                    held_endpoints=self._held_endpoints(other_than=mid),
+                    accelerator=allocation.requested_accelerator(m.gpu),
+                ):
                     return True
-            for m in self._machines.values():
-                if m.account == norm and m.phase == MachinePhase.allocating:
-                    if endpoint not in set(m.alloc_before_endpoints or ()):
-                        return True
         return False
 
-    def is_managed_or_in_window(self, account: str, endpoint: str) -> bool:
+    def is_managed_or_hidden(self, account: str, assignment: ServerAssignment) -> bool:
         norm = account.strip().lower()
-        managed = self.managed_endpoints_by_account().get(norm, set())
-        if endpoint in managed:
+        if assignment.endpoint in self.managed_endpoints_by_account().get(norm, set()):
             return True
-        return self.is_in_allocation_window(norm, endpoint)
+        return self.adoptable_by_waiting_allocation(norm, assignment)
+
+    def is_being_released(self, account: str, endpoint: str) -> bool:
+        with self._lock:
+            return (account.strip().lower(), endpoint) in self._releasing_unmanaged
+
+    @contextmanager
+    def unmanaged_release(
+        self, account: str, endpoint: str, assignment: ServerAssignment | None
+    ) -> Iterator[tuple[bool, bool]]:
+        """Mark an unmanaged machine as being released for the whole release; yields the two facts the release
+        rule takes, decided together under the deploy lock: (managed or hidden, in the unmanaged list).
+        Claims, inspections, and a second release refuse a marked machine; the mark goes however it ends."""
+        norm = account.strip().lower()
+        with self._lock:
+            if (norm, endpoint) in self._releasing_unmanaged:
+                raise ApiError(ErrorCode.not_unmanaged, f"这台机器正在释放：{endpoint}")
+            if assignment is None:
+                facts = (False, False)
+            else:
+                managed_or_hidden = self.is_managed_or_hidden(norm, assignment)
+                facts = (managed_or_hidden, not managed_or_hidden)
+            self._releasing_unmanaged.add((norm, endpoint))
+        try:
+            yield facts
+        finally:
+            with self._lock:
+                self._releasing_unmanaged.discard((norm, endpoint))
 
     def is_bootstrapping(self, machine_id: str) -> bool:
         """True while a newly allocated machine is opening SSH master and starting its VM agent."""
@@ -423,7 +502,7 @@ class DeployManager:
         unmanaged = self._accounts.unmanaged_assignments(
             account,
             managed_endpoints=managed_eps,
-            in_alloc_window=self.is_in_allocation_window,
+            hidden=self.adoptable_by_waiting_allocation,
         )
         active = [
             m
@@ -475,13 +554,18 @@ class DeployManager:
         draft: PresetDraft,
         starting_indices: list[int],
         preset_op: str | None,
+        taken: Mapping[int, Taken] | None = None,
     ) -> tuple[list[str], str | None]:
-        """Validate fit, precompute overlaps outside JsonStore._lock, and atomically persist."""
+        """Validate fit, precompute overlaps outside JsonStore._lock, and atomically persist. A machine in
+        `taken` is judged and planned on its measured figure and recorded `deploying` with its endpoint (a
+        take-over); every other one is recorded `allocating`."""
+        taken = taken or {}
+        measured = {idx: t.figure for idx, t in taken.items()}
         catalog = self._catalog_store.last_good
         cat_err = self._catalog_store.error
         acct_facts = self._accounts.placement_facts(
             managed_endpoints_by_account=self.managed_endpoints_by_account(),
-            in_alloc_window=self.is_in_allocation_window,
+            hidden=self.adoptable_by_waiting_allocation,
         )
         fit_view = placement.fit(
             draft,
@@ -490,6 +574,7 @@ class DeployManager:
             accounts=acct_facts,
             active_machines=self.active_machine_infos(),
             starting_indices=starting_indices,
+            measured=measured,
         )
         if not fit_view.ok:
             raise ApiError(
@@ -511,10 +596,12 @@ class DeployManager:
                 for m in self._machines.values()
                 if m.account == acct and m.endpoint and m.phase not in TERMINAL_PHASES
             }
+            # A machine being taken over is counted once, among those added (mapping §3.11).
+            managed_eps |= {t.assignment.endpoint for idx, t in taken.items() if draft.machines[idx].account == acct}
             unmanaged = self._accounts.unmanaged_assignments(
                 acct,
                 managed_endpoints=managed_eps,
-                in_alloc_window=self.is_in_allocation_window,
+                hidden=self.adoptable_by_waiting_allocation,
             )
             existing_active = sum(
                 1
@@ -541,10 +628,12 @@ class DeployManager:
                 mid = f"{id_prefix}-m{idx + 1}-{dep_id[:4]}"
                 session_name = f"cm-{id_prefix}-m{idx + 1}-{dep_id[:8]}"
                 entries = placement.order_entries([catalog.models[e_id] for e_id in pm.models])
+                gpu_spec = placement.machine_gpu(catalog, pm, measured.get(idx))
+                assert gpu_spec is not None  # the fit refuses a machine without a figure (gpu_unknown)
                 plan = placement.instance_plan(
                     machine_id=mid,
                     deployment_id=dep_id,
-                    gpu=catalog.gpus[pm.gpu],
+                    gpu=gpu_spec,
                     entries=entries,
                     engines=catalog.engines,
                     idle_minutes=draft.idle_minutes,
@@ -581,6 +670,12 @@ class DeployManager:
                     includes_others=(pm.account in overlap_accounts),
                     plan=plan,
                 )
+                if idx in taken:
+                    rec = staged[mid]
+                    self._claim_locked(rec, taken[idx].assignment.endpoint)  # take_over checked; an invariant
+                    rec.phase = MachinePhase.deploying
+                    rec.started_at = self._clock()
+                    rec.takeover = taken[idx].facts
             return staged
 
         def _atomic_commit(doc: dict[str, Any]) -> tuple[str | None, dict[str, MachineRecord]]:
@@ -672,6 +767,41 @@ class DeployManager:
         self._spawn_worker_threads(started_ids)
         return started_ids, committed_pid
 
+    def take_over(self, draft: PresetDraft, taken: Taken) -> str:
+        """Claim an inspected unmanaged machine and start its deployment, in one step under the deploy lock: not
+        being released, still in the account's unmanaged list (so not hidden for a waiting allocation), held by
+        no record, and the fit on the measured figure (no account limit for it); then its record is written
+        `deploying` with the endpoint, marked bootstrapping, and its bootstrap starts (no allocation).
+        `draft` has the one machine, whose account is the listed machine's (manager/app.py builds it)."""
+        account = draft.machines[0].account
+        endpoint = taken.assignment.endpoint
+        with self._lock:
+            if (account, endpoint) in self._releasing_unmanaged:
+                raise ApiError(ErrorCode.not_unmanaged, f"这台机器正在释放：{endpoint}")
+            unmanaged = self._accounts.unmanaged_assignments(
+                account,
+                managed_endpoints=self.managed_endpoints_by_account().get(account, set()),
+                hidden=self.adoptable_by_waiting_allocation,
+            )
+            if not any(a.endpoint == endpoint for a in unmanaged):
+                raise ApiError(ErrorCode.not_unmanaged, f"这台机器不在未受管理机器列表中：{endpoint}")
+            holder = self._holder_locked(endpoint, other_than=None)
+            if holder is not None:
+                raise ApiError(ErrorCode.not_unmanaged, f"这台机器已属于机器记录 {holder}")
+            [machine_id], _ = self._launch_draft_locked(
+                preset_id=None, draft=draft, starting_indices=[0], preset_op=None, taken={0: taken}
+            )
+            self._bootstrapping.add(machine_id)  # before the monitor can look at it
+        if self._spawn_workers:
+            threading.Thread(
+                target=self._bootstrap_vm,
+                args=(machine_id,),
+                kwargs={"adopt": taken.assignment},
+                daemon=True,
+                name=f"deploy-{machine_id}",
+            ).start()
+        return machine_id
+
     def run_machine_worker(self, machine_id: str) -> None:
         """Execute allocation -> open_master -> upload_bundle -> start_exec for one machine."""
         rec = self.get_record(machine_id)
@@ -692,7 +822,7 @@ class DeployManager:
         def _on_snapshot(before_eps: frozenset[str]) -> None:
             # Saved before the first attempt, so a restart never has to guess what was there before.
             with self._lock:
-                self._alloc_windows[machine_id] = (rec.account, set(before_eps))
+                self._adopting.add(machine_id)
                 m = self._machines.get(machine_id)
                 if m is not None:
                     m.alloc_before_endpoints = sorted(before_eps)
@@ -779,7 +909,7 @@ class DeployManager:
         (the record ends alloc_failed). A stop during the worker only cancelled it (stop_machine), so the worker
         stays registered until that release is done and a stop meanwhile defers to it."""
         with self._lock:
-            self._alloc_windows.pop(machine_id, None)
+            self._adopting.discard(machine_id)
             stop_reason = self._stop_reasons.pop(machine_id, None)
             if res.ok and stop_reason is not None:  # stopped as the machine was taken: never kept
                 res = replace(res, ok=False, cancelled=True, error="用户取消申请；申请到的机器随即释放")
@@ -853,10 +983,15 @@ class DeployManager:
             self._republish_routes()
             return must_release
 
-    def _bootstrap_vm(self, machine_id: str) -> None:
+    def _bootstrap_vm(self, machine_id: str, *, adopt: ServerAssignment | None = None) -> None:
+        """Bootstrap the machine a record holds; `adopt` (a take-over) is written as the record's session first,
+        as an allocation's claim writes it."""
         with self._lock:
             self._bootstrapping.add(machine_id)
         try:
+            if adopt is not None:
+                rec = self.get_record(machine_id)
+                self._adopt_fn(self._config.account_sessions_path(rec.account), rec.session_name, adopt)
             self._bootstrap_steps(machine_id)
         except Exception as exc:  # noqa: BLE001 - a worker never ends without its record ending
             self._fail_before_agent(machine_id, self._converted(machine_id, "初始化 VM 失败", exc), deterministic=False)
@@ -886,10 +1021,11 @@ class DeployManager:
 
         def open_master() -> None:
             with connect_lock:
-                self._ssh.open_master(target, proof)
+                self._open_master_when_the_slot_is_free(machine_id, target, proof)
 
         try:
             open_master()
+            self._clear_other_deployment(rec, target)
             vm.upload_bundle(
                 self._ssh,
                 target,
@@ -902,10 +1038,49 @@ class DeployManager:
             launched = self._launch_agent(rec, target, open_master)
         except Exception as exc:  # noqa: BLE001
             self.append_log(machine_id, LogSource.local, "本机", f"初始化 VM 失败：{exc}")
-            self._fail_before_agent(machine_id, f"初始化 VM 失败：{exc}", deterministic=False)
+            situation = OWN_AGENT_NOT_STARTED if isinstance(exc, ForeignAgentRunning) else NO_AGENT_ON_VM
+            self._fail_before_agent(machine_id, f"初始化 VM 失败：{exc}", deterministic=False, situation=situation)
             return
         if launched.error is not None:
             self._fail_before_agent(machine_id, launched.error, deterministic=False)
+
+    def _open_master_when_the_slot_is_free(
+        self, machine_id: str, target: MachineSshTarget, proof: PrecheckProof
+    ) -> None:
+        """Open the bootstrap's connection. A refusal because the machine's one SSH session is taken (the CLI's
+        own lines only: colab_cmd.ssh_slot_busy) is tried again every SLOT_RETRY_INTERVAL_S until SLOT_WAIT_S
+        have passed since the first one; then, or on a stop, or on any other error, the error propagates."""
+        cancel_ev = self._cancel_events.setdefault(machine_id, threading.Event())
+        first_refused_at: float | None = None
+        while True:
+            try:
+                self._ssh.open_master(target, proof)
+                return
+            except SshCommandError as exc:
+                if not colab_cmd.ssh_slot_busy(exc.stderr):
+                    raise
+                now = self._clock()
+                first_refused_at = now if first_refused_at is None else first_refused_at
+                if now - first_refused_at >= SLOT_WAIT_S:
+                    raise
+                self.append_log(
+                    machine_id, LogSource.local, "本机",
+                    f"这台机器的 SSH 会话仍被占用，{int(SLOT_RETRY_INTERVAL_S)} 秒后重试：{exc.stderr.strip()}",
+                )
+                if self._wait_fn(cancel_ev, SLOT_RETRY_INTERVAL_S):
+                    raise
+
+    def _clear_other_deployment(self, rec: MachineRecord, target: MachineSshTarget) -> None:
+        """Before the upload: remove what a different deployment left in the VM's agent directory (vm.py);
+        another deployment's agent still running there fails the bootstrap."""
+        cleared = vm.clear_other_deployment(self._ssh, target, rec.deployment_id)
+        if cleared.result == "foreign_agent":
+            assert cleared.pid is not None
+            raise ForeignAgentRunning(cleared.pid)
+        if cleared.result == "cleared":
+            self.append_log(
+                rec.id, LogSource.local, "本机", f"已清除 VM 上另一个部署留下的代理目录内容：{list(cleared.removed)}"
+            )
 
     def _record_workflow_hashes(self, machine_id: str, extra_files: dict[str, bytes]) -> None:
         """The sha256 of each workflow just uploaded, from the bundle's manifest; a bundle without one
@@ -986,8 +1161,11 @@ class DeployManager:
         self.append_log(machine_id, LogSource.local, "本机", f"无法从保存的部署计划打包内置节点与工作流：{exc}")
         self._fail_before_agent(machine_id, unbuildable_plan_message(exc), deterministic=True)
 
-    def _fail_before_agent(self, machine_id: str, message: str, *, deterministic: bool) -> None:
-        """A final failure decided while no agent runs on the VM, so nothing there will ever release it:
+    def _fail_before_agent(
+        self, machine_id: str, message: str, *, deterministic: bool, situation: str = NO_AGENT_ON_VM
+    ) -> None:
+        """A final failure decided while no agent of this deployment runs on the VM, so nothing there will ever
+        release it (`situation` says so in the failure text):
         released at once through the stop path, except with idle release 0, which means no automatic
         release of any kind (README). `deterministic` keeps the agent's meaning: the same deployment would
         fail again (an unbuildable plan), released as deterministic_failure; any other cause (a launch, an
@@ -998,14 +1176,14 @@ class DeployManager:
             if m is None or m.phase != MachinePhase.deploying:
                 return
             if m.idle_minutes == 0:
-                outcome = "VM 上没有运行中的代理；空闲释放为 0，机器保留并持续计费，请手动停止"
+                outcome = f"{situation}；空闲释放为 0，机器保留并持续计费，请手动停止"
                 m.failure = {"message": f"{message}（{outcome}）", "deterministic": deterministic, "auto_release_at": None}
                 m.phase = MachinePhase.failed
                 self._persist_locked()
                 self._republish_routes()
                 return
             m.failure = {
-                "message": f"{message}（VM 上没有运行中的代理，正在通过停止流程释放机器）",
+                "message": f"{message}（{situation}，正在通过停止流程释放机器）",
                 "deterministic": deterministic,
                 "auto_release_at": None,
             }
@@ -1013,7 +1191,7 @@ class DeployManager:
         # The release makes network calls, so it runs only after the lock is left.
         reason = "deterministic_failure" if deterministic else "not_serving"
         self.stop_machine(machine_id, reason=reason, async_run=False)
-        self._note_release_outcome(machine_id, message, "VM 上没有运行中的代理")
+        self._note_release_outcome(machine_id, message, situation)
 
     def _note_release_outcome(self, machine_id: str, message: str, situation: str) -> None:
         """End a failure's text with what became of the machine, from the release's result."""
@@ -1399,8 +1577,9 @@ class DeployManager:
                 continue
             if rec.phase == MachinePhase.allocating:
                 cancel_ev = self._cancel_events.setdefault(rec.id, threading.Event())
-                with self._lock:
-                    self._alloc_windows[rec.id] = (rec.account, set(rec.alloc_before_endpoints or ()))
+                if rec.alloc_before_endpoints is not None:  # with no snapshot the restart looks at nothing
+                    with self._lock:
+                        self._adopting.add(rec.id)
                 # Registered before any request is served, so the `colab new` left running is always waited
                 # for (and ended on a stop) by this worker.
                 self._enter_allocation(rec.id)
@@ -1553,7 +1732,7 @@ class DeployManager:
                 if book is not None:
                     removed_books.append(book)
                 self._cancel_events.pop(mid, None)
-                self._alloc_windows.pop(mid, None)
+                self._adopting.discard(mid)
                 self._log_sync_locks.pop(mid, None)
                 self._connect_locks.pop(mid, None)
                 self._reconnecting.discard(mid)
@@ -1581,7 +1760,9 @@ class DeployManager:
             raise ApiError(ErrorCode.not_running, f"机器 {machine_id} 当前不在运行中，无法修改空闲释放时间")
         target = self.ssh_target_for(rec)
         try:
-            vm.write_idle_minutes(self._ssh, target, idle_minutes)
+            vm.write_idle_minutes(self._ssh, target, idle_minutes, rec.deployment_id)
+        except vm.AgentNotUploaded as exc:
+            raise ApiError(ErrorCode.not_running, f"代理尚未上传，稍后再改（{exc}）") from exc
         except Exception as exc:  # noqa: BLE001
             raise ApiError(ErrorCode.vm_unreachable, f"写入 VM 空闲释放分钟失败：{exc}") from exc
         with self._lock:

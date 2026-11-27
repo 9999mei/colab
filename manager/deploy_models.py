@@ -28,6 +28,7 @@ from manager.contract import (
     SpendView,
     StepState,
     StepView,
+    TakeoverView,
 )
 from manager.proxy import UnixHTTPConnection
 
@@ -89,6 +90,43 @@ class MachineInstanceRecord:
         )
 
 
+@dataclass(frozen=True)
+class TakeoverFacts:
+    """What a machine taken over from the web page keeps of its inspection (manager/takeover.py writes it)."""
+
+    gpu_name: str
+    vram_total_gib: float
+    vram_used_gib: float
+    ram_total_gib: float
+    disk_total_gib: float
+    disk_free_gib: float
+    inspected_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.__dict__)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TakeoverFacts:
+        return cls(
+            gpu_name=str(raw["gpu_name"]),
+            vram_total_gib=float(raw["vram_total_gib"]),
+            vram_used_gib=float(raw["vram_used_gib"]),
+            ram_total_gib=float(raw["ram_total_gib"]),
+            disk_total_gib=float(raw["disk_total_gib"]),
+            disk_free_gib=float(raw["disk_free_gib"]),
+            inspected_at=float(raw["inspected_at"]),
+        )
+
+    def view(self) -> TakeoverView:
+        return TakeoverView(
+            gpu_name=self.gpu_name,
+            vram_gib=self.vram_total_gib,
+            ram_gib=self.ram_total_gib,
+            disk_free_gib=self.disk_free_gib,
+            inspected_at=self.inspected_at,
+        )
+
+
 def _allocating_view(raw: dict[str, Any]) -> AllocatingView:
     """A record persisted before wait_reason existed (82c8a14) that was waiting for its next attempt was waiting
     for no capacity: the only reason that code retried. Read it so here, once, at load."""
@@ -136,6 +174,7 @@ class MachineRecord:
     # sha256 of each bundled workflow uploaded at bootstrap ({} when none); None = deployed before
     # this was recorded (an older manager version)
     workflow_sha256: dict[str, str] | None = None
+    takeover: TakeoverFacts | None = None  # set only for a machine taken over from the web page
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -172,6 +211,7 @@ class MachineRecord:
             "plan": self.plan,
             "log_offsets": dict(self.log_offsets),
             "workflow_sha256": dict(self.workflow_sha256) if self.workflow_sha256 is not None else None,
+            "takeover": self.takeover.to_dict() if self.takeover is not None else None,
         }
 
     @classmethod
@@ -214,6 +254,7 @@ class MachineRecord:
             plan=raw.get("plan"),
             log_offsets=dict(raw.get("log_offsets") or {}),
             workflow_sha256=dict(raw["workflow_sha256"]) if raw.get("workflow_sha256") is not None else None,
+            takeover=TakeoverFacts.from_dict(raw["takeover"]) if raw.get("takeover") is not None else None,
         )
 
 
@@ -421,6 +462,7 @@ def build_machine_views(
                 failure=failure_view,
                 release_error=m.release_error,
                 ended=ended_view,
+                takeover=m.takeover.view() if m.takeover is not None else None,
             )
         )
     return out

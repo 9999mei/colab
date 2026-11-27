@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from manager import placement
-from manager.catalog import Catalog, CatalogLoadError
+from manager.catalog import Catalog, CatalogLoadError, GpuSpec
 from manager.contract import (
     ApiError,
     ErrorCode,
@@ -153,6 +153,7 @@ class PresetManager:
         accounts: Mapping[str, AccountFacts],
         active_machines: Sequence[ActiveMachineInfo],
         starting_indices: Sequence[int] | None = None,
+        measured: Mapping[int, GpuSpec] | None = None,
     ) -> FitView:
         return placement.fit(
             draft,
@@ -161,4 +162,5 @@ class PresetManager:
             accounts=accounts,
             active_machines=active_machines,
             starting_indices=starting_indices,
+            measured=measured,
         )

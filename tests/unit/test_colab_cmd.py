@@ -16,8 +16,9 @@ from manager.colab_cmd import (
     classify_new_error,
     new_error_cause,
     new_error_evidence,
+    ssh_slot_busy,
 )
-from tests.fixtures.colab_new_outputs import recorded_cases, recorded_new
+from tests.fixtures.colab_new_outputs import recorded_cases, recorded_new, recorded_ssh_cases
 
 
 class TestColabCmd(unittest.TestCase):
@@ -93,6 +94,32 @@ class TestColabCmd(unittest.TestCase):
             cred.write_text("{}", encoding="utf-8")
             _argv, env = build_new_cmd(Path(td) / "colab", cred, Path(td) / "s.json", session_name="s", gpu="G4", high_mem=False)
         self.assertEqual(env["TYPER_STANDARD_TRACEBACK"], "1")
+
+
+class TestSshSlotBusy(unittest.TestCase):
+    def test_ssh_slot_busy_reads_only_the_clis_429_lines(self) -> None:
+        self.assertEqual(recorded_ssh_cases(), ["ssh_busy", "ssh_session_limit"])
+        for case in recorded_ssh_cases():
+            with self.subTest(case):
+                rc, output = recorded_new(case)
+                self.assertEqual(rc, 1)
+                self.assertTrue(ssh_slot_busy(output))
+                # as ssh passes it on: the bridge's line, then ssh's own
+                self.assertTrue(ssh_slot_busy(output + "Connection closed by UNKNOWN port 65535\n"))
+        near_misses = [
+            "429",
+            "Too Many Requests (HTTP 429)",
+            "[colab] WebSocket upgrade rejected (HTTP 429): busy",  # not one of the CLI's two taken-session lines
+            "[colab] Endpoint not found (HTTP 404): this runtime does not expose the /colab/ssh endpoint.",
+            "[colab] Bad gateway (HTTP 502): the runtime's local sshd is unreachable.",
+            "kex_exchange_identification: Connection closed by remote host",
+            "Connection closed by UNKNOWN port 65535",
+            "  [colab] Already-active SSH session (HTTP 429): quoted, not at a line's start",
+            "",
+        ]
+        for text in near_misses:
+            with self.subTest(text=text):
+                self.assertFalse(ssh_slot_busy(text))
 
 
 class TestClassifyNewError(unittest.TestCase):

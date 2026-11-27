@@ -1,0 +1,419 @@
+{
+  "catalog": {
+    "path": "models.json",
+    "fingerprint": "3f2a000000000000000000000000000000000000000000000000000000000000",
+    "error": null,
+    "gpus": [
+      {
+        "id": "G4",
+        "vram_gib": 96.0,
+        "disk_gib": 235.0,
+        "disk_estimated": true,
+        "high_mem": false
+      },
+      {
+        "id": "A100",
+        "vram_gib": 40.0,
+        "disk_gib": 235.0,
+        "disk_estimated": false,
+        "high_mem": false
+      },
+      {
+        "id": "L4",
+        "vram_gib": 22.0,
+        "disk_gib": 235.0,
+        "disk_estimated": false,
+        "high_mem": false
+      },
+      {
+        "id": "T4",
+        "vram_gib": 15.0,
+        "disk_gib": 78.0,
+        "disk_estimated": true,
+        "high_mem": false
+      },
+      {
+        "id": "H100",
+        "vram_gib": 80.0,
+        "disk_gib": 166.0,
+        "disk_estimated": true,
+        "high_mem": false
+      }
+    ],
+    "models": [
+      {
+        "id": "qwen3.8-27b-uc-1m",
+        "name": "Qwen3.8-27B 无审查版",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3.8-27b",
+        "route_prefix": "/v1",
+        "vram_gib": 65.0,
+        "disk_gib": 31.0,
+        "note": "1M 上下文",
+        "usage": {
+          "machines": [
+            "机器 1 · G4 · a1***"
+          ],
+          "presets": [
+            {
+              "id": "p1",
+              "name": "日常对话"
+            },
+            {
+              "id": "p-refuse",
+              "name": "超限演示"
+            }
+          ]
+        },
+        "edit": {
+          "allowed": false,
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
+        },
+        "delete": {
+          "allowed": false,
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
+        }
+      },
+      {
+        "id": "qwen3.8-27b-official-1m",
+        "name": "Qwen3.8-27B 官方版",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3.8-27b-official",
+        "route_prefix": "/v1",
+        "vram_gib": 65.0,
+        "disk_gib": 31.0,
+        "note": "1M 上下文",
+        "usage": {
+          "machines": [],
+          "presets": [
+            {
+              "id": "p-refuse",
+              "name": "超限演示"
+            }
+          ]
+        },
+        "edit": {
+          "allowed": true,
+          "reason": null
+        },
+        "delete": {
+          "allowed": true,
+          "reason": null
+        }
+      },
+      {
+        "id": "qwen3-8b-fp8",
+        "name": "Qwen3-8B FP8",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3-8b",
+        "route_prefix": "/v1",
+        "vram_gib": 18.0,
+        "disk_gib": 10.0,
+        "note": "官方 FP8 小模型",
+        "usage": {
+          "machines": [
+            "机器 1 · G4 · a1***"
+          ],
+          "presets": [
+            {
+              "id": "p1",
+              "name": "日常对话"
+            },
+            {
+              "id": "p-refuse",
+              "name": "超限演示"
+            }
+          ]
+        },
+        "edit": {
+          "allowed": false,
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
+        },
+        "delete": {
+          "allowed": false,
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
+        }
+      },
+      {
+        "id": "qwen-image-2.1-uc",
+        "name": "Qwen-Image 2.1 无审查完整版",
+        "kind": "image",
+        "engine": "comfyui",
+        "served_name": "qwen-image-2.1",
+        "route_prefix": "/image",
+        "vram_gib": 20.0,
+        "disk_gib": 66.0,
+        "note": "多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大",
+        "usage": {
+          "machines": [],
+          "presets": []
+        },
+        "edit": {
+          "allowed": true,
+          "reason": null
+        },
+        "delete": {
+          "allowed": true,
+          "reason": null
+        }
+      },
+      {
+        "id": "minimax-h3",
+        "name": "MiniMax H3 视频",
+        "kind": "video",
+        "engine": "comfyui",
+        "served_name": "minimax-h3",
+        "route_prefix": "/video",
+        "vram_gib": 80.0,
+        "disk_gib": 75.0,
+        "note": "T2V / I2V / 首尾帧 / 参考生视频 · 带 2× 潜空间放大与音轨",
+        "usage": {
+          "machines": [],
+          "presets": []
+        },
+        "edit": {
+          "allowed": true,
+          "reason": null
+        },
+        "delete": {
+          "allowed": true,
+          "reason": null
+        }
+      }
+    ],
+    "max_machines_per_account": 2
+  },
+  "accounts": [
+    {
+      "email_masked": "a1***@example.test",
+      "email": "a1user@example.test",
+      "auth": "ok",
+      "balance": 167.46,
+      "rate_hourly": 8.71,
+      "hours_left": 19.2,
+      "threshold": 20.0,
+      "action": "remind",
+      "below_threshold": false,
+      "gpus": [
+        {
+          "id": "G4",
+          "eligible": true,
+          "vram_gib": 96.0
+        },
+        {
+          "id": "A100",
+          "eligible": true,
+          "vram_gib": 40.0
+        },
+        {
+          "id": "L4",
+          "eligible": true,
+          "vram_gib": 22.0
+        },
+        {
+          "id": "T4",
+          "eligible": true,
+          "vram_gib": 15.0
+        },
+        {
+          "id": "H100",
+          "eligible": false,
+          "vram_gib": 80.0
+        }
+      ],
+      "machines_count": 1,
+      "deletable": false,
+      "delete_reason": "有运行中的机器，先释放"
+    },
+    {
+      "email_masked": "a2***@example.test",
+      "email": "a2user@example.test",
+      "auth": "ok",
+      "balance": 52.1,
+      "rate_hourly": 0.0,
+      "hours_left": null,
+      "threshold": 10.0,
+      "action": "release",
+      "below_threshold": false,
+      "gpus": [
+        {
+          "id": "G4",
+          "eligible": true,
+          "vram_gib": 96.0
+        },
+        {
+          "id": "L4",
+          "eligible": true,
+          "vram_gib": 22.0
+        },
+        {
+          "id": "T4",
+          "eligible": true,
+          "vram_gib": 15.0
+        },
+        {
+          "id": "A100",
+          "eligible": false,
+          "vram_gib": 40.0
+        },
+        {
+          "id": "H100",
+          "eligible": false,
+          "vram_gib": 80.0
+        }
+      ],
+      "machines_count": 0,
+      "deletable": true,
+      "delete_reason": null
+    }
+  ],
+  "presets": [
+    {
+      "id": "p1",
+      "name": "日常对话",
+      "idle_minutes": 30,
+      "status": "undeployed",
+      "machines": [
+        {
+          "index": 0,
+          "account": "a1user@example.test",
+          "gpu": "G4",
+          "models": [
+            "qwen3.8-27b-uc-1m",
+            "qwen3-8b-fp8"
+          ],
+          "machine_id": null
+        }
+      ],
+      "fit": {
+        "ok": true,
+        "reasons": [],
+        "machines": [
+          {
+            "ok": true,
+            "vram": {
+              "need": 83.0,
+              "have": 96.0
+            },
+            "disk": {
+              "need": 53.0,
+              "have": 235.0,
+              "estimated": true
+            },
+            "reasons": []
+          }
+        ]
+      },
+      "deploy": {
+        "allowed": true,
+        "reason": null,
+        "starts": [
+          0
+        ]
+      },
+      "edit": {
+        "allowed": true,
+        "reason": null
+      }
+    }
+  ],
+  "machines": [
+    {
+      "id": "adhoc-m1-web1",
+      "label": "机器 1 · A100 · a1***",
+      "preset_id": null,
+      "preset_name": "网页 A100",
+      "index": 0,
+      "account": "a1user@example.test",
+      "gpu": "A100",
+      "session_name": "cm-adhoc-m1-web1-0f1e2d3c",
+      "phase": "deploying",
+      "alert": null,
+      "allocating": null,
+      "steps": [],
+      "instances": [
+        {
+          "entry_id": "qwen3.8-27b-uc-1m",
+          "name": "Qwen3.8-27B 无审查版",
+          "kind": "llm",
+          "served_name": "qwen3.8-27b",
+          "state": "pending",
+          "progress": null,
+          "error": null,
+          "compute_backend": null,
+          "images_done": null,
+          "running": null,
+          "pending": null,
+          "generate": null,
+          "comfy_ui": null
+        }
+      ],
+      "resources": null,
+      "idle": null,
+      "started_at": 1795420760.0,
+      "data_at": null,
+      "ended_at": null,
+      "spend": {
+        "value": 0.0,
+        "includes_others": true,
+        "final": false
+      },
+      "failure": null,
+      "release_error": null,
+      "ended": null,
+      "takeover": {
+        "gpu_name": "NVIDIA A100-SXM4-80GB",
+        "vram_gib": 80.0,
+        "ram_gib": 167.0,
+        "disk_free_gib": 230.04,
+        "inspected_at": 1795420740.0
+      }
+    }
+  ],
+  "gateway": {
+    "lan_url": "http://192.168.1.20:8000",
+    "local_url": "http://127.0.0.1:8000",
+    "key_masked": "sk-colab-••••••••••••••••3f9a",
+    "base_urls": {
+      "llm": "http://192.168.1.20:8000/v1",
+      "image": "http://192.168.1.20:8000/image",
+      "video": "http://192.168.1.20:8000/video"
+    },
+    "routes": [
+      {
+        "prefix": "/v1",
+        "served_name": "qwen3.8-27b",
+        "kind": "llm",
+        "machine_id": "adhoc-m1-web1",
+        "machine_label": "机器 1 · A100 · a1***",
+        "state": "deploying",
+        "detail": null
+      }
+    ]
+  },
+  "page_access": {
+    "lan_enabled": false,
+    "lan_url": null
+  },
+  "unmanaged": [
+    {
+      "account": "a1user@example.test",
+      "accelerator": "NONE",
+      "endpoint": "m-s-web-cpu",
+      "takeover": {
+        "allowed": false,
+        "reason": "不是 NVIDIA GPU 机器，不能接管"
+      }
+    }
+  ],
+  "todo": [
+    {
+      "kind": "unmanaged",
+      "message": "a1***@example.test 有 1 台未受管理机器（NONE），仍在计费；管理器不会自动释放它们（余额低于阈值时也不会），请接管或释放",
+      "anchor": "#unmanaged"
+    }
+  ]
+}

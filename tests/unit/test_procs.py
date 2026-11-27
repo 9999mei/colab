@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import secrets
 import signal
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +13,8 @@ from typing import Any
 
 from manager.procs import (
     NO_VISIBLE_LISTENER,
+    end_matching,
+    find_pids,
     is_matching_process,
     parse_lsof_port_holder,
     port_holder,
@@ -105,6 +110,69 @@ class TestProcs(unittest.TestCase):
         self.assertIn("无法查询占用者", broken.description)
         self.assertIn("/nonexistent/lsof", broken.description)
         self.assertIsNone(parse_lsof_port_holder(""))
+
+
+
+class TestFindAndEnd(unittest.TestCase):
+    """find_pids and end_matching against real processes carrying unique tokens (as an inspection's ssh
+    master and bridge carry its id and its paths)."""
+
+    def _child(self, *tokens: str, ignore_term: bool = False) -> subprocess.Popen:
+        code = (
+            "import signal, sys, time\n"
+            + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else "")
+            + "print('ready', flush=True)\n"
+            "time.sleep(120)\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", code, *tokens], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.assertEqual(proc.stdout.readline().strip(), "ready")
+        return proc
+
+    def test_find_pids_needs_every_token(self) -> None:
+        tag = secrets.token_hex(6)
+        both = self._child(f"-S /cfg/ssh/insp-{tag}.sock", f"insp-{tag}.colab")
+        self._child(f"insp-{tag}.colab")  # only one of the tokens
+        self.assertEqual(find_pids([f"insp-{tag}.sock", f"insp-{tag}.colab"]), [both.pid])
+
+    def test_ps_failing_raises(self) -> None:
+        def run(_argv, **_kw):
+            return SimpleNamespace(returncode=1, stdout="", stderr="ps: boom")
+
+        with self.assertRaisesRegex(RuntimeError, "ps 列出进程失败"):
+            find_pids(["x"], run_fn=run)
+
+    def test_end_matching_ends_them_and_reports_what_it_found(self) -> None:
+        tag = secrets.token_hex(6)
+        child = self._child(f"cm-insp-{tag}")
+        result = end_matching([f"cm-insp-{tag}"], wait_s=5.0, poll_s=0.05)
+        self.assertEqual((result.found, result.remaining), ((child.pid,), ()))
+        self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
+
+    def test_end_matching_kills_what_ignores_sigterm(self) -> None:
+        tag = secrets.token_hex(6)
+        child = self._child(f"cm-insp-{tag}", ignore_term=True)
+        result = end_matching([f"cm-insp-{tag}"], wait_s=0.5, poll_s=0.05)
+        self.assertEqual((result.found, result.remaining), ((child.pid,), ()))
+        self.assertEqual(child.wait(timeout=5), -signal.SIGKILL)
+
+    def test_no_tokens_or_a_blank_token_is_refused_before_anything_is_listed_or_signalled(self) -> None:
+        def run(_argv, **_kw):
+            raise AssertionError("ps must not run")
+
+        for tokens in ([], [""], ["insp-1.colab", "  "], "insp-1.colab"):
+            with self.subTest(tokens=tokens):
+                with self.assertRaises(ValueError):
+                    find_pids(tokens, run_fn=run)
+                with self.assertRaises(ValueError):
+                    end_matching(tokens, run_fn=run)
+                with self.assertRaises(ValueError):
+                    is_matching_process(1, tokens, run_fn=run)
+
+    def test_nothing_to_end(self) -> None:
+        result = end_matching([f"cm-insp-{secrets.token_hex(6)}"])
+        self.assertEqual((result.found, result.remaining), ((), ()))
 
 
 if __name__ == "__main__":

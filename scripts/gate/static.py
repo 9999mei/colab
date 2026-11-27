@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from manager.colab_cmd import classify_new_error, new_error_evidence
+from manager.colab_cmd import classify_new_error, new_error_evidence, ssh_slot_busy
 from scripts.gate import colab_new_outputs, ui_fixtures
 
 COLAB_CLI_ALLOWED: frozenset[str] = frozenset({"manager/colab_lib.py"})
@@ -178,13 +178,20 @@ def _decided(recording: str) -> tuple[int, str, str]:
     return rc, classify_new_error(rc, output).value, new_error_evidence(output) if rc else ""
 
 
+def _ssh_decided(recording: str) -> tuple[int, bool]:
+    """What manager/colab_cmd.py decides from one SSH recording: (exit code, whether the session is taken)."""
+    rc, output = colab_new_outputs.split_recording(recording)
+    return rc, ssh_slot_busy(output)
+
+
 def check_colab_new_recordings(project_root: Path) -> CheckResult:
-    """Re-record every `colab new` case with the installed CLI and compare what the classifier decides from
-    (exit code, kind, evidence) with tests/fixtures/colab_new, so a CLI upgrade cannot leave the classifier and
-    its tests on outputs the CLI no longer prints. The full texts are not compared: they differ between runs
-    and platforms (local ports, object addresses, errno numbers, library line numbers)."""
+    """Re-record every `colab new` case and every SSH case with the installed CLI and compare what the readers
+    decide from (`colab new`: exit code, kind, evidence; SSH: exit code, session taken) with tests/fixtures/colab_new,
+    so a CLI upgrade cannot leave the readers and their tests on outputs the CLI no longer prints. The full texts
+    are not compared: they differ between runs and platforms (local ports, object addresses, errno numbers,
+    library line numbers)."""
     out_dir = colab_new_outputs.OUT_DIR
-    expected = sorted([*colab_new_outputs.CASES, colab_new_outputs.RICH_PREFIX_CASE])
+    expected = sorted([*colab_new_outputs.CASES, colab_new_outputs.RICH_PREFIX_CASE, *colab_new_outputs.SSH_CASES])
     stored = sorted(p.stem for p in out_dir.glob("*.txt"))
     regenerate = f"regenerate: {colab_new_outputs.REGENERATE}"
     if stored != expected:
@@ -194,14 +201,24 @@ def check_colab_new_recordings(project_root: Path) -> CheckResult:
         fresh = dict(zip(colab_new_outputs.CASES, pool.map(
             lambda case: colab_new_outputs.record(case, tmp_root=tmp_root), colab_new_outputs.CASES
         )))
+        fresh_ssh = dict(zip(colab_new_outputs.SSH_CASES, pool.map(
+            lambda case: colab_new_outputs.record_ssh(case, tmp_root=tmp_root), colab_new_outputs.SSH_CASES
+        )))
     differ = []
     for case, text in fresh.items():
         was, now = _decided((out_dir / f"{case}.txt").read_text(encoding="utf-8")), _decided(text)
         if was != now:
             differ.append(f"{case}: recorded {was}, installed CLI {now}")
+    for case, text in fresh_ssh.items():
+        was_ssh, now_ssh = _ssh_decided((out_dir / f"{case}.txt").read_text(encoding="utf-8")), _ssh_decided(text)
+        if was_ssh != now_ssh:
+            differ.append(f"{case}: recorded {was_ssh}, installed CLI {now_ssh}")
     if differ:
         return CheckResult("colab_new_outputs", False, "; ".join(differ) + f"; {regenerate}")
-    return CheckResult("colab_new_outputs", True, f"{len(fresh)} cases re-recorded; exit code, kind and evidence match")
+    return CheckResult(
+        "colab_new_outputs", True,
+        f"{len(fresh)} cases and {len(fresh_ssh)} SSH cases re-recorded; what the readers decide from matches",
+    )
 
 
 def run_static_checks(project_root: Path) -> list[dict[str, Any]]:

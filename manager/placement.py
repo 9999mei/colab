@@ -17,6 +17,7 @@ from manager.contract import (
     FitView,
     MachineFitView,
     PresetDraft,
+    PresetMachineDraft,
     VramFitView,
 )
 
@@ -155,6 +156,12 @@ def instance_plan(
     }
 
 
+def machine_gpu(catalog: Catalog, pm: PresetMachineDraft, measured: GpuSpec | None = None) -> GpuSpec | None:
+    """The GPU figure a machine is judged and planned on: the one measured on a machine already running (a
+    take-over), else the catalog's for its GPU id (None when the catalog does not know it)."""
+    return measured if measured is not None else catalog.gpus.get(pm.gpu)
+
+
 def _machine_disk_need(entries: Sequence[ModelEntry], catalog: Catalog) -> float:
     unique_engines = {e.engine for e in entries}
     engine_disk = sum(catalog.engines[eng].disk_gib for eng in unique_engines)
@@ -170,8 +177,16 @@ def fit(
     accounts: Mapping[str, AccountFacts],
     active_machines: Sequence[ActiveMachineInfo],
     starting_indices: Sequence[int] | None = None,
+    measured: Mapping[int, GpuSpec] | None = None,
 ) -> FitView:
-    """Evaluate whether a preset (or a subset of its machines) can be deployed."""
+    """Evaluate whether a preset (or a subset of its machines) can be deployed.
+
+    `measured` gives, by machine index, the GPU figure measured on a machine that is already running on its
+    account (a take-over). Such a machine is judged on that figure; the catalog is not asked whether it knows
+    the GPU, nor the account whether it is eligible for it; and the account's machine limit does not apply to
+    it, because the limit bounds the machines the manager starts and a take-over starts none. It is already
+    counted among the account's unmanaged machines, so it is not counted again among the planned ones."""
+    measured = measured or {}
     global_reasons: list[FitReason] = []
     if catalog_error is not None or catalog is None:
         msg = catalog_error.summary if catalog_error else "模型目录未加载"
@@ -207,7 +222,7 @@ def fit(
     )
     planned_count_by_account: Counter[str] = Counter()
     for idx, pm in enumerate(draft.machines):
-        if idx in start_set:
+        if idx in start_set and idx not in measured:
             planned_count_by_account[pm.account] += 1
 
     # Detect duplicate served_names across all machines in this draft.
@@ -271,7 +286,7 @@ def fit(
         disk_need = _machine_disk_need(known_entries, catalog)
 
         # GPU lookup (always compute display capacities; only starting machines block deployment)
-        gpu_spec = catalog.gpus.get(pm.gpu)
+        gpu_spec = machine_gpu(catalog, pm, measured.get(idx))
         if gpu_spec is None:
             if is_starting:
                 m_reasons.append(
@@ -333,7 +348,7 @@ def fit(
                     )
                 )
             else:
-                if acct.eligible_gpus is not None and pm.gpu not in acct.eligible_gpus:
+                if idx not in measured and acct.eligible_gpus is not None and pm.gpu not in acct.eligible_gpus:
                     m_reasons.append(
                         FitReason(
                             code=FitReasonCode.gpu_ineligible,
@@ -354,7 +369,9 @@ def fit(
                             message=f"{label} 账号 {acct.email} 余额 {acct.balance:g} 不高于阈值 {acct.threshold:g}",
                         )
                     )
-                if acct.unmanaged_count is None:
+                if idx in measured:
+                    pass  # the account's machine limit does not apply to a machine already running (docstring)
+                elif acct.unmanaged_count is None:
                     m_reasons.append(
                         FitReason(
                             code=FitReasonCode.account_facts_unknown,

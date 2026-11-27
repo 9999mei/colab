@@ -43,7 +43,9 @@ from manager.allocation import MAX_ALLOC_WINDOW_S, RETRY_INTERVAL_S
 from manager.catalog import load_catalog
 from manager.colab_lib import CcuSnapshot
 from manager.config import Config
-from manager.contract import TERMINAL_PHASES, AllocationWaitReason, FitReasonCode, MachinePhase, PresetDraft, StateView
+from manager.contract import (
+    TERMINAL_PHASES, AllocationWaitReason, FitReasonCode, FitView, InspectionView, MachinePhase, PresetDraft, StateView,
+)
 from manager.server import ManagerServer
 from manager.ssh_link import MasterMissing
 from tests.real import PROJECT_ROOT, build_real_app, format_ccu, make_isolated_config, run_only_catalog, safe_account_label, say
@@ -592,13 +594,18 @@ class PaidSession:
 # ---------------------------------------------------------------------- the manager
 
 
-def start_manager(cfg: Config, *, offline: bool = False, account: Any = None, ssh_runner: Any = None) -> tuple[Any, ManagerServer]:
+def start_manager(
+    cfg: Config, *, offline: bool = False, account: Any = None, ssh_runner: Any = None, popen_fn: Any = None,
+    spawn_workers: bool | None = None,
+) -> tuple[Any, ManagerServer]:
     """manager/__main__.py: startup (listeners, routes, gateway on the LAN), the page server, the monitor.
-    offline, account, ssh_runner: for the zero-unit run of the paid steps (test_real_paid_steps_cpu): no
-    deployment worker starts, so nothing is ever allocated; Colab calls go to `account` (or fail) and SSH
-    commands to `ssh_runner` (build_real_app)."""
-    app, srv = build_real_app(cfg, gateway_host="0.0.0.0", spawn_workers=not offline, async_stop=False, offline=offline,
-                              account=account, ssh_runner=ssh_runner)
+    offline, account, ssh_runner, popen_fn: for the zero-unit runs of the paid steps: Colab calls go to
+    `account` (or fail), SSH commands to `ssh_runner`, and the processes the manager starts (`colab exec`) to
+    `popen_fn` (build_real_app). Offline, no deployment worker starts unless `spawn_workers` says so (the
+    zero-unit take-over run: a take-over's bootstrap is a worker, and it allocates nothing)."""
+    workers = (not offline) if spawn_workers is None else spawn_workers
+    app, srv = build_real_app(cfg, gateway_host="0.0.0.0", spawn_workers=workers, async_stop=False, offline=offline,
+                              account=account, ssh_runner=ssh_runner, popen_fn=popen_fn)
     app.startup(start_gateway=True, start_monitor=False)
     srv.start()
     app.monitor.start()
@@ -694,6 +701,56 @@ def _first_failure(m: Any, log_tail: list[str]) -> str:
     return "; ".join(parts) + "\nlast log lines:\n" + "\n".join(log_tail[-20:])
 
 
+
+def take_over_and_wait(
+    session: PaidSession, app: Any, mport: int, account: str, endpoint: str, *, name: str, models: list[str],
+    idle_minutes: int, facts_wait_s: float = FACTS_WAIT_S, boot_allowance_s: float = BOOT_ALLOWANCE_S, poll_s: float = 5.0,
+    running_within_s: float | None = None,
+) -> str:
+    """The take-over of a machine the user started from the Colab web page, through the page's API, followed
+    until running: listed as unmanaged and offered (within `facts_wait_s`, as the monitor's first list lands);
+    inspected; checked on the measured figure; taken over; then followed (follow_until_running, with its
+    `running_within_s`). A refusal at any step raises with its reason."""
+    h = page_headers(mport)
+    t0 = time.monotonic()
+    while True:
+        st, raw = http_req("127.0.0.1", mport, "GET", "/api/state", headers=h)
+        if st != 200:
+            raise AssertionError(session.mask(f"state: HTTP {st}: {error_text(raw)}"))
+        row = next((u for u in StateView.model_validate_json(raw).unmanaged if u.endpoint == endpoint), None)
+        if row is not None:
+            break
+        if time.monotonic() - t0 > facts_wait_s:
+            raise AssertionError(session.mask(f"{endpoint} was not listed as unmanaged within {facts_wait_s:.0f}s"))
+        time.sleep(1.0)  # polling the page's state until the monitor's first list is in
+    if not row.takeover.allowed:
+        raise AssertionError(session.mask(f"{endpoint} is not offered for take-over: {row.takeover.reason}"))
+    ref = {"account": account, "endpoint": endpoint}
+    st, raw = http_req("127.0.0.1", mport, "POST", "/api/unmanaged/inspect", headers=h, body=ref, timeout=600.0)
+    if st != 200:
+        raise AssertionError(session.mask(f"inspection: HTTP {st}: {error_text(raw)}"))
+    seen = InspectionView.model_validate_json(raw)
+    session.log(f"inspected {endpoint}: {seen.gpu_name}, VRAM {seen.vram_total_gib} GiB ({seen.vram_used_gib} used), "
+                f"RAM {seen.ram_total_gib} GiB, disk {seen.disk_free_gib}/{seen.disk_total_gib} GiB free, "
+                f"leftovers {seen.leftovers}, refusal {seen.refusal}")
+    if seen.refusal is not None:
+        raise AssertionError(session.mask(f"{endpoint} cannot be taken over: {seen.refusal}"))
+    order = {**ref, "name": name, "idle_minutes": idle_minutes, "models": models}
+    st, raw = http_req("127.0.0.1", mport, "POST", "/api/unmanaged/takeover/check", headers=h, body=order)
+    if st != 200:
+        raise AssertionError(session.mask(f"take-over check: HTTP {st}: {error_text(raw)}"))
+    fit = FitView.model_validate_json(raw)
+    if not fit.ok:
+        raise AssertionError(session.mask(f"take-over check refused: {[r.message for r in fit.reasons]}"))
+    st, raw = http_req("127.0.0.1", mport, "POST", "/api/unmanaged/takeover", headers=h, body=order)
+    if st != 200:
+        raise AssertionError(session.mask(f"take-over: HTTP {st}: {error_text(raw)}"))
+    mid = str(json.loads(raw)["machine_ids"][0])
+    session.log(f"took over {endpoint} as machine {mid} ({seen.accelerator}: {', '.join(models)})")
+    return follow_until_running(session, app, mport, mid, seen.accelerator, max_alloc_attempts=None,
+                                boot_allowance_s=boot_allowance_s, poll_s=poll_s, running_within_s=running_within_s)
+
+
 def wait_for_account_facts(session: PaidSession, mport: int, preset_id: str, *, wait_s: float = FACTS_WAIT_S) -> None:
     """Until the page's state stops showing the preset as refused for account facts the manager has not
     fetched yet (UNFETCHED_FACTS); the manager is not asked to fetch them, and its check is unchanged."""
@@ -732,13 +789,8 @@ def deploy_and_wait(
     boot_allowance_s: float = BOOT_ALLOWANCE_S, alloc_window_s: float = MAX_ALLOC_WINDOW_S,
     facts_wait_s: float = FACTS_WAIT_S, poll_s: float = 5.0,
 ) -> str:
-    """One deployment through the page's API once the account's facts are in, followed until running. The
-    test never redeploys; the manager's own allocation retry runs, each attempt logged with its outcome and
-    time (out of stock, network error, or server error, as the manager's wait reason says). It stops
-    (RunStopped, code 3) after `max_alloc_attempts` attempts that all ended in a wait, or, with None, when
-    the manager's own allocation window (`alloc_window_s`, the manager's two hours) ends with no assignment. Once assigned, the machine must be running within its plan's deploy deadline
-    plus `boot_allowance_s`. A refused, failed, ended, or release-failed deployment raises with what failed
-    first."""
+    """One deployment through the page's API once the account's facts are in, followed until running
+    (follow_until_running). The test never redeploys."""
     pid = app.presets.create(draft)
     wait_for_account_facts(session, mport, pid, wait_s=facts_wait_s)
     st, raw = http_req("127.0.0.1", mport, "POST", f"/api/presets/{pid}/deploy", headers=page_headers(mport), body={})
@@ -746,6 +798,24 @@ def deploy_and_wait(
         raise AssertionError(session.mask(f"deploy refused: HTTP {st}: {error_text(raw)}"))
     mid = str(json.loads(raw)["machine_ids"][0])
     session.log(f"deploying machine {mid} ({draft.machines[0].gpu}: {', '.join(draft.machines[0].models)})")
+    return follow_until_running(session, app, mport, mid, draft.machines[0].gpu, max_alloc_attempts=max_alloc_attempts,
+                                boot_allowance_s=boot_allowance_s, alloc_window_s=alloc_window_s, poll_s=poll_s)
+
+
+def follow_until_running(
+    session: PaidSession, app: Any, mport: int, mid: str, gpu: str, *, max_alloc_attempts: int | None = MAX_ALLOC_ATTEMPTS,
+    boot_allowance_s: float = BOOT_ALLOWANCE_S, alloc_window_s: float = MAX_ALLOC_WINDOW_S, poll_s: float = 5.0,
+    running_within_s: float | None = None,
+) -> str:
+    """A started machine (`gpu` names it in the run's log) followed through the page's API until running. The
+    manager's own allocation retry runs, each attempt logged with its outcome and time (out of stock, network
+    error, or server error, as the manager's wait reason says). It stops (RunStopped, code 3) after
+    `max_alloc_attempts` attempts that all ended in a wait, or, with None, when the manager's own allocation
+    window (`alloc_window_s`, the manager's two hours) ends with no assignment. Once assigned (a taken-over
+    machine is from the start), the machine must be running within its plan's deploy deadline plus
+    `boot_allowance_s`. `running_within_s` is a bound of the caller's own on the whole wait (a zero-unit run, where
+    a machine that is not running in seconds never will be); the paid runs give none. A failed, ended, or
+    release-failed deployment raises with what failed first."""
     t0 = time.monotonic()
     log_after, log_tail, last = 0, [], ""
     attempts: dict[int, str] = {}  # the manager's allocation attempts seen so far: number -> outcome
@@ -779,7 +849,7 @@ def deploy_and_wait(
                     session.log(f"allocation attempt {n}: {outcome} at +{elapsed:.0f}s; stopping")
                     http_req("127.0.0.1", mport, "POST", f"/api/machines/{mid}/stop", headers=page_headers(mport), body={})
                     raise RunStopped(
-                        f"{draft.machines[0].gpu} not assigned in {n} of the manager's attempts over {elapsed:.0f}s "
+                        f"{gpu} not assigned in {n} of the manager's attempts over {elapsed:.0f}s "
                         f"({_attempt_outcomes(attempts)}; it retries every {RETRY_INTERVAL_S:.0f}s); the run stopped there", 3,
                     )
                 wait = max(0.0, m.allocating.next_retry_at - time.time())
@@ -798,7 +868,7 @@ def deploy_and_wait(
         if m.phase == MachinePhase.alloc_failed and "assigned" not in attempts.values() and elapsed >= alloc_window_s - RETRY_INTERVAL_S:
             # The manager ends its window only when its next retry would pass it (manager/allocation.py).
             raise RunStopped(
-                f"{draft.machines[0].gpu} not assigned through the manager's whole allocation window ({len(attempts)} attempts "
+                f"{gpu} not assigned through the manager's whole allocation window ({len(attempts)} attempts "
                 f"over {elapsed:.0f}s; {_attempt_outcomes(attempts)}): {m.failure.message if m.failure else 'no assignment'}", 3,
             )
         # release_failed too: a failure before the agent runs goes from deploying through releasing to
@@ -807,4 +877,6 @@ def deploy_and_wait(
             raise AssertionError(session.mask(_first_failure(m, log_tail)))
         if deadline_at is not None and time.monotonic() > deadline_at:
             raise AssertionError(session.mask(f"not running by the plan's deadline plus {boot_allowance_s:.0f}s; last: {summary}\n" + "\n".join(log_tail[-20:])))
+        if running_within_s is not None and time.monotonic() - t0 > running_within_s:
+            raise AssertionError(session.mask(f"not running within {running_within_s:.0f}s; last: {summary}\n" + "\n".join(log_tail[-20:])))
         time.sleep(poll_s)  # polling the manager until the deployment moves

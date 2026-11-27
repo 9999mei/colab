@@ -14,7 +14,14 @@ import http.server
 import json
 from typing import Any
 
+from manager.catalog import load_catalog
+from tests.real import PROJECT_ROOT
 from tests.real import test_real_llm_gpu as llm
+
+# The model's context length as the catalog plans it: the manager's identity check compares it with /v1/models.
+MAX_MODEL_LEN = load_catalog(PROJECT_ROOT / "models.json", PROJECT_ROOT).models[llm.MODEL].engine_args["max_model_len"]
+MODELS_ANSWER = {"object": "list", "data": [{"id": llm.SERVED, "object": "model", "owned_by": "vllm",
+                                             "max_model_len": MAX_MODEL_LEN}]}
 
 
 def chat(content: str | None, *, finish: str = "stop", **message: Any) -> dict[str, Any]:
@@ -80,14 +87,21 @@ TOOL_ANSWER = tool_call(llm.TOOL["function"]["name"], json.dumps({"city": llm.TO
 class Instance(http.server.BaseHTTPRequestHandler):
     """The stand-in instance: every streamed chat request (the run's stream step and the page's self-test, which
     ask for the same four characters) gets STREAM_ANSWER, a request offering tools TOOL_ANSWER, any other chat
-    CHAT_ANSWER; /v1/messages gets MESSAGE_STREAM_ANSWER when streamed, else MESSAGE_ANSWER. `seen` records
-    each request as "<path> <kind>"."""
+    CHAT_ANSWER; /v1/messages gets MESSAGE_STREAM_ANSWER when streamed, else MESSAGE_ANSWER; GET /v1/models (what
+    the manager's identity check reads through a new forward) gets MODELS_ANSWER. `seen` records each request
+    as "<path> <kind>"."""
 
     protocol_version = "HTTP/1.1"
     seen: list[str] = []
 
     def log_message(self, *_args: Any) -> None:
         return
+
+    def do_GET(self) -> None:
+        if self.path == "/v1/models":
+            self._send("models", "application/json", json.dumps(MODELS_ANSWER).encode())
+        else:
+            self._send("unknown", "application/json", b'{"error": "not found"}', status=404)
 
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")

@@ -97,6 +97,22 @@ class TestColabLib(unittest.TestCase):
             colab_lib.remove_local_session(sessions_path, "cm-p1-m1-deadbeef")
             self.assertIsNone(colab_lib.get_local_session(sessions_path, "cm-p1-m1-deadbeef"))
 
+    def test_remove_local_sessions_removes_only_the_names_with_the_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sessions_path = Path(td) / "acct.sessions.json"
+            self.assertEqual(colab_lib.remove_local_sessions(sessions_path, prefix="cm-insp-"), [])  # no file yet
+            assign = colab_lib.ServerAssignment("m-s-abc123", "A100", "GPU", "STANDARD", "tok", "https://p.example.test")
+            for name in ("cm-insp-1a2b3c4d", "cm-insp-99999999", "cm-p-1a2b3c-m1-deadbeef"):
+                colab_lib.adopt_session(sessions_path, name, assign)
+            self.assertEqual(
+                colab_lib.remove_local_sessions(sessions_path, prefix="cm-insp-"), ["cm-insp-1a2b3c4d", "cm-insp-99999999"]
+            )
+            self.assertEqual(sorted(json.loads(sessions_path.read_text(encoding="utf-8"))), ["cm-p-1a2b3c-m1-deadbeef"])
+            for blank in ("", "  "):
+                with self.assertRaises(ValueError):
+                    colab_lib.remove_local_sessions(sessions_path, prefix=blank)
+            self.assertIsNotNone(colab_lib.get_local_session(sessions_path, "cm-p-1a2b3c-m1-deadbeef"))
+
     def test_list_assignments_unassign_and_auth_error_translation(self) -> None:
         exp = datetime(2026, 11, 23, 12, 0, 0, tzinfo=timezone.utc)
         proxy = SimpleNamespace(token="t1", url="https://p", expires_at=lambda: exp)

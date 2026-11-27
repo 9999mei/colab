@@ -53,7 +53,7 @@
         "note": "1M 上下文",
         "usage": {
           "machines": [
-            "机器 1 · G4 · ac***"
+            "机器 1 · G4 · a1***"
           ],
           "presets": [
             {
@@ -68,11 +68,11 @@
         },
         "edit": {
           "allowed": false,
-          "reason": "未结束的机器正在使用：机器 1 · G4 · ac***，先停止后再修改"
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
         },
         "delete": {
           "allowed": false,
-          "reason": "未结束的机器正在使用：机器 1 · G4 · ac***，先停止后再修改"
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
         }
       },
       {
@@ -115,7 +115,7 @@
         "note": "官方 FP8 小模型",
         "usage": {
           "machines": [
-            "机器 1 · G4 · ac***"
+            "机器 1 · G4 · a1***"
           ],
           "presets": [
             {
@@ -130,11 +130,11 @@
         },
         "edit": {
           "allowed": false,
-          "reason": "未结束的机器正在使用：机器 1 · G4 · ac***，先停止后再修改"
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
         },
         "delete": {
           "allowed": false,
-          "reason": "未结束的机器正在使用：机器 1 · G4 · ac***，先停止后再修改"
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
         }
       },
       {
@@ -189,7 +189,7 @@
   "accounts": [
     {
       "email_masked": "a1***@example.test",
-      "email": "acct1@example.test",
+      "email": "a1user@example.test",
       "auth": "ok",
       "balance": 167.46,
       "rate_hourly": 8.71,
@@ -230,7 +230,7 @@
     },
     {
       "email_masked": "a2***@example.test",
-      "email": "acct2@example.test",
+      "email": "a2user@example.test",
       "auth": "ok",
       "balance": 52.1,
       "rate_hourly": 0.0,
@@ -279,7 +279,7 @@
       "machines": [
         {
           "index": 0,
-          "account": "acct1@example.test",
+          "account": "a1user@example.test",
           "gpu": "G4",
           "models": [
             "qwen3.8-27b-uc-1m",
@@ -348,15 +348,28 @@
   },
   "unmanaged": [
     {
-      "account": "acct1@example.test",
-      "accelerator": "G4",
-      "endpoint": "m-s-unmanaged01"
+      "account": "a1user@example.test",
+      "accelerator": "A100",
+      "endpoint": "m-s-web-a100",
+      "takeover": {
+        "allowed": true,
+        "reason": null
+      }
+    },
+    {
+      "account": "a1user@example.test",
+      "accelerator": "NONE",
+      "endpoint": "m-s-web-cpu",
+      "takeover": {
+        "allowed": false,
+        "reason": "不是 NVIDIA GPU 机器，不能接管"
+      }
     }
   ],
   "todo": [
     {
       "kind": "unmanaged",
-      "message": "a1***@example.test 存在 1 台未受管理机器（G4），可能仍在计费",
+      "message": "a1***@example.test 有 2 台未受管理机器（A100、NONE），仍在计费；管理器不会自动释放它们（余额低于阈值时也不会），请接管或释放",
       "anchor": "#unmanaged"
     }
   ]

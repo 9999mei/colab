@@ -53,7 +53,7 @@
         "note": "1M 上下文",
         "usage": {
           "machines": [
-            "机器 1 · G4 · ac***"
+            "机器 1 · G4 · a1***"
           ],
           "presets": [
             {
@@ -68,11 +68,11 @@
         },
         "edit": {
           "allowed": false,
-          "reason": "未结束的机器正在使用：机器 1 · G4 · ac***，先停止后再修改"
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
         },
         "delete": {
           "allowed": false,
-          "reason": "未结束的机器正在使用：机器 1 · G4 · ac***，先停止后再修改"
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
         }
       },
       {
@@ -115,7 +115,7 @@
         "note": "官方 FP8 小模型",
         "usage": {
           "machines": [
-            "机器 1 · G4 · ac***"
+            "机器 1 · G4 · a1***"
           ],
           "presets": [
             {
@@ -130,11 +130,11 @@
         },
         "edit": {
           "allowed": false,
-          "reason": "未结束的机器正在使用：机器 1 · G4 · ac***，先停止后再修改"
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
         },
         "delete": {
           "allowed": false,
-          "reason": "未结束的机器正在使用：机器 1 · G4 · ac***，先停止后再修改"
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
         }
       },
       {
@@ -189,7 +189,7 @@
   "accounts": [
     {
       "email_masked": "a1***@example.test",
-      "email": "acct1@example.test",
+      "email": "a1user@example.test",
       "auth": "ok",
       "balance": 167.46,
       "rate_hourly": 8.71,
@@ -230,7 +230,7 @@
     },
     {
       "email_masked": "a2***@example.test",
-      "email": "acct2@example.test",
+      "email": "a2user@example.test",
       "auth": "ok",
       "balance": 52.1,
       "rate_hourly": 8.71,
@@ -279,7 +279,7 @@
       "machines": [
         {
           "index": 0,
-          "account": "acct1@example.test",
+          "account": "a1user@example.test",
           "gpu": "G4",
           "models": [
             "qwen-image-2.1-uc"
@@ -320,11 +320,11 @@
   "machines": [
     {
       "id": "p-img-m1",
-      "label": "机器 1 · G4 · ac***",
+      "label": "机器 1 · G4 · a1***",
       "preset_id": "p-img",
       "preset_name": "生图与 4K 放大",
       "index": 0,
-      "account": "acct1@example.test",
+      "account": "a1user@example.test",
       "gpu": "G4",
       "session_name": "cm-p-img-m1-img001",
       "phase": "deploying",
@@ -413,7 +413,8 @@
       },
       "failure": null,
       "release_error": null,
-      "ended": null
+      "ended": null,
+      "takeover": null
     }
   ],
   "gateway": {

@@ -18,7 +18,11 @@ from manager.contract import (
     CatalogCheckView,
     CatalogModelDetailView,
     CatalogOptionsView,
+    ERROR_STATUS,
+    DeployResponse,
     ErrorResponse,
+    FitView,
+    InspectionView,
     GenerateJobsView,
     GenerateSubmitView,
     IdleView,
@@ -56,6 +60,23 @@ class TestContractFixtures(unittest.TestCase):
                     model.model_validate_json(path.read_text(encoding="utf-8"))
                     checked += 1
         self.assertGreaterEqual(checked, 18)
+
+    def test_takeover_fixtures_validate_against_the_contract_with_the_managers_status(self) -> None:
+        models = {"inspect_": InspectionView, "fit_": FitView, "taken": DeployResponse}
+        stems = []
+        for path in sorted((PROJECT_ROOT / "tests" / "fixtures" / "takeover").glob("*.json")):
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            stems.append(path.stem)
+            with self.subTest(fixture=path.name):
+                if path.stem.startswith("error_"):
+                    error = ErrorResponse.model_validate(doc["body"]).error
+                    self.assertEqual(doc["status"], ERROR_STATUS[error.code])
+                    continue
+                model = next(m for prefix, m in models.items() if path.stem.startswith(prefix))
+                model.model_validate(doc["body"])
+                self.assertEqual(doc["status"], 200)
+        self.assertIn("inspect_ok", stems)
+        self.assertIn("error_inspection_required", stems)
 
     def test_fixture_server_catalog_and_generate_endpoints(self) -> None:
         states = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in STATES_DIR.glob("*.json")}

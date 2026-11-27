@@ -1,0 +1,10 @@
+{
+  "status": 502,
+  "body": {
+    "error": {
+      "code": "upstream",
+      "message": "读取账号 a1user@example.test 的机器列表失败：HTTPSConnectionPool: Read timed out.",
+      "details": null
+    }
+  }
+}

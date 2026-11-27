@@ -39,7 +39,8 @@ from manager.contract import (
     PageAccessRequest,
     PresetCheckRequest,
     PresetDraft,
-    UnmanagedReleaseRequest,
+    TakeoverRequest,
+    UnmanagedRef,
 )
 from manager.gateway import DROP_HEADERS, WS_DROP_HEADERS, bind_tcp_server
 from manager.local_listener import LocalHandler, LocalHTTPServer
@@ -204,8 +205,29 @@ def _h_update_idle(
 def _h_release_unmanaged(
     app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]
 ):
-    req = _parse_model(UnmanagedReleaseRequest, b)
+    req = _parse_model(UnmanagedRef, b)
     return 200, app.release_unmanaged(req)
+
+
+def _h_inspect_unmanaged(
+    app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]
+):
+    req = _parse_model(UnmanagedRef, b)
+    return 200, app.inspect_unmanaged(req)
+
+
+def _h_check_takeover(
+    app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]
+):
+    req = _parse_model(TakeoverRequest, b)
+    return 200, app.check_takeover(req)
+
+
+def _h_take_over(
+    app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]
+):
+    req = _parse_model(TakeoverRequest, b)
+    return 200, app.take_over(req)
 
 
 def _h_get_gateway_key(
@@ -342,6 +364,9 @@ ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("DELETE", re.compile(r"^/api/machines/ended$"), _h_clear_ended_machines, "machines_clear_ended"),
     RouteSpec("PUT", re.compile(r"^/api/machines/(?P<id>[^/]+)/idle$"), _h_update_idle, "machine_idle"),
     RouteSpec("POST", re.compile(r"^/api/unmanaged/release$"), _h_release_unmanaged, "unmanaged_release"),
+    RouteSpec("POST", re.compile(r"^/api/unmanaged/inspect$"), _h_inspect_unmanaged, "unmanaged_inspect"),
+    RouteSpec("POST", re.compile(r"^/api/unmanaged/takeover/check$"), _h_check_takeover, "unmanaged_takeover_check"),
+    RouteSpec("POST", re.compile(r"^/api/unmanaged/takeover$"), _h_take_over, "unmanaged_takeover"),
     RouteSpec("GET", re.compile(r"^/api/gateway/key$"), _h_get_gateway_key, "gateway_key_get"),
     RouteSpec("POST", re.compile(r"^/api/gateway/key$"), _h_regen_gateway_key, "gateway_key_regen"),
     RouteSpec("POST", re.compile(r"^/api/gateway/test$"), _h_test_gateway, "gateway_test"),

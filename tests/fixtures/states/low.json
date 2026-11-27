@@ -53,7 +53,7 @@
         "note": "1M 上下文",
         "usage": {
           "machines": [
-            "机器 1 · G4 · ac***"
+            "机器 1 · G4 · a1***"
           ],
           "presets": [
             {
@@ -68,11 +68,11 @@
         },
         "edit": {
           "allowed": false,
-          "reason": "未结束的机器正在使用：机器 1 · G4 · ac***，先停止后再修改"
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
         },
         "delete": {
           "allowed": false,
-          "reason": "未结束的机器正在使用：机器 1 · G4 · ac***，先停止后再修改"
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
         }
       },
       {
@@ -115,7 +115,7 @@
         "note": "官方 FP8 小模型",
         "usage": {
           "machines": [
-            "机器 1 · G4 · ac***"
+            "机器 1 · G4 · a1***"
           ],
           "presets": [
             {
@@ -130,11 +130,11 @@
         },
         "edit": {
           "allowed": false,
-          "reason": "未结束的机器正在使用：机器 1 · G4 · ac***，先停止后再修改"
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
         },
         "delete": {
           "allowed": false,
-          "reason": "未结束的机器正在使用：机器 1 · G4 · ac***，先停止后再修改"
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
         }
       },
       {
@@ -189,7 +189,7 @@
   "accounts": [
     {
       "email_masked": "a1***@example.test",
-      "email": "acct1@example.test",
+      "email": "a1user@example.test",
       "auth": "ok",
       "balance": 18.2,
       "rate_hourly": 8.71,
@@ -230,7 +230,7 @@
     },
     {
       "email_masked": "a2***@example.test",
-      "email": "acct2@example.test",
+      "email": "a2user@example.test",
       "auth": "ok",
       "balance": 9.4,
       "rate_hourly": 8.71,
@@ -279,7 +279,7 @@
       "machines": [
         {
           "index": 0,
-          "account": "acct1@example.test",
+          "account": "a1user@example.test",
           "gpu": "G4",
           "models": [
             "qwen3.8-27b-uc-1m",
@@ -321,11 +321,11 @@
   "machines": [
     {
       "id": "p1-m1",
-      "label": "机器 1 · G4 · ac***",
+      "label": "机器 1 · G4 · a1***",
       "preset_id": "p1",
       "preset_name": "日常对话",
       "index": 0,
-      "account": "acct1@example.test",
+      "account": "a1user@example.test",
       "gpu": "G4",
       "session_name": "cm-p1-m1-a1b2c3d4",
       "phase": "running",
@@ -391,15 +391,16 @@
       },
       "failure": null,
       "release_error": null,
-      "ended": null
+      "ended": null,
+      "takeover": null
     },
     {
       "id": "p2-m1",
-      "label": "机器 1 · G4 · ac***",
+      "label": "机器 1 · G4 · a2***",
       "preset_id": "p1",
       "preset_name": "日常对话",
       "index": 0,
-      "account": "acct2@example.test",
+      "account": "a2user@example.test",
       "gpu": "G4",
       "session_name": "cm-p1-m1-a1b2c3d4",
       "phase": "releasing",
@@ -460,7 +461,8 @@
       },
       "failure": null,
       "release_error": null,
-      "ended": null
+      "ended": null,
+      "takeover": null
     }
   ],
   "gateway": {
@@ -502,12 +504,12 @@
     {
       "kind": "low_balance",
       "message": "a2***@example.test 余额 9.40 低于阈值 10：按设置自动释放机器",
-      "anchor": "#acct-acct2"
+      "anchor": "#acct-a2user"
     },
     {
       "kind": "low_balance",
       "message": "a1***@example.test 余额 18.20 低于阈值 20：按设置只提醒",
-      "anchor": "#acct-acct1"
+      "anchor": "#acct-a1user"
     }
   ]
 }

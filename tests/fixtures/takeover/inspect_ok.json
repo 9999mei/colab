@@ -1,0 +1,20 @@
+{
+  "status": 200,
+  "body": {
+    "account": "a1user@example.test",
+    "endpoint": "m-s-web-a100",
+    "accelerator": "A100",
+    "gpu_name": "NVIDIA A100-SXM4-80GB",
+    "gpu_count": 1,
+    "vram_total_gib": 80.0,
+    "vram_used_gib": 0.0,
+    "ram_total_gib": 167.0,
+    "disk_total_gib": 235.62,
+    "disk_free_gib": 230.04,
+    "agent_deployment_id": null,
+    "leftovers": [],
+    "inspected_at": 1795420800.0,
+    "expires_at": 1795421400.0,
+    "refusal": null
+  }
+}

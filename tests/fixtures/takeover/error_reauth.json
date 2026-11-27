@@ -1,0 +1,10 @@
+{
+  "status": 409,
+  "body": {
+    "error": {
+      "code": "reauth_required",
+      "message": "账号 a1user@example.test 授权已过期，请先重新授权（刷新 Google 凭据失败：invalid_grant）",
+      "details": null
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "status": 409,
+  "body": {
+    "error": {
+      "code": "not_unmanaged",
+      "message": "这台机器正在释放：m-s-web-a100",
+      "details": null
+    }
+  }
+}

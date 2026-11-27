@@ -33,6 +33,18 @@ class RecordedCall:
     timeout: float | None = None
 
 
+def fresh_vm_answer(call: RecordedCall) -> CommandResult:
+    """A fresh VM as the manager's guarded VM commands see it (manager/vm.py): the bootstrap's leftover step finds
+    no agent directory, and once this deployment's directory is in place the idle-minutes write is done. Every
+    other command gets the empty answer."""
+    cmd = call.argv[-1] if call.argv else ""
+    if "/content/colab-agent/idle-minutes" in cmd:
+        return CommandResult(stdout='{"written": true}\n')
+    if "/content/colab-agent/plan.json" in cmd and "/proc/locks" in cmd:  # vm.clear_other_deployment
+        return CommandResult(stdout='{"result": "absent"}\n')
+    return CommandResult()
+
+
 class FakeRunner:
     """Controllable command runner recording all argv/env calls without spawning OS processes."""
 

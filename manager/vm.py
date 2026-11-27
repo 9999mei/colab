@@ -44,6 +44,44 @@ _REMOTE_CLEANUP_SMOKE_SCRIPT = "\n".join(
 
 comfy_user_dir = protocol.comfy_user_dir
 comfy_output_dir = protocol.comfy_output_dir
+# The agent's directory on the VM and what lives in it or beside it (agent/protocol.py), for the other VM
+# readers (manager/vm_inspect.py) that reach agent code only through this module.
+AGENT_DIR = protocol.AGENT_DIR
+AGENT_LOCK_PATH = f"{protocol.AGENT_DIR}/{protocol.LOCK_FILENAME}"
+AGENT_STATUS_PATH = f"{protocol.AGENT_DIR}/{protocol.STATUS_FILENAME}"
+# Paths outside the agent's directory that earlier deployments fill: weights, the shared ComfyUI runtime, and
+# ComfyUI's per-deployment I/O (agent/protocol.py:18-22).
+MODEL_CACHE_ROOTS = (
+    protocol.VLLM_MODELS_ROOT.rsplit("/", 1)[0],
+    protocol.COMFY_RUNTIME_ROOT,
+    protocol.COMFY_IO_ROOT,
+)
+
+# Run on the VM, inside other scripts: the pid holding the agent's exclusive flock, read from the kernel's
+# lock table (`/proc/locks`, Linux), never by taking the lock: a lock held even for an instant would make an
+# agent starting at that moment exit (agent/main.py acquire_lock). A line reads
+# `5: FLOCK  ADVISORY  WRITE 1234 00:40:293279 0 EOF` (major and minor in hex, inode in decimal); a waiter's
+# line reads `5: -> FLOCK …`, so its second field is `->` and it is never taken for the holder. None when the
+# lock file is missing (no agent ever started) or no one holds it. Reading the table can raise; the caller
+# reports that.
+LOCK_HOLDER_SRC = "\n".join(
+    [
+        "def lock_holder(lock_path, locks_path):",
+        "    try:",
+        "        st = os.stat(lock_path)",
+        "    except FileNotFoundError:",
+        "        return None",
+        "    key = '%02x:%02x:%d' % (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)",
+        "    with open(locks_path) as f:",
+        "        for line in f:",
+        "            fields = line.split()",
+        "            if len(fields) < 6:",
+        "                continue",
+        "            if fields[1] == 'FLOCK' and fields[3] == 'WRITE' and fields[5] == key:",
+        "                return int(fields[4])",
+        "    return None",
+    ]
+)
 # The one ComfyUI job rule (agent/protocol.py), re-exported so the manager reaches agent code only here.
 SMOKE_PREFIXES = protocol.SMOKE_PREFIXES
 is_smoke_job = protocol.is_smoke_job
@@ -374,19 +412,141 @@ def read_log(
         raise VmProtocolError(f"malformed read_log response: {exc}") from exc
 
 
-def write_idle_minutes(ssh: SshLink, target: MachineSshTarget, minutes: int) -> None:
-    """Atomically write /content/colab-agent/idle-minutes on the VM."""
+# Run on the VM: write idle-minutes only into a directory whose plan names this deployment, so nothing of a
+# deployment is ever written beside another deployment's state (clear_other_deployment's recognition depends
+# on it). Prints {"written": true} or {"written": false, "plan_deployment_id": <id or null>}.
+_REMOTE_WRITE_IDLE_SCRIPT = "\n".join(
+    [
+        "import json, os, sys",
+        "plan_path, dest, minutes, dep = sys.argv[1:5]",
+        "try:",
+        "    with open(plan_path) as f:",
+        "        doc = json.load(f)",
+        "    owner = doc.get('deployment_id') if isinstance(doc, dict) else None",
+        "except (OSError, ValueError):",
+        "    owner = None",
+        "if owner != dep:",
+        "    print(json.dumps({'written': False, 'plan_deployment_id': owner if isinstance(owner, str) else None}))",
+        "    sys.exit(0)",
+        "tmp = dest + '.tmp'",
+        "with open(tmp, 'w') as f:",
+        "    f.write('%d\\n' % int(minutes))",
+        "os.replace(tmp, dest)",
+        "print(json.dumps({'written': True}))",
+    ]
+)
+
+
+class AgentNotUploaded(VmProtocolError):
+    """The VM's agent directory does not (yet) hold this deployment's plan, so nothing of it is written there."""
+
+
+def write_idle_minutes(ssh: SshLink, target: MachineSshTarget, minutes: int, deployment_id: str) -> None:
+    """Atomically write /content/colab-agent/idle-minutes on the VM, only when the plan there is this
+    deployment's; otherwise AgentNotUploaded."""
     if isinstance(minutes, bool) or minutes not in ALLOWED_IDLE_MINUTES:
         raise ValueError(
             f"idle_minutes must be one of {ALLOWED_IDLE_MINUTES}, got {minutes!r}"
         )
     dest = f"{protocol.AGENT_DIR}/{protocol.IDLE_MINUTES_FILENAME}"
-    tmp = f"{dest}.tmp"
+    plan = f"{protocol.AGENT_DIR}/{protocol.PLAN_FILENAME}"
     cmd = (
-        f"printf '%d\\n' {minutes} > {shlex.quote(tmp)} && "
-        f"mv -f {shlex.quote(tmp)} {shlex.quote(dest)}"
+        f"python3 -c {shlex.quote(_REMOTE_WRITE_IDLE_SCRIPT)} "
+        f"{shlex.quote(plan)} {shlex.quote(dest)} {int(minutes)} {shlex.quote(deployment_id)}"
     )
-    ssh.run(target, cmd, timeout=15.0)
+    out = ssh.run(target, cmd, timeout=15.0)
+    try:
+        doc = json.loads(out)
+        written = doc["written"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise VmProtocolError(f"malformed write_idle_minutes response: {exc}; output: {out[:200]!r}") from exc
+    if written is not True:
+        raise AgentNotUploaded(
+            f"VM 上的代理目录还不是部署 {deployment_id} 的（plan.json 属于 {doc.get('plan_deployment_id')!r}）"
+        )
+
+
+# Run on the VM before a deployment's first launch: empty the agent's directory when what is there belongs to
+# a different deployment, i.e. its plan.json names another deployment or there is none. Kept: the directory
+# of this deployment (its plan names it), and everything outside the directory (the model caches). Never
+# removes anything under an agent that still holds its lock. Prints one JSON object with "result":
+# absent | own | foreign_agent (+ pid) | cleared (+ removed: names) | error (+ error).
+_REMOTE_CLEAR_OTHER_SCRIPT = "\n".join(
+    [
+        "import json, os, shutil, sys",
+        LOCK_HOLDER_SRC,
+        "agent_dir, plan_path, lock_path, locks_path, dep = sys.argv[1:6]",
+        "if not os.path.isdir(agent_dir):",
+        "    print(json.dumps({'result': 'absent'}))",
+        "    sys.exit(0)",
+        "try:",
+        "    with open(plan_path) as f:",
+        "        doc = json.load(f)",
+        "    owner = doc.get('deployment_id') if isinstance(doc, dict) else None",
+        "except (OSError, ValueError):",
+        "    owner = None",
+        "if owner == dep:",
+        "    print(json.dumps({'result': 'own'}))",
+        "    sys.exit(0)",
+        "try:",
+        "    pid = lock_holder(lock_path, locks_path)",
+        "except (OSError, ValueError) as e:",
+        "    print(json.dumps({'result': 'error', 'error': 'cannot read the lock table: %s' % e}))",
+        "    sys.exit(0)",
+        "if pid is not None:",
+        "    print(json.dumps({'result': 'foreign_agent', 'pid': pid}))",
+        "    sys.exit(0)",
+        "removed = []",
+        "for name in sorted(os.listdir(agent_dir)):",
+        "    path = os.path.join(agent_dir, name)",
+        "    if os.path.isdir(path) and not os.path.islink(path):",
+        "        shutil.rmtree(path)",
+        "    else:",
+        "        os.unlink(path)",
+        "    removed.append(name)",
+        "print(json.dumps({'result': 'cleared', 'removed': removed}))",
+    ]
+)
+
+
+@dataclass(frozen=True)
+class ClearResult:
+    result: str  # absent | own | foreign_agent | cleared
+    pid: int | None = None  # foreign_agent: the pid holding the agent's lock
+    removed: tuple[str, ...] = ()  # cleared: the entries removed from the agent's directory
+
+
+def clear_other_deployment(ssh: SshLink, target: MachineSshTarget, deployment_id: str) -> ClearResult:
+    """Remove from the VM's agent directory whatever a different deployment left there (see the script's
+    comment). Raises VmProtocolError when the lock table could not be read or the answer is malformed."""
+    cmd = (
+        f"python3 -c {shlex.quote(_REMOTE_CLEAR_OTHER_SCRIPT)} "
+        + " ".join(
+            shlex.quote(a)
+            for a in (
+                protocol.AGENT_DIR,
+                f"{protocol.AGENT_DIR}/{protocol.PLAN_FILENAME}",
+                AGENT_LOCK_PATH,
+                "/proc/locks",
+                deployment_id,
+            )
+        )
+    )
+    out = ssh.run(target, cmd, timeout=30.0)
+    try:
+        doc = json.loads(out)
+        result = doc["result"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise VmProtocolError(f"malformed clear_other_deployment response: {exc}; output: {out[:200]!r}") from exc
+    if result in ("absent", "own"):
+        return ClearResult(result=result)
+    if result == "foreign_agent" and isinstance(doc.get("pid"), int):
+        return ClearResult(result=result, pid=doc["pid"])
+    if result == "cleared" and isinstance(doc.get("removed"), list) and all(isinstance(n, str) for n in doc["removed"]):
+        return ClearResult(result=result, removed=tuple(doc["removed"]))
+    if result == "error":
+        raise VmProtocolError(f"无法判断 VM 上的代理目录是否可以清理：{doc.get('error')}")
+    raise VmProtocolError(f"malformed clear_other_deployment response: {out[:200]!r}")
 
 
 def cleanup_smoke_outputs(

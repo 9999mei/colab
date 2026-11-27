@@ -6,10 +6,14 @@ from __future__ import annotations
 
 import io
 import os
+import tempfile
 import unittest
 from contextlib import redirect_stderr
+from pathlib import Path
 from unittest import mock
 
+from manager.deploy_models import verify_llm_identity
+from tests.fixtures.fakes import start_unix_http_server
 from tests.real import llm_answers as answers
 from tests.real import test_real_llm_gpu as llm
 
@@ -48,6 +52,15 @@ class TestAnswerChecks(unittest.TestCase):
         for name, events in broken.items():
             with self.subTest(name), self.assertRaises(AssertionError):
                 llm.anthropic_stream(answers.anthropic_sse(events))
+
+    def test_the_stand_in_passes_the_managers_identity_check_for_its_model_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sock = Path(td) / "inst.sock"
+            server = start_unix_http_server(sock, answers.Instance)
+            self.addCleanup(server.close)
+            self.assertTrue(verify_llm_identity(sock, llm.SERVED, answers.MAX_MODEL_LEN))
+            self.assertFalse(verify_llm_identity(sock, llm.SERVED, answers.MAX_MODEL_LEN + 1))
+            self.assertFalse(verify_llm_identity(sock, "qwen3.8-27b", None))
 
     def test_a_tool_call_must_be_one_well_formed_call_of_the_offered_tool(self) -> None:
         name, city = llm.TOOL["function"]["name"], llm.TOOL_PROMPT[1]

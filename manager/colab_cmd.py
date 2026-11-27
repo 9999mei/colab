@@ -250,3 +250,18 @@ def new_error_cause(output: str) -> str:
         return f"{final[0]}: {final[1]}"
     rest = [line.strip() for line in output.splitlines() if line.strip()]
     return rest[-1] if rest else ""
+
+
+# What the `colab ssh --proxy-mode` bridge of google-colab-cli 0.8.0 prints when the runtime refuses the WebSocket
+# upgrade because its one SSH session is taken (HTTP 429; commands/ssh.py:331-341, printed with this prefix at
+# :384; recorded in tests/fixtures/colab_new/ssh_*.txt by scripts/gate/colab_new_outputs.py). ssh carries the
+# bridge's stderr as its own.
+_SSH_SLOT_BUSY_LINES = (
+    "[colab] Already-active SSH session (HTTP 429)",
+    "[colab] SSH session limit reached (HTTP 429)",
+)
+
+
+def ssh_slot_busy(stderr: str) -> bool:
+    """True when the CLI says the machine's SSH session is taken: one of its own two lines, at a line's start."""
+    return any(line.startswith(_SSH_SLOT_BUSY_LINES) for line in stderr.splitlines())

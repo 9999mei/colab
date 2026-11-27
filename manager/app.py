@@ -5,16 +5,17 @@ from __future__ import annotations
 import os
 import secrets
 import socket
+import sys
 import time
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from manager import apitest, colab_lib, netinfo, notify, release
+from manager import apitest, colab_lib, netinfo, notify, release, takeover
 from manager.accounts import AccountManager, mask_email
 from manager.apitest import ApiTestError
-from manager.catalog import CatalogStore, reasons_summary
+from manager.catalog import CatalogStore, GpuSpec, reasons_summary
 from manager.catalog_edit import CatalogEditor
 from manager.colab_lib import ServerAssignment
 from manager.comfy_listeners import ComfyUiListeners
@@ -35,6 +36,7 @@ from manager.contract import (
     DeployResponse,
     ErrorCode,
     FitView,
+    InspectionView,
     GatewayKeyView,
     GatewayTestRequest,
     GatewayView,
@@ -56,6 +58,7 @@ from manager.contract import (
     PresetCreateResponse,
     PresetDeployActionView,
     PresetDraft,
+    PresetMachineDraft,
     PresetMachineView,
     PresetStatus,
     PresetView,
@@ -64,15 +67,16 @@ from manager.contract import (
     TERMINAL_PHASES,
     TestResult,
     ThresholdAction,
+    TakeoverRequest,
     TodoKind,
     TodoView,
-    UnmanagedReleaseRequest,
+    UnmanagedRef,
     UnmanagedReleaseResponse,
     UnmanagedView,
     VideoTestResult,
 )
-from manager.deploy import DeployManager, MachineRecord
-from manager.deploy_models import MachineInstanceRecord
+from manager.deploy import DeployManager, MachineRecord, Taken
+from manager.deploy_models import MachineInstanceRecord, TakeoverFacts
 from manager.gateway import GatewayKeyStore, GatewayServer
 from manager.generate import GENERATE_KINDS, GenerateService
 from manager.hf_resolve import Resolver
@@ -82,9 +86,19 @@ from manager.page_access import PageAccess, SettingNotSaved
 from manager.presets import PresetManager, PresetRecord, same_draft
 from manager.ssh_link import SshLink
 from manager.store import JsonStore
+from manager.takeover import TakeoverService
 
 
-def _account_anchor(email: str) -> str:
+def unmanaged_todo_message(email: str, count: int, accelerators: list[str]) -> str:
+    """The to-do for an account's unmanaged machines; it states the rule that the manager never releases them."""
+    gpu_txt = "、".join(sorted(set(accelerators)))
+    return (
+        f"{mask_email(email)} 有 {count} 台未受管理机器（{gpu_txt}），仍在计费；"
+        "管理器不会自动释放它们（余额低于阈值时也不会），请接管或释放"
+    )
+
+
+def account_anchor(email: str) -> str:
     local = email.split("@", 1)[0]
     safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in local)
     return f"#acct-{safe or 'account'}"
@@ -174,6 +188,15 @@ class ManagerApp:
         self.listeners = ComfyUiListeners(lan_enabled=self.page_access.enabled)
         self.page_access.add_cut(self.listeners.close_lan_connections)
         deploy.observe_routes(self.listeners.apply)
+        self.takeovers = TakeoverService(
+            config=config,
+            ssh=ssh,
+            account_emails=accounts.list_emails,
+            refresh_account=self._refresh_account,
+            listed_unmanaged=self._listed_unmanaged,
+            is_being_released=deploy.is_being_released,
+            log_fn=lambda msg: print(f"[takeover] {msg}", file=sys.stderr),
+        )
 
     @classmethod
     def from_config(
@@ -247,6 +270,7 @@ class ManagerApp:
         self._self_check_fn()
         self.catalog_store.reload()
         self.accounts.import_keyring_once(export_fn=self._export_keyring_fn)
+        self.takeovers.sweep()  # before any request: what an inspection interrupted by a crash left
         self.deploy.startup_adopt()
         self.listeners.start()
         self.deploy.refresh_routes()
@@ -286,7 +310,7 @@ class ManagerApp:
 
         placement_facts = self.accounts.placement_facts(
             managed_endpoints_by_account=managed_by_acct,
-            in_alloc_window=self.deploy.is_in_allocation_window,
+            hidden=self.deploy.adoptable_by_waiting_allocation,
         )
         account_views = self.accounts.views(
             catalog=self.catalog_store.last_good,
@@ -380,13 +404,14 @@ class ManagerApp:
             for a in self.accounts.unmanaged_assignments(
                 email,
                 managed_endpoints=managed_eps,
-                in_alloc_window=self.deploy.is_in_allocation_window,
+                hidden=self.deploy.adoptable_by_waiting_allocation,
             ):
                 unmanaged_views.append(
                     UnmanagedView(
                         account=email,
                         accelerator=a.accelerator or "UNKNOWN",
                         endpoint=a.endpoint,
+                        takeover=takeover.offered(a.accelerator),
                     )
                 )
 
@@ -421,7 +446,7 @@ class ManagerApp:
             )
 
         for acct in accounts:
-            anchor = _account_anchor(acct.email)
+            anchor = account_anchor(acct.email)
             if acct.auth == AuthStatus.reauth_required:
                 todos.append(
                     TodoView(
@@ -487,11 +512,10 @@ class ManagerApp:
             for u in unmanaged:
                 accels.setdefault(u.account, []).append(u.accelerator)
             for email, cnt in sorted(counts.items()):
-                gpu_txt = "、".join(sorted(set(accels[email])))
                 todos.append(
                     TodoView(
                         kind=TodoKind.unmanaged,
-                        message=f"{mask_email(email)} 存在 {cnt} 台未受管理机器（{gpu_txt}），可能仍在计费",
+                        message=unmanaged_todo_message(email, cnt, accels[email]),
                         anchor="#unmanaged",
                     )
                 )
@@ -550,7 +574,7 @@ class ManagerApp:
 
         placement_facts = self.accounts.placement_facts(
             managed_endpoints_by_account=self.deploy.managed_endpoints_by_account(),
-            in_alloc_window=self.deploy.is_in_allocation_window,
+            hidden=self.deploy.adoptable_by_waiting_allocation,
         )
         return self.presets.check(
             pure_draft,
@@ -607,34 +631,25 @@ class ManagerApp:
             raise ApiError(ErrorCode.internal, str(exc)) from exc
         return self.page_access.view(self._lan_ip_fn())
 
-    def release_unmanaged(self, req: UnmanagedReleaseRequest) -> UnmanagedReleaseResponse:
+    def release_unmanaged(self, req: UnmanagedRef) -> UnmanagedReleaseResponse:
         """Synchronously release an unmanaged endpoint on the HTTP worker thread (M1)."""
         cfg = self.accounts.get_config(req.account)
         email = cfg.email
         facts = self.accounts.get_facts(email)
-        managed_eps = self.deploy.managed_endpoints_by_account().get(email, frozenset())
-        unmanaged = self.accounts.unmanaged_assignments(
-            email,
-            managed_endpoints=managed_eps,
-            in_alloc_window=self.deploy.is_in_allocation_window,
-        )
-        in_unmanaged = any(a.endpoint == req.endpoint for a in unmanaged)
-
-        res = release.unassign_endpoint(
-            account=email,
-            endpoint=req.endpoint,
-            cred_path=self.config.account_cred_path(email),
-            is_managed_or_in_window=self.deploy.is_managed_or_in_window(email, req.endpoint),
-            in_unmanaged_list=in_unmanaged,
-            auth_expired=(facts.auth == AuthStatus.reauth_required),
-            unassign_fn=self._unassign_fn,
-            list_fn=self._list_fn,
-        )
-
-        if res.assignments_after is not None:
-            fresh = list(res.assignments_after)
-            self.accounts.record_facts(email, assignments=fresh)
-            self.deploy.observe_assignments(email, fresh)
+        listed = next((a for a in facts.server_assignments or () if a.endpoint == req.endpoint), None)
+        with self.deploy.unmanaged_release(email, req.endpoint, listed) as (managed_or_hidden, in_unmanaged):
+            res = release.unassign_endpoint(
+                account=email,
+                endpoint=req.endpoint,
+                cred_path=self.config.account_cred_path(email),
+                is_managed_or_in_window=managed_or_hidden,
+                in_unmanaged_list=in_unmanaged,
+                auth_expired=(facts.auth == AuthStatus.reauth_required),
+                unassign_fn=self._unassign_fn,
+                list_fn=self._list_fn,
+            )
+            if res.assignments_after is not None:
+                self._record_list(email, list(res.assignments_after))
 
         if not res.released:
             raise ApiError(
@@ -642,6 +657,74 @@ class ManagerApp:
                 res.error or f"释放未受管理机器 {req.endpoint} 失败",
             )
         return UnmanagedReleaseResponse(released=True)
+
+    def _record_list(self, email: str, fresh: list[ServerAssignment]) -> None:
+        """A fresh list of the account, written where it is read: the account's facts and the records."""
+        self.accounts.record_facts(email, assignments=fresh)
+        self.deploy.observe_assignments(email, fresh)
+
+    def _refresh_account(self, email: str) -> list[ServerAssignment]:
+        """List the account now and record it: the fresh look the inspection and the take-over take."""
+        try:
+            fresh = list(self._list_fn(self.config.account_cred_path(email)))
+        except colab_lib.AuthExpiredError as exc:
+            self.accounts.record_facts(email, auth=AuthStatus.reauth_required)
+            self.deploy.observe_auth_expired(email)
+            raise ApiError(ErrorCode.reauth_required, f"账号 {email} 授权已过期，请先重新授权（{exc}）") from exc
+        except Exception as exc:  # noqa: BLE001 - any other failure to list is the account API's answer
+            raise ApiError(ErrorCode.upstream, f"读取账号 {email} 的机器列表失败：{exc}") from exc
+        self._record_list(email, fresh)
+        return fresh
+
+    def _listed_unmanaged(self, email: str, endpoint: str) -> ServerAssignment | None:
+        """The machine as the unmanaged list shows it now (recorded facts; no request)."""
+        unmanaged = self.accounts.unmanaged_assignments(
+            email,
+            managed_endpoints=self.deploy.managed_endpoints_by_account().get(email, set()),
+            hidden=self.deploy.adoptable_by_waiting_allocation,
+        )
+        return next((a for a in unmanaged if a.endpoint == endpoint), None)
+
+    @staticmethod
+    def _takeover_draft(email: str, req: TakeoverRequest, accelerator: str) -> PresetDraft:
+        """The one-machine deployment a take-over is judged and started as: no preset, the listed accelerator."""
+        return PresetDraft(
+            name=req.name,
+            idle_minutes=req.idle_minutes,
+            machines=[PresetMachineDraft(account=email, gpu=accelerator, models=list(req.models))],
+        )
+
+    def inspect_unmanaged(self, req: UnmanagedRef) -> InspectionView:
+        """Measure an unmanaged machine (synchronously on the HTTP worker thread, as the release does)."""
+        email = self.accounts.get_config(req.account).email
+        return self.takeovers.inspect(email, req.endpoint).view()
+
+    def check_takeover(self, req: TakeoverRequest) -> FitView:
+        """The take-over's fit on the measured figure of the machine's kept inspection."""
+        email = self.accounts.get_config(req.account).email
+        assignment, figure = self.takeovers.check_figure(email, req.endpoint)
+        placement_facts = self.accounts.placement_facts(
+            managed_endpoints_by_account=self.deploy.managed_endpoints_by_account(),
+            hidden=self.deploy.adoptable_by_waiting_allocation,
+        )
+        return self.presets.check(
+            self._takeover_draft(email, req, assignment.accelerator),
+            catalog=self.catalog_store.last_good,
+            catalog_error=self.catalog_store.error,
+            accounts=placement_facts,
+            active_machines=self.deploy.active_machine_infos(),
+            measured={0: figure},
+        )
+
+    def take_over(self, req: TakeoverRequest) -> DeployResponse:
+        """Take over the inspected machine and start deploying on it; waits first for a running inspection of it."""
+        email = self.accounts.get_config(req.account).email
+
+        def claim(assignment: ServerAssignment, figure: GpuSpec, facts: TakeoverFacts) -> str:
+            draft = self._takeover_draft(email, req, assignment.accelerator)
+            return self.deploy.take_over(draft, Taken(assignment, figure, facts))
+
+        return DeployResponse(machine_ids=[self.takeovers.take_over(email, req.endpoint, claim)], preset_id=None)
 
     # ---------- Gateway & catalog ----------
 

@@ -265,9 +265,10 @@ class AccountManager:
         email: str,
         *,
         managed_endpoints: Set[str],
-        in_alloc_window: Callable[[str, str], bool],
+        hidden: Callable[[str, ServerAssignment], bool],
     ) -> list[ServerAssignment]:
-        """Return server assignments for `email` that are not managed and not in an alloc window."""
+        """Server assignments of `email` that no record manages and that `hidden` does not hide (one a waiting
+        allocation could adopt: DeployManager.adoptable_by_waiting_allocation)."""
         norm = email.strip().lower()
         facts = self.get_facts(norm)
         if facts.server_assignments is None:
@@ -275,14 +276,14 @@ class AccountManager:
         return [
             a
             for a in facts.server_assignments
-            if a.endpoint not in managed_endpoints and not in_alloc_window(norm, a.endpoint)
+            if a.endpoint not in managed_endpoints and not hidden(norm, a)
         ]
 
     def placement_facts(
         self,
         *,
         managed_endpoints_by_account: Mapping[str, Set[str]],
-        in_alloc_window: Callable[[str, str], bool],
+        hidden: Callable[[str, ServerAssignment], bool],
     ) -> dict[str, AccountFacts]:
         """Build pure AccountFacts snapshots consumed by placement.fit()."""
         out: dict[str, AccountFacts] = {}
@@ -296,7 +297,7 @@ class AccountManager:
                     self.unmanaged_assignments(
                         email,
                         managed_endpoints=managed_eps,
-                        in_alloc_window=in_alloc_window,
+                        hidden=hidden,
                     )
                 )
             out[email] = AccountFacts(

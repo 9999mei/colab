@@ -1,0 +1,2 @@
+exit=1
+[colab] SSH session limit reached (HTTP 429): 1 of 1 SSH sessions in use on this runtime. Close another `colab ssh` or IDE connection to it and retry. The limit depends on your Colab plan.

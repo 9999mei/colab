@@ -159,6 +159,7 @@ class ErrorCode(StrEnum):
     catalog_invalid = "catalog_invalid"
     not_offered = "not_offered"
     upstream_rejected = "upstream_rejected"
+    inspection_required = "inspection_required"  # a take-over needs a fresh inspection of the machine
 
 
 ERROR_STATUS: dict[ErrorCode, int] = {
@@ -185,6 +186,7 @@ ERROR_STATUS: dict[ErrorCode, int] = {
     ErrorCode.catalog_invalid: 422,
     ErrorCode.not_offered: 409,
     ErrorCode.upstream_rejected: 422,
+    ErrorCode.inspection_required: 409,
 }
 
 ROUTE_PREFIX: dict[ModelKind, str] = {
@@ -317,9 +319,21 @@ class IdleUpdateRequest(ContractModel):
     idle_minutes: IdleMinutes
 
 
-class UnmanagedReleaseRequest(ContractModel):
+class UnmanagedRef(ContractModel):
+    """One machine of the unmanaged list: its release and its inspection."""
+
     account: str = Field(min_length=1)
     endpoint: str = Field(min_length=1)
+
+
+class TakeoverRequest(ContractModel):
+    """Take over an inspected unmanaged machine and deploy `models` on it (its check uses the same body)."""
+
+    account: str = Field(min_length=1)
+    endpoint: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=40)  # as PresetDraft.name
+    idle_minutes: IdleMinutes
+    models: list[str] = Field(min_length=1)
 
 
 class UnmanagedReleaseResponse(ContractModel):
@@ -719,6 +733,16 @@ class EndedView(ContractModel):
     reason: str
 
 
+class TakeoverView(ContractModel):
+    """A machine taken over from the Colab web page: its hardware as the inspection measured it."""
+
+    gpu_name: str
+    vram_gib: float  # measured total
+    ram_gib: float
+    disk_free_gib: float  # at the inspection
+    inspected_at: float  # Unix timestamp (seconds)
+
+
 class MachineView(ContractModel):
     id: str
     label: str  # as the gateway tab shows the machine
@@ -742,6 +766,7 @@ class MachineView(ContractModel):
     failure: FailureView | None = None
     release_error: str | None = None
     ended: EndedView | None = None
+    takeover: TakeoverView | None = None  # set only for a machine taken over from the web page
 
 
 class BaseUrlsView(ContractModel):
@@ -785,6 +810,29 @@ class UnmanagedView(ContractModel):
     account: str
     accelerator: str
     endpoint: str
+    takeover: ActionView  # offered for take-over, or why not (decided from the account list alone)
+
+
+class InspectionView(ContractModel):
+    """What the inspection of an unmanaged machine measured, and whether it can be taken over."""
+
+    account: str
+    endpoint: str
+    accelerator: str  # as the account list carries it
+    gpu_name: str | None  # null when no NVIDIA GPU answered
+    gpu_count: int = Field(ge=0)
+    vram_total_gib: float | None  # of the first GPU; null when no GPU answered
+    vram_used_gib: float | None
+    ram_total_gib: float
+    disk_total_gib: float
+    disk_free_gib: float
+    # an agent holds its lock (the kernel's lock table): its status file's deployment id; null when no agent
+    # holds it, or its status file names none (the refusal says an agent runs either way)
+    agent_deployment_id: str | None
+    leftovers: list[str]  # non-empty among /content/colab-agent, /content/models, /content/comfy-*
+    inspected_at: float  # Unix timestamp (seconds)
+    expires_at: float  # inspected_at + 600
+    refusal: str | None  # why it cannot be taken over; null = it can
 
 
 class TodoView(ContractModel):

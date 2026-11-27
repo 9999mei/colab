@@ -235,7 +235,7 @@ class TestMonitor(unittest.TestCase):
             unmanaged = accounts.unmanaged_assignments(
                 "a1@example.test",
                 managed_endpoints=deploy.managed_endpoints_by_account().get("a1@example.test", set()),
-                in_alloc_window=deploy.is_in_allocation_window,
+                hidden=deploy.adoptable_by_waiting_allocation,
             )
             self.assertEqual([u.endpoint for u in unmanaged], ["m-s-orphan"])
 

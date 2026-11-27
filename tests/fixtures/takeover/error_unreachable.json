@@ -1,0 +1,10 @@
+{
+  "status": 503,
+  "body": {
+    "error": {
+      "code": "vm_unreachable",
+      "message": "检查这台机器失败：ssh failed (rc=255): [colab] Already-active SSH session (HTTP 429): another `colab ssh` is connected to this runtime. Disconnect it and retry.",
+      "details": null
+    }
+  }
+}

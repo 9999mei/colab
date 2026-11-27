@@ -6,6 +6,33 @@
 
   const POLL_MS = 2000;
   const CHECK_DEBOUNCE_MS = 180;
+  const INSPECT_WAIT_TEXT = "正在连接这台机器并检查硬件，通常约 40 秒，最长 3 分钟左右";
+  // The idle choice a dialog opens with when nothing (a preset) supplies one.
+  const BLANK_IDLE_MINUTES = 30;
+  // Per dialog mode: the fit box's verdict lines, its hint while a choice is missing, and the submit button.
+  const MODAL_MODE_TEXTS = {
+    deploy: {
+      fitOk: "✓ 后端核算通过，可立即部署",
+      fitNo: "✗ 后端核算未通过，不能部署：",
+      incomplete: "请为每台机器选择账号、GPU 及至少 1 个模型，后端将自动核算放置条件。",
+      submit: "确定部署",
+      saving: "提交部署中…",
+    },
+    takeover: {
+      fitOk: "✓ 后端核算通过，可立即接管",
+      fitNo: "✗ 后端核算未通过，不能接管：",
+      incomplete: "请至少选择 1 个模型，后端将自动核算放置条件。",
+      submit: "确定接管",
+      saving: "提交接管中…",
+    },
+    edit: {
+      fitOk: "✓ 后端核算通过，可保存预设",
+      fitNo: "✗ 存在放置问题（仍可保存预设，但不能部署）：",
+      incomplete: "请为每台机器选择账号、GPU 及至少 1 个模型，后端将自动核算放置条件。",
+      submit: "保存预设",
+      saving: "保存中…",
+    },
+  };
   const KIND_ORDER = ["llm", "image", "video"];
   const TABS = ["running", "generate", "presets", "accounts", "gateway", "catalog"];
   const LEGACY_RUNNING_TABS = new Set(["deploy", "overview"]);
@@ -322,16 +349,17 @@
     idleErrors: new Map(),
     idleBusy: new Set(),
     unmanagedErrors: new Map(),
-    unmanagedBusy: new Set(),
+    unmanagedBusy: new Map(), // unmanagedKey -> "inspect" | "release"
     logs: new Map(), // mid -> { next, truncated, inFlight, lines, error }
     oauth: { flowId: null, url: null, reauthEmail: null, reauthMasked: null, loading: false, submitting: false },
     gateway: { revealedKey: null, busy: false, testingModel: null },
     modal: {
       open: false,
-      mode: "deploy", // "deploy" | "edit"
+      mode: "deploy", // "deploy" | "edit" | "takeover"
       presetId: null,
+      inspection: null, // takeover mode: the InspectionView the dialog was opened from
       name: "",
-      idleMinutes: 30,
+      idleMinutes: BLANK_IDLE_MINUTES,
       machines: [],
       updatePreset: false,
       fit: null,
@@ -720,16 +748,25 @@
     renderDrawer(state, accountMap, gpuMap);
   }
 
+  // A machine taken over from the web page shows the VRAM its inspection measured; any other, the catalog's
+  // figure for its GPU. `takeover` is absent on a manager that predates take-over: treated as not taken over.
+  function machineVramGib(m, gpuMap) {
+    if (m.takeover) return m.takeover.vram_gib;
+    const gpuInfo = gpuMap.get(m.gpu);
+    return gpuInfo ? gpuInfo.vram_gib : null;
+  }
+
   function patchMachineRow(row, m, accountMap, gpuMap, now) {
     row.id = `m-${m.id}`;
     row.dataset.machineId = m.id;
     const isSel = ui.drawerMachineId === m.id;
     row.classList.toggle("is-selected", isSel);
 
-    const gpuInfo = gpuMap.get(m.gpu);
-    const vramLabel = gpuInfo ? ` · ${fmtNum(gpuInfo.vram_gib)}G` : "";
+    const vramGib = machineVramGib(m, gpuMap);
+    const vramLabel = vramGib !== null ? ` · ${fmtNum(vramGib)}G` : "";
     slot(row, "mr-title").textContent = m.preset_name;
     slot(row, "mr-gpu").textContent = `${m.gpu}${vramLabel}`;
+    setVis(slot(row, "mr-takeover-tag"), Boolean(m.takeover));
 
     const modelsWrap = slot(row, "mr-models");
     modelsWrap.textContent = "";
@@ -1003,8 +1040,8 @@
     drawer.dataset.machineId = m.id;
 
     const now = nowSec();
-    const gpuInfo = gpuMap.get(m.gpu);
-    slot(drawer, "dr-title").textContent = `${m.preset_name} · ${m.gpu}${gpuInfo ? ` ${fmtNum(gpuInfo.vram_gib)}G` : ""}`;
+    const vramGib = machineVramGib(m, gpuMap);
+    slot(drawer, "dr-title").textContent = `${m.preset_name} · ${m.gpu}${vramGib !== null ? ` ${fmtNum(vramGib)}G` : ""}`;
 
     const pMeta = enumMeta(MACHINE_PHASE_META, m.phase);
     setTag(slot(drawer, "dr-phase"), pMeta.text, pMeta.cls);
@@ -1331,10 +1368,24 @@
       slot(row, "um-account").textContent = maskedAccount(u.account, accountMap);
       slot(row, "um-endpoint").textContent = u.endpoint;
 
+      const busy = ui.unmanagedBusy.get(k); // undefined | "inspect" | "release"
       const btn = qs(row, '[data-action="release-unmanaged"]');
-      const busy = ui.unmanagedBusy.has(k);
-      btn.disabled = busy;
-      btn.textContent = busy ? "释放中…" : "释放";
+      btn.disabled = Boolean(busy);
+      btn.textContent = busy === "release" ? "释放中…" : "释放";
+
+      // `takeover` is absent on a manager that predates take-over: neither the button nor a reason shows.
+      const offer = u.takeover;
+      const takeBtn = slot(row, "um-takeover");
+      setVis(takeBtn, Boolean(offer && offer.allowed));
+      takeBtn.disabled = Boolean(busy);
+      takeBtn.textContent = busy === "inspect" ? "检查中…" : "接管并部署";
+      // The muted text beside the button: what the running inspection is doing, else why take-over is not offered.
+      const inspecting = busy === "inspect";
+      const refused = Boolean(offer && !offer.allowed);
+      const reasonEl = slot(row, "um-takeover-reason");
+      reasonEl.textContent = inspecting ? INSPECT_WAIT_TEXT : refused ? offer.reason : "";
+      setVis(reasonEl, inspecting || refused);
+
       showError(slot(row, "um-error"), ui.unmanagedErrors.get(k));
       return k;
     });
@@ -1469,8 +1520,14 @@
     const account = firstAcct ? firstAcct.email : "";
     const elig = firstAcct && firstAcct.gpus && firstAcct.gpus.find((g) => g.eligible);
     const gpu = (elig && elig.id) || (st && st.catalog.gpus[0] && st.catalog.gpus[0].id) || "";
+    return { account, gpu, models: defaultModalModels(), sourceMachineId: null };
+  }
+
+  // A new machine card starts with the catalog's first model checked.
+  function defaultModalModels() {
+    const st = ui.state;
     const firstModel = st && st.catalog.models[0] ? st.catalog.models[0].id : null;
-    return { account, gpu, models: firstModel ? [firstModel] : [], sourceMachineId: null };
+    return firstModel ? [firstModel] : [];
   }
 
   function applySourcePresetToModal(presetId) {
@@ -1492,7 +1549,7 @@
     } else {
       const def = makeDefaultModalMachine();
       ui.modal.name = def.gpu ? `临时部署 · ${def.gpu}` : "临时部署";
-      ui.modal.idleMinutes = 30;
+      ui.modal.idleMinutes = BLANK_IDLE_MINUTES;
       ui.modal.machines = [def];
       ui.modal.fit = null;
     }
@@ -1527,7 +1584,7 @@
     ui.modal.presetId = preset ? preset.id : null;
     ui.modal.updatePreset = false;
     ui.modal.name = preset ? preset.name : "";
-    ui.modal.idleMinutes = preset ? preset.idle_minutes : 30;
+    ui.modal.idleMinutes = preset ? preset.idle_minutes : BLANK_IDLE_MINUTES;
     ui.modal.machines = preset
       ? preset.machines.map((pm) => ({ account: pm.account, gpu: pm.gpu, models: [...pm.models], sourceMachineId: null }))
       : [makeDefaultModalMachine()];
@@ -1536,19 +1593,73 @@
     scheduleModalCheck(true);
   }
 
+  // Take-over mode: a one-off deployment of exactly the inspected machine. No preset, no account or GPU choice,
+  // no added machine; `gpu` carries the accelerator the account list reports so the card counts as complete.
+  function openTakeoverModal(inspection) {
+    if (!ui.state) return;
+    clearTimeout(ui.modal.checkTimer);
+    ui.modal.open = true;
+    ui.modal.mode = "takeover";
+    ui.modal.saving = false;
+    ui.modal.checking = false;
+    ui.modal.error = null;
+    ui.modal.presetId = null;
+    ui.modal.updatePreset = false;
+    ui.modal.inspection = inspection;
+    ui.modal.name = `网页 ${inspection.accelerator}`;
+    ui.modal.idleMinutes = BLANK_IDLE_MINUTES;
+    ui.modal.machines = [
+      { account: inspection.account, gpu: inspection.accelerator, models: defaultModalModels(), sourceMachineId: null },
+    ];
+    ui.modal.fit = null;
+    renderModal(true);
+    scheduleModalCheck(true);
+  }
+
+  // A take-over answered `inspection_required`: the dialog closes and the row shows the manager's message, so
+  // the user starts a new inspection; nothing is retried here.
+  function returnTakeoverToInspection(message) {
+    const key = unmanagedKey(ui.modal.inspection);
+    closeModal();
+    ui.unmanagedErrors.set(key, message);
+    if (ui.state) rerenderRunning();
+  }
+
   function closeModal() {
     clearTimeout(ui.modal.checkTimer);
     ui.modal.open = false;
     ui.modal.saving = false;
     ui.modal.error = null;
     ui.modal.fit = null;
+    ui.modal.inspection = null;
     setVis(slot(document, "deploy-modal"), false);
   }
 
-  function buildModalCheckPayload() {
-    const rawName = ui.modal.name.trim();
+  // The check runs while the name may still be blank or too long; it takes a stand-in so the fit still shows.
+  function checkName() {
+    return (ui.modal.name.trim() || "临时部署").slice(0, 40);
+  }
+
+  // TakeoverRequest: the body of both the take-over check and the take-over itself.
+  function buildTakeoverPayload(name) {
+    const insp = ui.modal.inspection;
     return {
-      name: (rawName || "临时部署").slice(0, 40),
+      account: insp.account,
+      endpoint: insp.endpoint,
+      name,
+      idle_minutes: Number(ui.modal.idleMinutes),
+      models: [...ui.modal.machines[0].models],
+    };
+  }
+
+  function modalCheckRequest() {
+    if (ui.modal.mode === "takeover") return ["/api/unmanaged/takeover/check", buildTakeoverPayload(checkName())];
+    return ["/api/presets/check", buildModalCheckPayload()];
+  }
+
+  function buildModalCheckPayload() {
+    return {
+      name: checkName(),
       idle_minutes: Number(ui.modal.idleMinutes),
       machines: ui.modal.machines.map((m) => ({ account: m.account, gpu: m.gpu, models: [...m.models] })),
       source_preset_id: ui.modal.mode === "deploy" ? ui.modal.presetId : null,
@@ -1572,7 +1683,8 @@
       ui.modal.checking = true;
       renderModalFit();
       try {
-        const fit = await apiFetch("POST", "/api/presets/check", buildModalCheckPayload());
+        const [checkPath, checkBody] = modalCheckRequest();
+        const fit = await apiFetch("POST", checkPath, checkBody);
         if (seq !== ui.modal.checkSeq || !ui.modal.open) return;
         ui.modal.fit = fit;
         ui.modal.checking = false;
@@ -1580,6 +1692,10 @@
       } catch (err) {
         if (seq !== ui.modal.checkSeq || !ui.modal.open) return;
         ui.modal.checking = false;
+        if (err.code === "inspection_required" && ui.modal.mode === "takeover") {
+          returnTakeoverToInspection(err.message);
+          return;
+        }
         if (err.status === 404 && ui.modal.mode === "deploy" && ui.modal.presetId) {
           ui.modal.presetId = null;
           ui.modal.updatePreset = false;
@@ -1607,10 +1723,20 @@
     setVis(backdrop, true);
 
     const isDeploy = ui.modal.mode === "deploy";
-    slot(backdrop, "dm-title").textContent = isDeploy ? "部署设备" : ui.modal.presetId ? "编辑预设" : "新建预设";
+    const isTakeover = ui.modal.mode === "takeover";
+    slot(backdrop, "dm-title").textContent = isDeploy
+      ? "部署设备"
+      : isTakeover
+      ? "接管网页启动的机器"
+      : ui.modal.presetId
+      ? "编辑预设"
+      : "新建预设";
     setVis(slot(backdrop, "dm-preset-wrap"), isDeploy);
     slot(backdrop, "dm-top-row").classList.toggle("is-single", !isDeploy);
     setVis(slot(backdrop, "dm-update-wrap"), isDeploy);
+    setVis(slot(backdrop, "dm-add-machine"), !isTakeover);
+    setVis(slot(backdrop, "dm-idle-note"), !isTakeover);
+    setVis(slot(backdrop, "dm-idle-note-takeover"), isTakeover);
 
     if (isDeploy) {
       const sel = slot(backdrop, "dm-preset-sel");
@@ -1643,6 +1769,70 @@
     renderModalFit();
   }
 
+  function fillDmAccountSelect(acctSel, md, accounts) {
+    const seenAccts = new Set();
+    for (const a of accounts) {
+      const opt = document.createElement("option");
+      opt.value = a.email;
+      opt.textContent = a.balance != null ? `${a.email_masked}（余 ${a.balance.toFixed(2)}）` : a.email_masked;
+      acctSel.appendChild(opt);
+      seenAccts.add(a.email);
+    }
+    if (md.account && !seenAccts.has(md.account)) {
+      const opt = document.createElement("option");
+      opt.value = md.account;
+      opt.textContent = `${md.account}（已删除）`;
+      acctSel.appendChild(opt);
+    }
+    acctSel.value = md.account;
+  }
+
+  function fillDmGpuChoices(gpuBox, md, idx, acct, catalogGpus, catGpuMap) {
+    const acctGpus =
+      acct && acct.gpus && acct.gpus.length > 0
+        ? acct.gpus
+        : catalogGpus.map((g) => ({ id: g.id, eligible: true, vram_gib: g.vram_gib }));
+    const seenGpus = new Set();
+    for (const ag of acctGpus) {
+      seenGpus.add(ag.id);
+      const catG = catGpuMap.get(ag.id);
+      const vram = ag.vram_gib != null ? ag.vram_gib : catG ? catG.vram_gib : null;
+      const lbl = cloneTemplate("tpl-dm-gpu");
+      const radio = slot(lbl, "gpu-radio");
+      radio.name = `dm-gpu-${idx}`;
+      radio.value = ag.id;
+      radio.checked = md.gpu === ag.id;
+      if (!ag.eligible) {
+        lbl.classList.add("is-disabled");
+        if (md.gpu !== ag.id) radio.disabled = true;
+      }
+      slot(lbl, "gpu-text").textContent = ag.eligible
+        ? vram != null
+          ? `${ag.id} · ${fmtNum(vram)} GB`
+          : ag.id
+        : `${ag.id} · 无资格`;
+      gpuBox.appendChild(lbl);
+    }
+    if (md.gpu && !seenGpus.has(md.gpu)) {
+      const lbl = cloneTemplate("tpl-dm-gpu");
+      const radio = slot(lbl, "gpu-radio");
+      radio.name = `dm-gpu-${idx}`;
+      radio.value = md.gpu;
+      radio.checked = true;
+      slot(lbl, "gpu-text").textContent = `${md.gpu}（不在目录中）`;
+      gpuBox.appendChild(lbl);
+    }
+  }
+
+  // The inspection's figures as one line; a figure the inspection could not measure (no GPU answered) is left out.
+  function measuredHardwareLine(insp) {
+    const parts = [insp.accelerator];
+    if (insp.gpu_name !== null) parts.push(insp.gpu_name);
+    if (insp.vram_total_gib !== null) parts.push(`显存 ${fmtNum(insp.vram_total_gib)} GB`);
+    parts.push(`内存 ${fmtNum(insp.ram_total_gib)} GB`, `磁盘可用 ${fmtNum(insp.disk_free_gib)} GB`);
+    return parts.join(" · ");
+  }
+
   function renderModalMachines() {
     const backdrop = slot(document, "deploy-modal");
     const wrap = slot(backdrop, "dm-machines");
@@ -1654,68 +1844,28 @@
     const catGpuMap = new Map(catalogGpus.map((g) => [g.id, g]));
     const groupedModels = groupModelsByKind(ui.state.catalog.models || []);
 
+    const isTakeover = ui.modal.mode === "takeover";
     ui.modal.machines.forEach((md, idx) => {
       const card = cloneTemplate("tpl-dm-machine");
       card.dataset.dmMachineIndex = String(idx);
       slot(card, "dmm-title").textContent = `机器 ${idx + 1}`;
       slot(card, "dmm-remove").disabled = ui.modal.machines.length <= 1;
+      setVis(slot(card, "dmm-remove"), !isTakeover);
 
       // B-5: Running machine slot hint when prefilled from partial/running preset in deploy mode without updatePreset
       const showRunHint = ui.modal.mode === "deploy" && Boolean(md.sourceMachineId) && !ui.modal.updatePreset;
       setVis(slot(card, "dmm-running-hint"), showRunHint);
 
-      const acctSel = slot(card, "dmm-account");
-      const seenAccts = new Set();
-      for (const a of accounts) {
-        const opt = document.createElement("option");
-        opt.value = a.email;
-        opt.textContent = a.balance != null ? `${a.email_masked}（余 ${a.balance.toFixed(2)}）` : a.email_masked;
-        acctSel.appendChild(opt);
-        seenAccts.add(a.email);
-      }
-      if (md.account && !seenAccts.has(md.account)) {
-        const opt = document.createElement("option");
-        opt.value = md.account;
-        opt.textContent = `${md.account}（已删除）`;
-        acctSel.appendChild(opt);
-      }
-      acctSel.value = md.account;
-
-      const acct = accountMap.get(md.account);
-      const gpuBox = slot(card, "dmm-gpus");
-      const acctGpus =
-        acct && acct.gpus && acct.gpus.length > 0
-          ? acct.gpus
-          : catalogGpus.map((g) => ({ id: g.id, eligible: true, vram_gib: g.vram_gib }));
-      const seenGpus = new Set();
-      for (const ag of acctGpus) {
-        seenGpus.add(ag.id);
-        const catG = catGpuMap.get(ag.id);
-        const vram = ag.vram_gib != null ? ag.vram_gib : catG ? catG.vram_gib : null;
-        const lbl = cloneTemplate("tpl-dm-gpu");
-        const radio = slot(lbl, "gpu-radio");
-        radio.name = `dm-gpu-${idx}`;
-        radio.value = ag.id;
-        radio.checked = md.gpu === ag.id;
-        if (!ag.eligible) {
-          lbl.classList.add("is-disabled");
-          if (md.gpu !== ag.id) radio.disabled = true;
-        }
-        slot(lbl, "gpu-text").textContent = ag.eligible
-          ? vram != null
-            ? `${ag.id} · ${fmtNum(vram)} GB`
-            : ag.id
-          : `${ag.id} · 无资格`;
-        gpuBox.appendChild(lbl);
-      }
-      if (md.gpu && !seenGpus.has(md.gpu)) {
-        const lbl = cloneTemplate("tpl-dm-gpu");
-        const radio = slot(lbl, "gpu-radio");
-        radio.name = `dm-gpu-${idx}`;
-        radio.value = md.gpu;
-        radio.checked = true;
-        slot(lbl, "gpu-text").textContent = `${md.gpu}（不在目录中）`;
-        gpuBox.appendChild(lbl);
+      setVis(slot(card, "dmm-account"), !isTakeover);
+      setVis(slot(card, "dmm-account-text"), isTakeover);
+      setVis(slot(card, "dmm-gpu-wrap"), !isTakeover);
+      setVis(slot(card, "dmm-measured-wrap"), isTakeover);
+      if (isTakeover) {
+        slot(card, "dmm-account-text").textContent = maskedAccount(md.account, accountMap);
+        slot(card, "dmm-measured").textContent = measuredHardwareLine(ui.modal.inspection);
+      } else {
+        fillDmAccountSelect(slot(card, "dmm-account"), md, accounts);
+        fillDmGpuChoices(slot(card, "dmm-gpus"), md, idx, accountMap.get(md.account), catalogGpus, catGpuMap);
       }
 
       const modelsBox = slot(card, "dmm-models");
@@ -1867,11 +2017,12 @@
     const fitReasonsEl = slot(backdrop, "dm-fit-reasons");
     fitReasonsEl.textContent = "";
 
+    const texts = MODAL_MODE_TEXTS[ui.modal.mode];
     const incomplete = ui.modal.machines.some((m) => !m.account || !m.gpu || m.models.length === 0);
     if (incomplete) {
       fitBox.className = "fit-box";
       fitVerdict.className = "fit-verdict";
-      fitVerdict.textContent = "请为每台机器选择账号、GPU 及至少 1 个模型，后端将自动核算放置条件。";
+      fitVerdict.textContent = texts.incomplete;
       setVis(fitReasonsEl, false);
     } else if (ui.modal.checking && !fit) {
       fitBox.className = "fit-box";
@@ -1881,12 +2032,12 @@
     } else if (fit && fit.ok) {
       fitBox.className = "fit-box is-ok";
       fitVerdict.className = "fit-verdict is-ok";
-      fitVerdict.textContent = ui.modal.mode === "deploy" ? "✓ 后端核算通过，可立即部署" : "✓ 后端核算通过，可保存预设";
+      fitVerdict.textContent = texts.fitOk;
       setVis(fitReasonsEl, false);
     } else if (fit && !fit.ok) {
       fitBox.className = "fit-box is-no";
       fitVerdict.className = "fit-verdict is-no";
-      fitVerdict.textContent = ui.modal.mode === "deploy" ? "✗ 后端核算未通过，不能部署：" : "✗ 存在放置问题（仍可保存预设，但不能部署）：";
+      fitVerdict.textContent = texts.fitNo;
       const reasons = fit.reasons || [];
       if (reasons.length > 0) {
         for (const r of reasons) {
@@ -1906,14 +2057,32 @@
     }
 
     const submitBtn = slot(backdrop, "dm-submit");
-    if (ui.modal.mode === "deploy") {
-      submitBtn.textContent = ui.modal.saving ? "提交部署中…" : "确定部署";
-      submitBtn.disabled = ui.modal.saving || ui.modal.checking || incomplete || !fit || !fit.ok;
-    } else {
-      submitBtn.textContent = ui.modal.saving ? "保存中…" : "保存预设";
-      submitBtn.disabled = ui.modal.saving || incomplete;
-    }
+    submitBtn.textContent = ui.modal.saving ? texts.saving : texts.submit;
+    // Saving a preset may proceed with placement problems; starting machines needs a passing check.
+    submitBtn.disabled =
+      ui.modal.mode === "edit"
+        ? ui.modal.saving || incomplete
+        : ui.modal.saving || ui.modal.checking || incomplete || !fit || !fit.ok;
     slot(backdrop, "dm-cancel").disabled = ui.modal.saving;
+  }
+
+  // A deployment or a take-over was accepted: close the dialog and show its first machine on the running page.
+  async function showStartedMachines(res) {
+    const firstMid = res && res.machine_ids && res.machine_ids.length > 0 ? res.machine_ids[0] : null;
+    closeModal();
+    ui.runningSub = "active";
+    if (firstMid) ui.drawerMachineId = firstMid;
+    switchTab("running");
+    await pollState(true);
+  }
+
+  // PresetDraft: what a preset save and a deployment send (a take-over sends TakeoverRequest instead).
+  function buildPresetDraft(name) {
+    return {
+      name,
+      idle_minutes: Number(ui.modal.idleMinutes),
+      machines: ui.modal.machines.map((m) => ({ account: m.account, gpu: m.gpu, models: [...m.models] })),
+    };
   }
 
   async function handleModalSubmit() {
@@ -1930,12 +2099,6 @@
       return;
     }
 
-    const draft = {
-      name,
-      idle_minutes: Number(ui.modal.idleMinutes),
-      machines: ui.modal.machines.map((m) => ({ account: m.account, gpu: m.gpu, models: [...m.models] })),
-    };
-
     ui.modal.saving = true;
     ui.modal.error = null;
     renderModalFooterAndUpdateOption();
@@ -1943,6 +2106,7 @@
 
     try {
       if (ui.modal.mode === "edit") {
+        const draft = buildPresetDraft(name);
         if (ui.modal.presetId) {
           await apiFetch("PUT", `/api/presets/${encodeURIComponent(ui.modal.presetId)}`, draft);
         } else {
@@ -1950,21 +2114,22 @@
         }
         closeModal();
         await pollState(true);
+      } else if (ui.modal.mode === "takeover") {
+        await showStartedMachines(await apiFetch("POST", "/api/unmanaged/takeover", buildTakeoverPayload(name)));
       } else {
         const res = await apiFetch("POST", "/api/deploy", {
-          draft,
+          draft: buildPresetDraft(name),
           source_preset_id: ui.modal.presetId,
           update_preset: Boolean(ui.modal.updatePreset),
         });
-        const firstMid = res && res.machine_ids && res.machine_ids.length > 0 ? res.machine_ids[0] : null;
-        closeModal();
-        ui.runningSub = "active";
-        if (firstMid) ui.drawerMachineId = firstMid;
-        switchTab("running");
-        await pollState(true);
+        await showStartedMachines(res);
       }
     } catch (err) {
       ui.modal.saving = false;
+      if (err.code === "inspection_required" && ui.modal.mode === "takeover") {
+        returnTakeoverToInspection(err.message);
+        return;
+      }
       if (err.status === 404 && ui.modal.mode === "deploy" && ui.modal.presetId) {
         ui.modal.presetId = null;
         ui.modal.updatePreset = false;
@@ -2431,7 +2596,7 @@
     const key = `${account}\0${endpoint}`;
     if (!account || !endpoint || ui.unmanagedBusy.has(key)) return;
     ui.unmanagedErrors.delete(key);
-    ui.unmanagedBusy.add(key);
+    ui.unmanagedBusy.set(key, "release");
     if (ui.state) rerenderRunning();
     try {
       await apiFetch("POST", "/api/unmanaged/release", { account, endpoint });
@@ -2442,6 +2607,31 @@
       ui.unmanagedErrors.set(key, err.message);
       if (ui.state) rerenderRunning();
     }
+  }
+
+  // The inspection connects to the machine and measures it; the manager answers only when it is done (usually
+  // under a minute, a few minutes at most), so the row stays "检查中…" for the whole request and the request
+  // carries no timeout of its own (apiFetch sets none). A refusal or an error is shown as given; a pass opens
+  // the dialog unless another dialog is open, whose draft must survive: the row simply offers 接管并部署 again,
+  // and the manager answers that second press at once from the inspection it keeps for 10 minutes.
+  async function handleUnmanagedTakeover(row) {
+    const account = row.dataset.account;
+    const endpoint = row.dataset.endpoint;
+    const key = `${account}\0${endpoint}`;
+    if (!account || !endpoint || ui.unmanagedBusy.has(key)) return;
+    ui.unmanagedErrors.delete(key);
+    ui.unmanagedBusy.set(key, "inspect");
+    if (ui.state) rerenderRunning();
+    try {
+      const inspection = await apiFetch("POST", "/api/unmanaged/inspect", { account, endpoint });
+      ui.unmanagedBusy.delete(key);
+      if (inspection.refusal !== null) ui.unmanagedErrors.set(key, inspection.refusal);
+      else if (!document.querySelector(".modal-backdrop:not([hidden])")) openTakeoverModal(inspection);
+    } catch (err) {
+      ui.unmanagedBusy.delete(key);
+      ui.unmanagedErrors.set(key, err.message);
+    }
+    if (ui.state) rerenderRunning();
   }
 
   async function handleGatewayKeyAction(action, btn) {
@@ -2629,6 +2819,10 @@
     "release-unmanaged": (btn) => {
       const row = btn.closest(".unmanaged-row");
       if (row) handleUnmanagedRelease(row);
+    },
+    "takeover-unmanaged": (btn) => {
+      const row = btn.closest(".unmanaged-row");
+      if (row) handleUnmanagedTakeover(row);
     },
     "oauth-open": () => ui.oauth.url && window.open(ui.oauth.url, "_blank", "noopener,noreferrer"),
     "oauth-copy": (btn) => copyString(ui.oauth.url, btn),

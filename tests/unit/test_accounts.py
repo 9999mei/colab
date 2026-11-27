@@ -149,7 +149,7 @@ class TestAccounts(unittest.TestCase):
 
             # Before list_assignments -> unmanaged_count is None (triggers account_facts_unknown).
             pf0 = mgr.placement_facts(
-                managed_endpoints_by_account={}, in_alloc_window=lambda _a, _e: False
+                managed_endpoints_by_account={}, hidden=lambda _a, _assignment: False
             )
             self.assertIsNone(pf0["a1@example.test"].unmanaged_count)
 
@@ -164,7 +164,7 @@ class TestAccounts(unittest.TestCase):
             )
             pf1 = mgr.placement_facts(
                 managed_endpoints_by_account={"a1@example.test": {"m-s-1"}},
-                in_alloc_window=lambda _a, ep: ep == "m-s-2",
+                hidden=lambda _a, assignment: assignment.endpoint == "m-s-2",
             )
             self.assertEqual(pf1["a1@example.test"].unmanaged_count, 1)
             self.assertEqual(pf1["a1@example.test"].balance, 80.0)

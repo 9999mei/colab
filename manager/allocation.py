@@ -70,6 +70,11 @@ class AccountClaims:
     claim: Callable[[ServerAssignment], None] = lambda _assignment: None
 
 
+def requested_accelerator(gpu: str | None) -> str:
+    """The accelerator the account list shows for a machine allocated for `gpu` (None: a CPU runtime)."""
+    return gpu or "NONE"
+
+
 def adoptable(
     after: Sequence[ServerAssignment], *, before_endpoints: frozenset[str], held_endpoints: set[str], accelerator: str
 ) -> list[ServerAssignment]:
@@ -194,7 +199,7 @@ def run_allocation(
     403 answered by the assignment call marks the account at once. Every end looks at the account
     once more: a machine found is taken (released if the allocation was cancelled)."""
     log = on_log or (lambda _m: None)
-    label, accelerator = gpu or "CPU", gpu or "NONE"
+    label, accelerator = gpu or "CPU", requested_accelerator(gpu)
     try:
         before = list_fn(cred_path)
     except AuthExpiredError as exc:
@@ -417,7 +422,7 @@ def wait_restarted_allocation(
                 break
             cancel_event.wait(poll_interval_s)
     cancelled = cancel_event.is_set()
-    accelerator = gpu or "NONE"
+    accelerator = requested_accelerator(gpu)
     with claims.exclusive():
         try:
             after = list_fn(cred_path)

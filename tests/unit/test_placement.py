@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from manager.catalog import CatalogLoadError, EngineSpec, ModelEntry, load_catalog
+from manager.catalog import CatalogLoadError, EngineSpec, GpuSpec, ModelEntry, load_catalog
 from manager.contract import (
     AuthStatus,
     CatalogReasonView,
@@ -21,6 +21,7 @@ from manager.placement import (
     VllmVramShort,
     fit,
     instance_plan,
+    machine_gpu,
     vram_shares,
 )
 from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH
@@ -328,6 +329,104 @@ class TestPlacement(unittest.TestCase):
             starting_indices=[1],
         )
         self.assertTrue(r4.ok)
+
+    # A machine already running on its account (a take-over), judged on what was measured on it: the web page's
+    # A100 of 2026-11-27 had 81920 MiB (80.0 GiB) where the catalog gives A100 40 GB.
+    MEASURED_A100 = GpuSpec(id="A100", vram_gib=80.0, disk_gib=230.0, disk_estimated=False)
+
+    def _takeover(self, gpu: str = "A100", models: tuple[str, ...] = ("qwen3.8-27b-uc-1m",)) -> PresetDraft:
+        return _draft([PresetMachineDraft(account="acct1@example.test", gpu=gpu, models=list(models))])
+
+    def test_machine_gpu_is_the_measured_figure_when_there_is_one(self) -> None:
+        pm = PresetMachineDraft(account="acct1@example.test", gpu="A100", models=["qwen3-8b-fp8"])
+        self.assertIs(machine_gpu(self.catalog, pm, self.MEASURED_A100), self.MEASURED_A100)
+        self.assertEqual(machine_gpu(self.catalog, pm).vram_gib, 40)  # the catalog's
+        self.assertIsNone(machine_gpu(self.catalog, PresetMachineDraft(account="a", gpu="H200", models=["x"])))
+
+    def test_a_measured_machine_is_judged_on_its_measured_card(self) -> None:
+        accounts = {"acct1@example.test": _ok_account()}
+        on_catalog = fit(self._takeover(), catalog=self.catalog, catalog_error=None, accounts=accounts, active_machines=[])
+        self.assertIn(FitReasonCode.vram_over, [r.code for r in on_catalog.reasons])  # 65 GB on the catalog's 40
+        measured = fit(
+            self._takeover(), catalog=self.catalog, catalog_error=None, accounts=accounts, active_machines=[],
+            measured={0: self.MEASURED_A100},
+        )
+        self.assertTrue(measured.ok, measured.reasons)
+        self.assertEqual((measured.machines[0].vram.have, measured.machines[0].disk.have), (80.0, 230.0))
+
+    def test_a_measured_card_or_free_disk_too_small_is_refused_with_the_numbers(self) -> None:
+        accounts = {"acct1@example.test": _ok_account()}
+        small = GpuSpec(id="A100", vram_gib=39.39, disk_gib=20.0, disk_estimated=False)
+        r = fit(
+            self._takeover(), catalog=self.catalog, catalog_error=None, accounts=accounts, active_machines=[],
+            measured={0: small},
+        )
+        messages = [x.message for x in r.reasons]
+        self.assertIn("机器 1 显存需要 65 GB，A100 只有 39.39 GB", messages)
+        self.assertIn("机器 1 磁盘需要 43 GB，A100 只有 20 GB", messages)
+
+    def test_an_accelerator_the_catalog_lacks_does_not_break_a_measured_machine(self) -> None:
+        accounts = {"acct1@example.test": _ok_account()}
+        draft = self._takeover(gpu="H200", models=("qwen3-8b-fp8",))
+        self.assertIn(
+            FitReasonCode.gpu_unknown,
+            [x.code for x in fit(draft, catalog=self.catalog, catalog_error=None, accounts=accounts, active_machines=[]).reasons],
+        )
+        h200 = GpuSpec(id="H200", vram_gib=139.8, disk_gib=200.0, disk_estimated=False)
+        r = fit(draft, catalog=self.catalog, catalog_error=None, accounts=accounts, active_machines=[], measured={0: h200})
+        self.assertTrue(r.ok, r.reasons)
+
+    def test_the_account_is_not_asked_whether_it_is_eligible_for_a_measured_gpu(self) -> None:
+        accounts = {"acct1@example.test": _ok_account(eligible_gpus=frozenset({"T4"}))}
+        r = fit(
+            self._takeover(), catalog=self.catalog, catalog_error=None, accounts=accounts, active_machines=[],
+            measured={0: self.MEASURED_A100},
+        )
+        self.assertTrue(r.ok, r.reasons)
+
+    def test_the_account_limit_does_not_apply_to_a_take_over(self) -> None:
+        # The web machine and one more are the account's unmanaged machines and a third runs managed: the
+        # account is over its limit of 2 even counting the web machine once. A take-over starts no machine, so
+        # the limit does not refuse it.
+        self.assertEqual(self.catalog.platform.max_machines_per_account, 2)
+        accounts = {"acct1@example.test": _ok_account(unmanaged_count=2)}
+        running = [ActiveMachineInfo("m0", "acct1@example.test", "p0", "旧预设", frozenset({"other"}))]
+        draft = self._takeover(models=("qwen3-8b-fp8",))
+        allocated = fit(draft, catalog=self.catalog, catalog_error=None, accounts=accounts, active_machines=running)
+        self.assertIn(FitReasonCode.account_limit, [x.code for x in allocated.reasons])  # 2 + 1 + 1 = 4 > 2
+        taken = fit(
+            draft, catalog=self.catalog, catalog_error=None, accounts=accounts, active_machines=running,
+            measured={0: self.MEASURED_A100},
+        )
+        self.assertTrue(taken.ok, taken.reasons)
+
+    def test_balance_and_authorization_still_refuse_a_measured_machine(self) -> None:
+        cases = [
+            (_ok_account(balance=5.0), FitReasonCode.balance_low),
+            (_ok_account(balance=None), FitReasonCode.balance_unknown),
+            (_ok_account(auth=AuthStatus.reauth_required), FitReasonCode.auth_required),
+        ]  # (account_facts_unknown belongs to the account-limit count, which does not apply to it)
+        for facts, code in cases:
+            with self.subTest(code=code):
+                r = fit(
+                    self._takeover(), catalog=self.catalog, catalog_error=None,
+                    accounts={"acct1@example.test": facts}, active_machines=[], measured={0: self.MEASURED_A100},
+                )
+                self.assertEqual([x.code for x in r.reasons], [code])
+
+    def test_a_measured_machine_counts_once_in_the_limit_of_the_other_machines(self) -> None:
+        # The measured machine is already among the account's unmanaged ones: another machine of the same draft
+        # on that account sees it once (1 unmanaged + 1 planned = 2, at the limit), not twice.
+        accounts = {"acct1@example.test": _ok_account(unmanaged_count=1)}
+        draft = _draft([
+            PresetMachineDraft(account="acct1@example.test", gpu="A100", models=["qwen3.8-27b-uc-1m"]),
+            PresetMachineDraft(account="acct1@example.test", gpu="G4", models=["qwen3-8b-fp8"]),
+        ])
+        r = fit(
+            draft, catalog=self.catalog, catalog_error=None, accounts=accounts, active_machines=[],
+            measured={0: self.MEASURED_A100},
+        )
+        self.assertTrue(r.ok, r.reasons)
 
     def test_reason_model_taken_and_model_duplicated(self) -> None:
         draft_taken = _draft(

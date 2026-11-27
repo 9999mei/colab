@@ -300,7 +300,7 @@ def run_r1() -> int:
             # Write idle_minutes=1 via vm.write_idle_minutes (single authoritative file /content/colab-agent/idle-minutes)!
             # Watchdog on the VM should detect N=1 + deterministic=true, wait ~30s grace, and call runtime.unassign() from background thread!
             print("[R1-7] writing idle_minutes=1 to trigger deterministic-failure 30s grace + VM background runtime.unassign()...", flush=True)
-            vm.write_idle_minutes(ssh, target, 15)
+            vm.write_idle_minutes(ssh, target, 15, plan1["deployment_id"])
             # Confirm status.json picks up idle_minutes=15 while still alive.
             saw_releasing_or_gone = False
             t_wait = time.monotonic()

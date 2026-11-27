@@ -1,0 +1,10 @@
+{
+  "status": 503,
+  "body": {
+    "error": {
+      "code": "vm_unreachable",
+      "message": "这次检查的连接未能正常关闭，请过几分钟再检查这台机器",
+      "details": null
+    }
+  }
+}

@@ -131,12 +131,14 @@ def find_pids(required_tokens: Sequence[str], *, run_fn: RunFn = subprocess.run)
 @dataclass(frozen=True)
 class EndResult:
     found: tuple[int, ...]  # the processes carrying the tokens when first looked for
+    signalled: tuple[int, ...]  # those still there after the grace: they had to be ended by signal
     remaining: tuple[int, ...]  # those still there after SIGTERM, SIGKILL, and a wait after each
 
 
 def end_matching(
     required_tokens: Sequence[str],
     *,
+    grace_s: float = 0.0,
     wait_s: float = 5.0,
     poll_s: float = 0.2,
     run_fn: RunFn = subprocess.run,
@@ -144,22 +146,32 @@ def end_matching(
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> EndResult:
-    """End every process whose command line carries all `required_tokens`: SIGTERM, wait up to `wait_s` for
-    them to be gone, then SIGKILL and wait again. Each signal is sent through terminate_verified, so a pid
-    reused meanwhile by another process is left alone. `found` empty means nothing had to be ended."""
+    """End every process whose command line carries all `required_tokens`: give them up to `grace_s` to end on
+    their own, then SIGTERM what is left, wait up to `wait_s` for it to be gone, then SIGKILL and wait again.
+    Each signal is sent through terminate_verified, so a pid reused meanwhile by another process is left alone.
+    `signalled` empty means nothing had to be ended by signal."""
     found = tuple(find_pids(required_tokens, run_fn=run_fn))
-    left = list(found)
+    left = _wait_gone(required_tokens, list(found), grace_s, poll_s, run_fn, sleep_fn, clock_fn)
+    signalled = tuple(left)
     for sig in (signal.SIGTERM, signal.SIGKILL):
         if not left:
             break
         for pid in left:
             terminate_verified(pid, required_tokens, sig=sig, run_fn=run_fn, kill_fn=kill_fn)
-        deadline = clock_fn() + wait_s
+        left = _wait_gone(required_tokens, find_pids(required_tokens, run_fn=run_fn), wait_s, poll_s, run_fn, sleep_fn, clock_fn)
+    return EndResult(found=found, signalled=signalled, remaining=tuple(left))
+
+
+def _wait_gone(
+    required_tokens: Sequence[str], left: list[int], wait_s: float, poll_s: float,
+    run_fn: RunFn, sleep_fn: Callable[[float], None], clock_fn: Callable[[], float],
+) -> list[int]:
+    """Poll until no process carries the tokens or `wait_s` has passed; what is still there."""
+    deadline = clock_fn() + wait_s
+    while left and clock_fn() < deadline:
+        sleep_fn(poll_s)
         left = find_pids(required_tokens, run_fn=run_fn)
-        while left and clock_fn() < deadline:
-            sleep_fn(poll_s)
-            left = find_pids(required_tokens, run_fn=run_fn)
-    return EndResult(found=found, remaining=tuple(left))
+    return left
 
 
 def parse_lsof_port_holder(

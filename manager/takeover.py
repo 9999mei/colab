@@ -5,7 +5,9 @@ own, runs the one read-only script (manager/vm_inspect.py), and always ends that
 record again. Colab allows one SSH session per machine (README §8), so ending it must be certain: what
 `exit_master` leaves running is ended by signal, found by its command line (procs.end_matching); and an
 inspection whose connection had to be ended that way yields no result, because Colab may hold the session
-slot until it notices (the next inspection, which must connect, proves it free again).
+slot until it notices (the next inspection, which must connect, proves it free again). OpenSSH's `-O exit`
+returns before the master has exited, and the bridge ends only after the master drops it, so the inspection's
+processes first get SELF_EXIT_WAIT_S to end on their own; only what is still there then is ended by signal.
 
 One inspection or take-over at a time per (account, endpoint): the take-over holds that lock from its fresh
 list through its claim, so its own setup never meets an inspection's connection, and after the claim no
@@ -37,6 +39,8 @@ from manager.ssh_link import MachineSshTarget, MasterMissing, PrecheckFailedErro
 INSPECTION_TTL_S = 600.0
 TAKEOVER_MAX_USED_GIB = 1.0
 OPEN_MASTER_TIMEOUT_S = 60.0
+# How long the inspection's master and bridge get to end on their own after the close, before they are signalled.
+SELF_EXIT_WAIT_S = 5.0
 # Accelerators the account list carries for a machine with no NVIDIA GPU (colab_cli client.Accelerator).
 NOT_GPU_ACCELERATORS = frozenset({"NONE", "V5E1", "V6E1"})
 INSPECTION_ID_PREFIX = "insp-"
@@ -262,8 +266,11 @@ class TakeoverService:
         except _INSPECTION_FAILURES as exc:
             outcome = ApiError(ErrorCode.vm_unreachable, f"检查这台机器失败：{exc}")
         finally:
-            clean = self._close(target, opened)
-            self._remove_local(target.sessions_path, target.session_name)
+            try:
+                clean = self._close(target, opened)
+            finally:  # whatever the close met, nothing of this inspection stays on disk
+                target.master_socket.unlink(missing_ok=True)
+                self._remove_local(target.sessions_path, target.session_name)
         if not clean:
             raise ApiError(ErrorCode.vm_unreachable, FORCED_CLOSE_MESSAGE)
         if isinstance(outcome, ApiError):
@@ -271,8 +278,8 @@ class TakeoverService:
         return outcome
 
     def _close(self, target: MachineSshTarget, opened: bool) -> bool:
-        """End the inspection's connection for certain; True when it closed cleanly (its exit worked and
-        nothing of it was left to end by signal)."""
+        """End the inspection's connection for certain; True when it closed cleanly: its exit worked (or it never
+        opened) and nothing of it had to be ended by signal once it had had SELF_EXIT_WAIT_S to end."""
         clean = True
         if opened:
             try:
@@ -281,13 +288,12 @@ class TakeoverService:
                 self._log(f"检查连接 {target.machine_id} 的 exit 失败：{exc}")
                 clean = False
         for tokens in self._tokens(target):
-            ended = self._end_matching(tokens)
-            if ended.found:
+            ended = self._end_matching(tokens, grace_s=SELF_EXIT_WAIT_S)
+            if ended.signalled:
                 clean = False
-                self._log(f"检查连接 {target.machine_id} 留下的进程已结束：{list(ended.found)}")
+                self._log(f"检查连接 {target.machine_id} 留下的进程 {SELF_EXIT_WAIT_S:g} 秒内未自行结束，已结束：{list(ended.signalled)}")
             if ended.remaining:
                 self._log(f"检查连接 {target.machine_id} 的进程未能结束：{list(ended.remaining)}")
-        target.master_socket.unlink(missing_ok=True)
         return clean
 
     def _tokens(self, target: MachineSshTarget) -> list[list[str]]:
@@ -346,7 +352,7 @@ class TakeoverService:
             ["--proxy-mode", f"--config {accounts_dir}/", f"-s {INSPECTION_SESSION_PREFIX}"],
         ):
             ended = self._end_matching(tokens)
-            if ended.found:
+            if ended.signalled:
                 self._log(f"启动时结束了检查连接留下的进程：{list(ended.found)}")
         if ssh_dir.is_dir():
             for sock in ssh_dir.glob(f"{INSPECTION_ID_PREFIX}*.sock"):

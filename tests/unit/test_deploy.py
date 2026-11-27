@@ -1303,7 +1303,7 @@ class TestDeploy(unittest.TestCase):
             with self.assertRaises(ApiError) as caught:
                 env.deploy.update_idle(mid, 0)
             self.assertEqual(caught.exception.code, ErrorCode.not_running)
-            self.assertIn("代理尚未上传，稍后再改", str(caught.exception))
+            self.assertIn("这台机器上没有本次部署的代理，无法在机器上修改空闲释放时间", str(caught.exception))
             self.assertEqual(env.deploy.get_record(mid).idle_minutes, 30)  # unchanged
             env.deploy.update_idle(mid, 0)
             self.assertEqual(env.deploy.get_record(mid).idle_minutes, 0)
@@ -1397,9 +1397,12 @@ class TestDeploy(unittest.TestCase):
                 )
             )
             mid = env.deploy.start_preset(pid)[0]
-            # An allocating record with no snapshot yet has made no attempt and can adopt nothing already on
-            # the account, so nothing is hidden for it.
+            # An allocating record with no snapshot has made no attempt and can adopt nothing already on the
+            # account, so nothing is hidden for it, even registered as a restart registers it (startup_adopt).
             env.accounts.record_facts("a1@example.test", assignments=[a_new])
+            with env.deploy._lock:
+                env.deploy._adopting.add(mid)
+            self.assertIsNone(env.deploy.get_record(mid).alloc_before_endpoints)
             self.assertFalse(env.deploy.adoptable_by_waiting_allocation("a1@example.test", a_new))
 
             # wait_restarted_allocation waits while PID matches cmdline, then adopts single new machine.

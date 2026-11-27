@@ -6,6 +6,7 @@ end are real child processes carrying its command-line tokens; SSH itself is a F
 
 from __future__ import annotations
 
+import signal
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from manager import colab_lib, takeover
+from manager import colab_lib, procs, takeover
 from manager.catalog import GpuSpec
 from manager.colab_lib import ServerAssignment
 from manager.contract import ApiError, ErrorCode
@@ -54,9 +55,10 @@ def _ssh_answer(exit_rc: int = 0) -> Any:
     return answer
 
 
-def _stand_in(test: unittest.TestCase, *args: str) -> subprocess.Popen:
-    """A live process whose command line carries `args`, as a master or bridge left running would."""
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", *args])
+def _stand_in(test: unittest.TestCase, *args: str, exits_after: float = 120) -> subprocess.Popen:
+    """A live process whose command line carries `args`, as a master or bridge would; it ends by itself after
+    `exits_after` seconds (a closing bridge), or is still there (one left running)."""
+    proc = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({exits_after})", *args])
     test.addCleanup(proc.wait)
     test.addCleanup(proc.kill)
     return proc
@@ -65,7 +67,8 @@ def _stand_in(test: unittest.TestCase, *args: str) -> subprocess.Popen:
 class _Env:
     """A TakeoverService over a temp config, one account whose list the test sets, and a scripted inspection."""
 
-    def __init__(self, test: unittest.TestCase, root: Path, *, exit_rc: int = 0) -> None:
+    def __init__(self, test: unittest.TestCase, root: Path, *, exit_rc: int = 0,
+                 end_matching_fn: Any = procs.end_matching) -> None:
         self.config = make_test_config(root)
         self.config.accounts_dir.mkdir(parents=True, exist_ok=True)
         self.config.account_cred_path(ACCOUNT).write_text("{}", encoding="utf-8")  # the proxy command needs it
@@ -88,6 +91,7 @@ class _Env:
             ),
             is_being_released=lambda _acct, ep: ep in self.releasing,
             inspect_fn=self._inspect,
+            end_matching_fn=end_matching_fn,
             new_id_fn=lambda: INSP_HEX,
             clock_fn=self.clock.now,
         )
@@ -225,18 +229,38 @@ class TestInspection(unittest.TestCase):
             self.assertIsNotNone(bridge.wait(timeout=10))
             self.assertIsNone(colab_lib.get_local_session(env.sessions_path, f"cm-insp-{INSP_HEX}"))
 
+    def test_processes_ending_on_their_own_soon_after_the_exit_are_a_clean_close(self) -> None:
+        """OpenSSH's -O exit returns before the master has gone, and the bridge ends after it: not a forced close."""
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(self, Path(td))
+            master = _stand_in(self, *env.master_tokens(), exits_after=0.5)
+            bridge = _stand_in(self, *env.bridge_tokens(), exits_after=takeover.SELF_EXIT_WAIT_S - 2)
+            self.assertIsNone(env.service.inspect(ACCOUNT, A100.endpoint).refusal)  # a result, kept
+            self.assertEqual((master.wait(timeout=10), bridge.wait(timeout=10)), (0, 0))  # never signalled
+
     def test_a_forced_close_keeps_no_result_and_the_take_over_needs_an_inspection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            env = _Env(self, Path(td))  # the exit itself works; the bridge outlives it
-            bridge = _stand_in(self, *env.bridge_tokens())
+            env = _Env(self, Path(td))  # the exit itself works; the bridge outlives the wait for it
+            bridge = _stand_in(self, *env.bridge_tokens(), exits_after=takeover.SELF_EXIT_WAIT_S + 10)
             with self.assertRaises(ApiError) as caught:
                 env.service.inspect(ACCOUNT, A100.endpoint)
             self.assertEqual((caught.exception.code, caught.exception.message),
                              (ErrorCode.vm_unreachable, "这次检查的连接未能正常关闭，请过几分钟再检查这台机器"))
-            self.assertIsNotNone(bridge.wait(timeout=10))
+            self.assertEqual(bridge.wait(timeout=10), -signal.SIGTERM)  # signalled once the wait was over
             with self.assertRaises(ApiError) as caught:
                 env.service.take_over(ACCOUNT, A100.endpoint, lambda *_a: self.fail("claimed without a result"))
             self.assertEqual(caught.exception.code, ErrorCode.inspection_required)
+
+    def test_a_failing_process_list_still_removes_the_record_and_the_socket(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            def ps_fails(*_a: Any, **_k: Any) -> Any:
+                raise RuntimeError("ps 列出进程失败（退出码 1）：ps: boom")
+
+            env = _Env(self, Path(td), end_matching_fn=ps_fails)
+            with self.assertRaisesRegex(RuntimeError, "ps 列出进程失败"):
+                env.service.inspect(ACCOUNT, A100.endpoint)
+            self.assertIsNone(colab_lib.get_local_session(env.sessions_path, f"cm-insp-{INSP_HEX}"))
+            self.assertFalse(env.socket.exists())
 
     def test_a_machine_that_cannot_be_inspected_is_refused_before_connecting(self) -> None:
         cases = [

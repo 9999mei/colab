@@ -117,12 +117,12 @@ class TestFindAndEnd(unittest.TestCase):
     """find_pids and end_matching against real processes carrying unique tokens (as an inspection's ssh
     master and bridge carry its id and its paths)."""
 
-    def _child(self, *tokens: str, ignore_term: bool = False) -> subprocess.Popen:
+    def _child(self, *tokens: str, ignore_term: bool = False, exits_after: float = 120) -> subprocess.Popen:
         code = (
             "import signal, sys, time\n"
             + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else "")
             + "print('ready', flush=True)\n"
-            "time.sleep(120)\n"
+            f"time.sleep({exits_after})\n"
         )
         proc = subprocess.Popen([sys.executable, "-c", code, *tokens], stdout=subprocess.PIPE, text=True)
         self.addCleanup(proc.wait)
@@ -149,6 +149,17 @@ class TestFindAndEnd(unittest.TestCase):
         result = end_matching([f"cm-insp-{tag}"], wait_s=5.0, poll_s=0.05)
         self.assertEqual((result.found, result.remaining), ((child.pid,), ()))
         self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
+
+    def test_what_ends_on_its_own_within_the_grace_is_not_signalled(self) -> None:
+        tag = secrets.token_hex(6)
+        quick = self._child(f"cm-insp-{tag}-quick", exits_after=0.5)
+        result = end_matching([f"cm-insp-{tag}-quick"], grace_s=3.0, poll_s=0.05)
+        self.assertEqual((result.found, result.signalled, result.remaining), ((quick.pid,), (), ()))
+        self.assertEqual(quick.wait(timeout=5), 0)  # it ended by itself
+        slow = self._child(f"cm-insp-{tag}-slow", exits_after=30)
+        result = end_matching([f"cm-insp-{tag}-slow"], grace_s=0.5, poll_s=0.05)
+        self.assertEqual((result.found, result.signalled, result.remaining), ((slow.pid,), (slow.pid,), ()))
+        self.assertEqual(slow.wait(timeout=5), -signal.SIGTERM)
 
     def test_end_matching_kills_what_ignores_sigterm(self) -> None:
         tag = secrets.token_hex(6)

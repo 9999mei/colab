@@ -1577,9 +1577,8 @@ class DeployManager:
                 continue
             if rec.phase == MachinePhase.allocating:
                 cancel_ev = self._cancel_events.setdefault(rec.id, threading.Event())
-                if rec.alloc_before_endpoints is not None:  # with no snapshot the restart looks at nothing
-                    with self._lock:
-                        self._adopting.add(rec.id)
+                with self._lock:  # without a snapshot it adopts nothing (adoptable_by_waiting_allocation)
+                    self._adopting.add(rec.id)
                 # Registered before any request is served, so the `colab new` left running is always waited
                 # for (and ended on a stop) by this worker.
                 self._enter_allocation(rec.id)
@@ -1762,7 +1761,7 @@ class DeployManager:
         try:
             vm.write_idle_minutes(self._ssh, target, idle_minutes, rec.deployment_id)
         except vm.AgentNotUploaded as exc:
-            raise ApiError(ErrorCode.not_running, f"代理尚未上传，稍后再改（{exc}）") from exc
+            raise ApiError(ErrorCode.not_running, f"这台机器上没有本次部署的代理，无法在机器上修改空闲释放时间（{exc}）") from exc
         except Exception as exc:  # noqa: BLE001
             raise ApiError(ErrorCode.vm_unreachable, f"写入 VM 空闲释放分钟失败：{exc}") from exc
         with self._lock:

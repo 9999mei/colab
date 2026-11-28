@@ -19,7 +19,11 @@
           "have": 178.2,
           "estimated": false
         },
-        "reasons": []
+        "reasons": [],
+        "served_names": {
+          "qwen3.8-27b-uc-1m": "qwen3.8-27b",
+          "qwen3-8b-fp8": "qwen3-8b"
+        }
       }
     ]
   }

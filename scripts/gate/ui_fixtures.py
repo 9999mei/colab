@@ -65,6 +65,7 @@ from manager.contract import (
     VramFitView,
 )
 from manager.accounts import mask_email
+from manager.allocation import colab_refused
 from manager.app import account_anchor, unmanaged_todo_message
 from manager.deploy import (
     NO_AGENT_ON_VM,
@@ -79,6 +80,7 @@ from manager.routes import derive_route_state, not_ready_text
 from manager import switch as switch_rules
 from manager.takeover import offered
 from scripts.gate import api_fixtures
+from scripts.gate.colab_new_outputs import OUT_DIR as CLI_RECORDINGS, split_recording
 from scripts.gate.api_fixtures import (
     ACCOUNT_1,
     ACCOUNT_2,
@@ -98,6 +100,8 @@ _PAGE_PORT = 8766
 _PAGE_OFF = PageAccessView(lan_enabled=False, lan_url=None)
 _LOCAL_URL = "http://127.0.0.1:8000"
 _KEY_MASKED = "sk-colab-••••••••••••••••3f9a"
+# What a machine shows when Colab refused its allocation (412), from the recorded output of the installed CLI.
+_COLAB_412 = colab_refused(split_recording((CLI_RECORDINGS / "post_412.txt").read_text(encoding="utf-8"))[1], high_mem=False)
 
 
 def _state(**fields: Any) -> StateView:
@@ -192,13 +196,12 @@ def _sample_catalog(error: CatalogErrorView | None = None, *, in_use: bool = Tru
         error=error,
         gpus=[
             GpuView(id="G4", vram_gib=96, disk_gib=235, disk_estimated=True),
-            GpuView(id="A100", vram_gib=40, disk_gib=235, disk_estimated=False),
+            GpuView(id="A100", vram_gib=40, disk_gib=235, disk_estimated=False, high_mem_offered=True),
             GpuView(id="L4", vram_gib=22, disk_gib=235, disk_estimated=False),
-            GpuView(id="T4", vram_gib=15, disk_gib=78, disk_estimated=True),
+            GpuView(id="T4", vram_gib=15, disk_gib=78, disk_estimated=True, high_mem_offered=True),
             GpuView(id="H100", vram_gib=80, disk_gib=166, disk_estimated=True),
         ],
         models=[_sample_model(*row, catalog_error=error is not None, in_use=in_use) for row in rows],
-        max_machines_per_account=2,
     )
 
 
@@ -213,6 +216,7 @@ def _sample_accounts(
     a2_below: bool = False,
     a1_machines: int = 1,
     a2_machines: int = 1,
+    a2_max_machines: int | None = None,
 ) -> list[AccountView]:
     a1_hours = (
         round(a1_balance / a1_rate, 1)
@@ -256,6 +260,7 @@ def _sample_accounts(
             threshold=10.0,
             action=ThresholdAction.release,
             below_threshold=a2_below,
+            max_machines=a2_max_machines,
             gpus=[
                 AccountGpuView(id="G4", eligible=True, vram_gib=96),
                 AccountGpuView(id="L4", eligible=True, vram_gib=22),
@@ -944,7 +949,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 session_name="cm-p2-m1-alloc003",
                 phase=MachinePhase.alloc_failed,
                 ended_at=_T0 - 120.0,
-                failure=_failure("412 TooManyAssignments：该账号会话数达上限", MachinePhase.alloc_failed),
+                failure=_failure(_COLAB_412, MachinePhase.alloc_failed),
             ),
         ],
         gateway=_gateway(
@@ -961,7 +966,7 @@ def build_all_fixtures() -> dict[str, StateView]:
             ),
             TodoView(
                 kind=TodoKind.alloc_failed,
-                message="备用 机器 1 申请失败：412 TooManyAssignments",
+                message=f"备用 机器 1 申请失败：{_COLAB_412}",
                 anchor="#m-p2-m1",
             ),
         ],
@@ -1340,10 +1345,46 @@ def build_all_fixtures() -> dict[str, StateView]:
     fixtures.update(_local_states(fixtures["gen_ready"]))
     fixtures.update(_page_access_states(fixtures["run"]))
     fixtures.update(_switch_states(fixtures["run"]))
+    fixtures["multi"] = _multi_state(fixtures["run"])
     fixtures["alloc_network"] = _waiting_for(fixtures["alloc"], AllocationWaitReason.network)
     fixtures["alloc_stopped"] = _stopped_while_requested(fixtures["alloc"])
     fixtures["alloc_stopped_unconfirmed"] = _stopped_while_requested(fixtures["alloc"], unconfirmed=True)
     return fixtures
+
+
+# The `multi` state: a second image machine (an A100 in the high-memory shape) serves the run state's image model under
+# its first numbered name; a preset for a third one checks under the next; ACCOUNT_2 has a cap of its own.
+MULTI_MACHINE_ID = "adhoc-m1-hm02"
+MULTI_PRESET_ID = "p-more-img"
+IMAGE_ENTRY = "qwen-image-2.1-uc"
+
+
+def _multi_state(run: StateView) -> StateView:
+    base = next(m for m in run.catalog.models if m.id == IMAGE_ENTRY).served_name
+    image = next(m for m in run.machines if any(i.entry_id == IMAGE_ENTRY for i in m.instances))
+    second = image.model_copy(deep=True, update={
+        "id": MULTI_MACHINE_ID, "account": ACCOUNT_1, "gpu": "A100", "high_mem": True, "session_name": "cm-adhoc-m1-hm02a1b2",
+        "label": machine_label(0, "A100", ACCOUNT_1), "preset_name": "生图第二台", "started_at": _T0 - 600.0,
+    })
+    second.instances[0].served_name = f"{base}-2"
+    second.resources = second.resources.model_copy(update={"vram_used_gib": 21.4, "vram_total_gib": 40.0, "ram_total_gib": 167.0})
+    fit = _ok_fit(vram_need=20, disk_need=76)
+    fit.machines[0].vram.have = 40.0
+    fit.machines[0].served_names = {IMAGE_ENTRY: f"{base}-3"}
+    preset = PresetView(
+        id=MULTI_PRESET_ID, name="再开一台生图", idle_minutes=30, status=PresetStatus.undeployed,
+        machines=[PresetMachineView(index=0, account=ACCOUNT_1, gpu="A100", models=[IMAGE_ENTRY], high_mem=True)],
+        fit=fit, deploy=PresetDeployActionView(allowed=True, reason=None, starts=[0]), edit=ActionView(allowed=True),
+    )
+    routes = [*run.gateway.routes]
+    at = next(i for i, r in enumerate(routes) if r.served_name == base) + 1
+    routes.insert(at, _route(f"{base}-2", RouteState.available, MULTI_MACHINE_ID, second.label, kind=ModelKind.image))
+    return run.model_copy(deep=True, update={
+        "accounts": _sample_accounts(a1_machines=2, a2_machines=1, a2_max_machines=2),
+        "presets": [preset, *run.presets],
+        "machines": [*run.machines, second],
+        "gateway": run.gateway.model_copy(update={"routes": routes}),
+    })
 
 
 def _stopped_while_requested(alloc: StateView, *, unconfirmed: bool = False) -> StateView:

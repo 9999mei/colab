@@ -400,6 +400,7 @@
   .tbl-accounts .gpus { flex-wrap: nowrap; }
   .acct-email-cell { white-space: nowrap; font-weight: 500; }
   .acct-threshold { display: inline-flex; gap: var(--sp-1); align-items: center; white-space: nowrap; }
+  .acct-cap { display: flex; gap: var(--sp-1); align-items: center; margin-top: var(--sp-1); white-space: nowrap; font-size: var(--fs-2xs); color: var(--c-muted); }
   .acct-actions { display: inline-flex; gap: var(--sp-1); align-items: center; }
   .gpus { display: inline-flex; flex-wrap: wrap; gap: var(--sp-1); }
   .gpu { padding: 0 6px; border: 1px solid var(--c-border); border-radius: var(--radius-xs); font-size: var(--fs-2xs); white-space: nowrap; }
@@ -514,6 +515,10 @@
   .model-pick-sub { display: block; margin-top: calc(var(--sp-1) / 2); font-size: var(--fs-xs); color: var(--c-muted); }
   .model-pick-sub code { font-size: var(--fs-2xs); color: var(--c-text-2); }
   .model-pick .mini-pill { vertical-align: 1px; }
+  /* 部署弹窗：高内存规格（仅目录提供它的 GPU）与将以编号模型名提供的模型 */
+  .dm-highmem { margin-top: var(--sp-2); flex-wrap: wrap; }
+  .dm-served { margin: var(--sp-2) 0 0; padding: 0; list-style: none; font-size: var(--fs-xs); color: var(--c-text-2); overflow-wrap: anywhere; }
+  .dm-served code { font-size: var(--fs-2xs); }
   .impact-box { padding: var(--sp-3); border: 1px solid var(--c-border-strong); border-radius: var(--radius-sm); background: var(--c-surface); flex-shrink: 0; }
   .impact-box.is-loss { border-color: var(--c-danger-border); }
   .impact-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; margin-bottom: var(--sp-2); }
@@ -1045,7 +1050,6 @@
         <div class="panel" data-slot="catalog-gpus-card" hidden>
           <div class="panel-head">
             <h2>显卡</h2>
-            <span class="muted" data-slot="catalog-concurrency"></span>
           </div>
           <div class="tbl-wrap">
             <table class="tbl">
@@ -1191,6 +1195,7 @@
         <span data-slot="mr-title"></span>
         <span class="gpu-chip num" data-slot="mr-gpu"></span>
         <span class="mini-pill" data-slot="mr-takeover-tag" hidden>网页接管</span>
+        <span class="mini-pill" data-slot="mr-highmem-tag" title="高内存 = 更大的系统内存（不是显存）；需要 Colab Pro/Pro+，没有资格时 Colab 会拒绝" hidden>高内存</span>
       </div>
       <div class="model-lines" data-slot="mr-models"></div>
       <div class="compact-acct num" data-slot="mr-compact-acct"></div>
@@ -1325,6 +1330,10 @@
     <div data-slot="dmm-gpu-wrap">
       <div class="flabel">GPU <span class="muted">（按所选账号资格过滤）</span></div>
       <div class="choices" data-slot="dmm-gpus"></div>
+      <label class="choice dm-highmem" data-slot="dmm-highmem-wrap" title="高内存 = 更大的系统内存（不是显存）；需要 Colab Pro/Pro+，没有资格时 Colab 会拒绝" hidden>
+        <input type="checkbox" data-slot="dmm-highmem"><span>高内存</span>
+        <span class="muted">更大的系统内存（不是显存）；需要 Colab Pro/Pro+，没有资格时 Colab 会拒绝</span>
+      </label>
     </div>
     <div data-slot="dmm-measured-wrap" hidden>
       <p class="note" data-slot="dmm-measured"></p>
@@ -1340,6 +1349,7 @@
         <button type="button" class="btn btn-sm btn-link" data-action="switch-replace-all" data-slot="dmm-replace-all" hidden>全部替换</button>
       </div>
       <div data-slot="dmm-models"></div>
+      <ul class="dm-served" data-slot="dmm-served" hidden></ul>
     </div>
     <div class="fit-meters" data-slot="dmm-meters">
       <div class="res-item">
@@ -1356,6 +1366,10 @@
     </div>
     <p class="verdict" data-slot="dmm-verdict" hidden></p>
   </div>
+</template>
+
+<template id="tpl-dm-served">
+  <li><strong data-slot="dms-model"></strong> 将以 <code data-slot="dms-name"></code> 提供 · <span data-slot="dms-route"></span> <span class="muted">（<code data-slot="dms-base"></code> 已由其他机器提供）</span></li>
 </template>
 
 <template id="tpl-dm-gpu">
@@ -1394,6 +1408,10 @@
           <option value="release">自动释放</option>
         </select>
       </span>
+      <label class="acct-cap" title="留空为不限：由 Colab 决定能同时开几台；设定后，本账号运行中、申请中与未受管理的机器合计不超过它">
+        <span>同时运行台数上限</span>
+        <input type="number" min="1" step="1" class="inline-input num" data-slot="max-machines-input" placeholder="不限">
+      </label>
     </td>
     <td><span class="gpus" data-slot="gpus"></span></td>
     <td class="col-num num" data-slot="machines-count"></td>

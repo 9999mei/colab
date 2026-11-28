@@ -24,7 +24,7 @@ from manager.placement import (
     machine_gpu,
     vram_shares,
 )
-from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH
+from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH, own_names
 
 
 def _ok_account(email: str = "acct1@example.test", **overrides) -> AccountFacts:
@@ -244,7 +244,7 @@ class TestPlacement(unittest.TestCase):
             draft,
             catalog=self.catalog,
             catalog_error=None,
-            accounts={"acct1@example.test": _ok_account(unmanaged_count=None)},
+            accounts={"acct1@example.test": _ok_account(unmanaged_count=None, max_machines=2)},
             active_machines=[],
         )
         self.assertFalse(res.ok)
@@ -252,11 +252,21 @@ class TestPlacement(unittest.TestCase):
             FitReasonCode.account_facts_unknown, [r.code for r in res.machines[0].reasons]
         )
 
-    def test_reason_account_limit_three_term_sum(self) -> None:
-        from dataclasses import replace
-        from manager.catalog import PlatformSpec
+    def test_without_a_cap_of_its_own_an_account_is_never_refused_for_its_machine_count(self) -> None:
+        # Colab decides (README 账号): many machines on the account, its session list not even read yet.
+        running = [ActiveMachineInfo(f"m{i}", "acct1@example.test", frozenset({f"x{i}"})) for i in range(3)]
+        three = _draft([PresetMachineDraft(account="acct1@example.test", gpu="G4", models=["qwen3-8b-fp8"])] * 3)
+        for unmanaged in (5, None):
+            with self.subTest(unmanaged=unmanaged):
+                res = fit(
+                    three, catalog=self.catalog, catalog_error=None, active_machines=running,
+                    accounts={"acct1@example.test": _ok_account(unmanaged_count=unmanaged, max_machines=None)},
+                )
+                self.assertTrue(res.ok, res.reasons)
 
-        cat_lim1 = replace(self.catalog, platform=PlatformSpec(max_machines_per_account=1))
+    def test_reason_account_limit_three_term_sum(self) -> None:
+        # The account's own cap of 1 (AccountFacts.max_machines, set on the 账号 page).
+        cat_lim1 = self.catalog
         one_draft = _draft(
             [PresetMachineDraft(account="acct1@example.test", gpu="G4", models=["qwen3-8b-fp8"])]
         )
@@ -265,20 +275,22 @@ class TestPlacement(unittest.TestCase):
             one_draft,
             catalog=cat_lim1,
             catalog_error=None,
-            accounts={"acct1@example.test": _ok_account(unmanaged_count=1)},
+            accounts={"acct1@example.test": _ok_account(unmanaged_count=1, max_machines=1)},
             active_machines=[],
         )
         self.assertIn(FitReasonCode.account_limit, [r.code for r in r1.machines[0].reasons])
+        self.assertIn(
+            "机器 1 账号 acct1@example.test 台数超限（未受管理 1 + 已占 0 + 本次 1 = 2 > 上限 1）",
+            [r.message for r in r1.reasons],
+        )
 
         # 2) unmanaged(0) + active(1) + planned(1) = 2 > 1
         r2 = fit(
             one_draft,
             catalog=cat_lim1,
             catalog_error=None,
-            accounts={"acct1@example.test": _ok_account(unmanaged_count=0)},
-            active_machines=[
-                ActiveMachineInfo("m0", "acct1@example.test", "p0", "旧预设", frozenset({"other"}))
-            ],
+            accounts={"acct1@example.test": _ok_account(unmanaged_count=0, max_machines=1)},
+            active_machines=[ActiveMachineInfo("m0", "acct1@example.test", frozenset({"other"}))],
         )
         self.assertIn(FitReasonCode.account_limit, [r.code for r in r2.machines[0].reasons])
 
@@ -297,7 +309,7 @@ class TestPlacement(unittest.TestCase):
             two_draft,
             catalog=cat_lim1,
             catalog_error=None,
-            accounts={"acct1@example.test": _ok_account()},
+            accounts={"acct1@example.test": _ok_account(max_machines=1)},
             active_machines=[],
         )
         self.assertIn(FitReasonCode.account_limit, [r.code for r in r3.machines[0].reasons])
@@ -318,14 +330,10 @@ class TestPlacement(unittest.TestCase):
             catalog=self.catalog,
             catalog_error=None,
             accounts={
-                "acct1@example.test": _ok_account("acct1@example.test"),
-                "acct2@example.test": _ok_account("acct2@example.test"),
+                "acct1@example.test": _ok_account("acct1@example.test", max_machines=1),
+                "acct2@example.test": _ok_account("acct2@example.test", max_machines=1),
             },
-            active_machines=[
-                ActiveMachineInfo(
-                    "p1-m1", "acct1@example.test", "p1", "预设A", frozenset({"qwen3.8-27b"})
-                )
-            ],
+            active_machines=[ActiveMachineInfo("p1-m1", "acct1@example.test", frozenset({"qwen3.8-27b"}))],
             starting_indices=[1],
         )
         self.assertTrue(r4.ok)
@@ -386,11 +394,10 @@ class TestPlacement(unittest.TestCase):
 
     def test_the_account_limit_does_not_apply_to_a_take_over(self) -> None:
         # The web machine and one more are the account's unmanaged machines and a third runs managed: the
-        # account is over its limit of 2 even counting the web machine once. A take-over starts no machine, so
-        # the limit does not refuse it.
-        self.assertEqual(self.catalog.platform.max_machines_per_account, 2)
-        accounts = {"acct1@example.test": _ok_account(unmanaged_count=2)}
-        running = [ActiveMachineInfo("m0", "acct1@example.test", "p0", "旧预设", frozenset({"other"}))]
+        # account is over its cap of 2 even counting the web machine once. A take-over starts no machine, so
+        # the cap does not refuse it.
+        accounts = {"acct1@example.test": _ok_account(unmanaged_count=2, max_machines=2)}
+        running = [ActiveMachineInfo("m0", "acct1@example.test", frozenset({"other"}))]
         draft = self._takeover(models=("qwen3-8b-fp8",))
         allocated = fit(draft, catalog=self.catalog, catalog_error=None, accounts=accounts, active_machines=running)
         self.assertIn(FitReasonCode.account_limit, [x.code for x in allocated.reasons])  # 2 + 1 + 1 = 4 > 2
@@ -417,7 +424,7 @@ class TestPlacement(unittest.TestCase):
     def test_a_measured_machine_counts_once_in_the_limit_of_the_other_machines(self) -> None:
         # The measured machine is already among the account's unmanaged ones: another machine of the same draft
         # on that account sees it once (1 unmanaged + 1 planned = 2, at the limit), not twice.
-        accounts = {"acct1@example.test": _ok_account(unmanaged_count=1)}
+        accounts = {"acct1@example.test": _ok_account(unmanaged_count=1, max_machines=2)}
         draft = _draft([
             PresetMachineDraft(account="acct1@example.test", gpu="A100", models=["qwen3.8-27b-uc-1m"]),
             PresetMachineDraft(account="acct1@example.test", gpu="G4", models=["qwen3-8b-fp8"]),
@@ -428,48 +435,41 @@ class TestPlacement(unittest.TestCase):
         )
         self.assertTrue(r.ok, r.reasons)
 
-    def test_reason_model_taken_and_model_duplicated(self) -> None:
-        draft_taken = _draft(
-            [
-                PresetMachineDraft(
-                    account="acct1@example.test", gpu="G4", models=["qwen3.8-27b-uc-1m"]
-                )
-            ]
+    def test_a_name_another_machine_serves_is_numbered_and_never_refuses(self) -> None:
+        accounts = {"acct1@example.test": _ok_account(), "acct2@example.test": _ok_account("acct2@example.test")}
+        other = ActiveMachineInfo("m-other", "acct2@example.test", frozenset({"qwen3.8-27b", "qwen3-8b-2"}))
+        draft = _draft([
+            PresetMachineDraft(account="acct1@example.test", gpu="G4", models=["qwen3.8-27b-uc-1m", "qwen3-8b-fp8"]),
+            PresetMachineDraft(account="acct2@example.test", gpu="G4", models=["qwen3-8b-fp8"]),
+        ])
+        res = fit(draft, catalog=self.catalog, catalog_error=None, accounts=accounts, active_machines=[other])
+        self.assertTrue(res.ok, res.reasons)
+        # the base name to the first model nobody serves; the lowest free number past the taken ones and those an
+        # earlier machine of the draft was given
+        self.assertEqual(
+            [m.served_names for m in res.machines],
+            [{"qwen3.8-27b-uc-1m": "qwen3.8-27b-2", "qwen3-8b-fp8": "qwen3-8b"}, {"qwen3-8b-fp8": "qwen3-8b-3"}],
         )
-        r_taken = fit(
-            draft_taken,
-            catalog=self.catalog,
-            catalog_error=None,
-            accounts={"acct1@example.test": _ok_account()},
-            active_machines=[
-                ActiveMachineInfo(
-                    "m-other", "acct2@example.test", "p9", "日常对话", frozenset({"qwen3.8-27b"})
-                )
-            ],
-        )
-        self.assertFalse(r_taken.ok)
-        taken_reasons = [r for r in r_taken.machines[0].reasons if r.code == FitReasonCode.model_taken]
-        self.assertEqual(len(taken_reasons), 1)
-        self.assertIn("日常对话", taken_reasons[0].message)
+        # a machine not being started names nothing (its names are its record's)
+        partial = fit(draft, catalog=self.catalog, catalog_error=None, accounts=accounts, active_machines=[other],
+                      starting_indices=[1])
+        self.assertEqual([m.served_names for m in partial.machines], [{}, {"qwen3-8b-fp8": "qwen3-8b"}])
 
-        draft_dup = _draft(
-            [
-                PresetMachineDraft(account="acct1@example.test", gpu="G4", models=["qwen3-8b-fp8"]),
-                PresetMachineDraft(account="acct2@example.test", gpu="G4", models=["qwen3-8b-fp8"]),
-            ]
-        )
-        r_dup = fit(
-            draft_dup,
-            catalog=self.catalog,
-            catalog_error=None,
-            accounts={
-                "acct1@example.test": _ok_account("acct1@example.test"),
-                "acct2@example.test": _ok_account("acct2@example.test"),
-            },
-            active_machines=[],
-        )
-        self.assertFalse(r_dup.ok)
-        self.assertIn(FitReasonCode.model_duplicated, [r.code for r in r_dup.machines[0].reasons])
+    def test_one_machine_listing_a_model_twice_is_refused(self) -> None:
+        draft = _draft([PresetMachineDraft(account="acct1@example.test", gpu="G4", models=["qwen3-8b-fp8"] * 2)])
+        res = fit(draft, catalog=self.catalog, catalog_error=None, accounts={"acct1@example.test": _ok_account()},
+                  active_machines=[])
+        self.assertEqual([(r.code, r.message) for r in res.reasons],
+                         [(FitReasonCode.model_duplicated, "机器 1 模型 qwen3-8b-fp8 列出了 2 次")])
+
+    def test_the_high_memory_shape_is_asked_only_of_a_gpu_the_catalog_offers_it_for(self) -> None:
+        accounts = {"acct1@example.test": _ok_account()}
+        for gpu, ok in (("A100", True), ("T4", True), ("G4", False), ("L4", False), ("H100", False)):
+            with self.subTest(gpu=gpu):
+                machine = PresetMachineDraft(account="acct1@example.test", gpu=gpu, models=["qwen3-8b-fp8"], high_mem=True)
+                res = fit(_draft([machine]), catalog=self.catalog, catalog_error=None, accounts=accounts, active_machines=[])
+                refused = [r.message for r in res.reasons if r.code == FitReasonCode.high_mem_unavailable]
+                self.assertEqual(refused, [] if ok else [f"机器 1 {gpu} 在模型目录中不提供高内存规格"])
 
     def test_vram_shares_single_and_multi_vllm(self) -> None:
         e27 = self.catalog.models["qwen3.8-27b-uc-1m"]
@@ -567,11 +567,7 @@ class TestPlacement(unittest.TestCase):
                     "acct1@example.test": bad_sibling,
                     "acct2@example.test": _ok_account("acct2@example.test"),
                 },
-                active_machines=[
-                    ActiveMachineInfo(
-                        "p1-m1", "acct1@example.test", "p1", "预设A", frozenset({"qwen3.8-27b"})
-                    )
-                ],
+                active_machines=[ActiveMachineInfo("p1-m1", "acct1@example.test", frozenset({"qwen3.8-27b"}))],
                 starting_indices=[1],
             )
             self.assertTrue(res.ok)
@@ -593,10 +589,14 @@ class TestPlacement(unittest.TestCase):
             deployment_id="dep12345678",
             gpu=self.catalog.gpus["G4"],
             entries=[e27, e8_slow],
+            served={**own_names(self.catalog), e27.id: "qwen3.8-27b-2"},
             engines=self.catalog.engines,
             idle_minutes=30,
         )
         self.assertEqual(plan["deployment_id"], "dep12345678")
+        # each instance is served under the name it was given; its catalog entry is sent as it is
+        self.assertEqual([i["served_name"] for i in plan["instances"]], ["qwen3.8-27b-2", "qwen3-8b"])
+        self.assertEqual(plan["instances"][0]["entry"]["served_name"], "qwen3.8-27b")
         self.assertEqual(plan["deploy_deadline_s"], 2700)
         self.assertEqual(plan["engines_disk_gib"], {"vllm": 12.0})
         self.assertEqual(plan["disk_need_gib"], 53.0)
@@ -632,6 +632,7 @@ class TestPlacement(unittest.TestCase):
             deployment_id="dep-mix-1",
             gpu=self.catalog.gpus["G4"],
             entries=[comfy_e, vllm_b],
+            served={comfy_e.id: comfy_e.served_name, vllm_b.id: vllm_b.served_name},
             engines=engines,
             idle_minutes=30,
         )
@@ -662,7 +663,6 @@ class TestPlacement(unittest.TestCase):
         by_served = {**self.catalog.models_by_served, huge_comfy.served_name: huge_comfy, tiny_vllm.served_name: tiny_vllm}
         engines = {**self.catalog.engines, EngineName.comfyui: EngineSpec(name=EngineName.comfyui, disk_gib=8.0)}
         cat = Catalog(
-            platform=self.catalog.platform,
             gpus=self.catalog.gpus,
             engines=engines,
             models=models,

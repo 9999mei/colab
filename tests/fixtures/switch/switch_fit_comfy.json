@@ -18,7 +18,10 @@
           "have": 161.0,
           "estimated": false
         },
-        "reasons": []
+        "reasons": [],
+        "served_names": {
+          "qwen-image-2.1-uc": "qwen-image-2.1"
+        }
       }
     ]
   }

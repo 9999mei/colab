@@ -23,3 +23,9 @@ def write_catalog_copy(target: Path, mutate: Any = None) -> Path:
         mutate(data)
     target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return target
+
+
+def own_names(catalog: Any) -> dict[str, str]:
+    """Every entry under its own served name: placement.instance_plan's `served` for a machine whose models no other
+    machine serves."""
+    return {e.id: e.served_name for e in catalog.models.values()}

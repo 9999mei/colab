@@ -637,10 +637,8 @@ def _switch_fit(project_root: Path, machine_id: str, models: list[str], balance:
     facts = placement.AccountFacts(email=rec.account, auth=AuthStatus.ok, balance=balance, threshold=20.0,
                                    eligible_gpus=frozenset({"G4", "A100", "L4", "T4"}), unmanaged_count=0)
     active = [
-        placement.ActiveMachineInfo(machine_id=rec.id, account=ACCOUNT_1, preset_id="p1", preset_name="日常对话",
-                                    served_names=frozenset({"qwen3.8-27b", "qwen3-8b"})),
-        placement.ActiveMachineInfo(machine_id=SWITCH_IMAGE_ID, account=ACCOUNT_2, preset_id=None,
-                                    preset_name="生图测试（临时微调）", served_names=frozenset({"qwen-image-2.1"})),
+        placement.ActiveMachineInfo(machine_id=rec.id, account=ACCOUNT_1, served_names=frozenset({"qwen3.8-27b", "qwen3-8b"})),
+        placement.ActiveMachineInfo(machine_id=SWITCH_IMAGE_ID, account=ACCOUNT_2, served_names=frozenset({"qwen-image-2.1"})),
     ]
     figure = switch.measured_figure(rec, catalog)
     assert figure is not None

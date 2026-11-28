@@ -18,7 +18,7 @@ from agent.engines.vllm import (
 from agent.plan import parse_plan
 from manager.catalog import load_catalog
 from manager.placement import instance_plan
-from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH
+from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH, own_names
 
 
 class _FakeResp:
@@ -47,6 +47,7 @@ class TestAgentVllm(unittest.TestCase):
             deployment_id="dep1",
             gpu=self.catalog.gpus["G4"],
             entries=[self.catalog.models["qwen3.8-27b-uc-1m"]],
+            served=own_names(self.catalog),
             engines=self.catalog.engines,
             idle_minutes=30,
         )
@@ -71,6 +72,7 @@ class TestAgentVllm(unittest.TestCase):
                 self.catalog.models["qwen3.8-27b-uc-1m"],
                 self.catalog.models["qwen3-8b-fp8"],
             ],
+            served=own_names(self.catalog),
             engines=self.catalog.engines,
             idle_minutes=30,
         )
@@ -122,6 +124,7 @@ vllm:kv_cache_usage_perc 0.0
                     deployment_id="dep1",
                     gpu=self.catalog.gpus["G4"],
                     entries=[self.catalog.models["qwen3.8-27b-uc-1m"]],
+                    served=own_names(self.catalog),
                     engines=self.catalog.engines,
                     idle_minutes=30,
                 )
@@ -132,6 +135,7 @@ vllm:kv_cache_usage_perc 0.0
                     deployment_id="dep2",
                     gpu=self.catalog.gpus["G4"],
                     entries=[self.catalog.models["qwen3.8-27b-uc-512k"]],
+                    served=own_names(self.catalog),
                     engines=self.catalog.engines,
                     idle_minutes=30,
                 )
@@ -186,6 +190,7 @@ vllm:kv_cache_usage_perc 0.0
                 deployment_id="dep1",
                 gpu=self.catalog.gpus["G4"],
                 entries=[self.catalog.models["qwen3-8b-fp8"]],
+                served=own_names(self.catalog),
                 engines=self.catalog.engines,
                 idle_minutes=30,
             )

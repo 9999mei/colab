@@ -26,35 +26,35 @@
         "vram_gib": 96.0,
         "disk_gib": 235.0,
         "disk_estimated": true,
-        "high_mem": false
+        "high_mem_offered": false
       },
       {
         "id": "A100",
         "vram_gib": 40.0,
         "disk_gib": 235.0,
         "disk_estimated": false,
-        "high_mem": false
+        "high_mem_offered": true
       },
       {
         "id": "L4",
         "vram_gib": 22.0,
         "disk_gib": 235.0,
         "disk_estimated": false,
-        "high_mem": false
+        "high_mem_offered": false
       },
       {
         "id": "T4",
         "vram_gib": 15.0,
         "disk_gib": 78.0,
         "disk_estimated": true,
-        "high_mem": false
+        "high_mem_offered": true
       },
       {
         "id": "H100",
         "vram_gib": 80.0,
         "disk_gib": 166.0,
         "disk_estimated": true,
-        "high_mem": false
+        "high_mem_offered": false
       }
     ],
     "models": [
@@ -223,8 +223,7 @@
           "reason": "models.json 读取失败，请修复后重新加载"
         }
       }
-    ],
-    "max_machines_per_account": 2
+    ]
   },
   "accounts": [
     {
@@ -237,6 +236,7 @@
       "threshold": 20.0,
       "action": "remind",
       "below_threshold": false,
+      "max_machines": null,
       "gpus": [
         {
           "id": "G4",
@@ -278,6 +278,7 @@
       "threshold": 10.0,
       "action": "release",
       "below_threshold": false,
+      "max_machines": null,
       "gpus": [
         {
           "id": "G4",
@@ -325,6 +326,7 @@
             "qwen3.8-27b-uc-1m",
             "qwen3-8b-fp8"
           ],
+          "high_mem": false,
           "machine_id": "p1-m1"
         }
       ],
@@ -343,7 +345,8 @@
               "have": 235.0,
               "estimated": true
             },
-            "reasons": []
+            "reasons": [],
+            "served_names": {}
           }
         ]
       },
@@ -367,6 +370,7 @@
       "index": 0,
       "account": "a1user@example.test",
       "gpu": "G4",
+      "high_mem": false,
       "session_name": "cm-p1-m1-a1b2c3d4",
       "phase": "running",
       "alert": null,

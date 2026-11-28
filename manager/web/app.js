@@ -839,6 +839,7 @@
     slot(row, "mr-title").textContent = m.preset_name;
     slot(row, "mr-gpu").textContent = `${m.gpu}${vramLabel}`;
     setVis(slot(row, "mr-takeover-tag"), Boolean(m.takeover));
+    setVis(slot(row, "mr-highmem-tag"), Boolean(m.high_mem));
 
     const modelsWrap = slot(row, "mr-models");
     modelsWrap.textContent = "";
@@ -1625,7 +1626,7 @@
     const account = firstAcct ? firstAcct.email : "";
     const elig = firstAcct && firstAcct.gpus && firstAcct.gpus.find((g) => g.eligible);
     const gpu = (elig && elig.id) || (st && st.catalog.gpus[0] && st.catalog.gpus[0].id) || "";
-    return { account, gpu, models: defaultModalModels(), sourceMachineId: null };
+    return { account, gpu, highMem: false, models: defaultModalModels(), sourceMachineId: null };
   }
 
   // A new machine card starts with the catalog's first model checked.
@@ -1647,6 +1648,7 @@
       ui.modal.machines = preset.machines.map((pm) => ({
         account: pm.account,
         gpu: pm.gpu,
+        highMem: Boolean(pm.high_mem),
         models: [...pm.models],
         sourceMachineId: pm.machine_id || null,
       }));
@@ -1691,7 +1693,9 @@
     ui.modal.name = preset ? preset.name : "";
     ui.modal.idleMinutes = preset ? preset.idle_minutes : BLANK_IDLE_MINUTES;
     ui.modal.machines = preset
-      ? preset.machines.map((pm) => ({ account: pm.account, gpu: pm.gpu, models: [...pm.models], sourceMachineId: null }))
+      ? preset.machines.map((pm) => ({
+          account: pm.account, gpu: pm.gpu, highMem: Boolean(pm.high_mem), models: [...pm.models], sourceMachineId: null,
+        }))
       : [makeDefaultModalMachine()];
     ui.modal.fit = preset ? preset.fit || null : null;
     renderModal(true);
@@ -1714,7 +1718,7 @@
     ui.modal.name = `网页 ${inspection.accelerator}`;
     ui.modal.idleMinutes = BLANK_IDLE_MINUTES;
     ui.modal.machines = [
-      { account: inspection.account, gpu: inspection.accelerator, models: defaultModalModels(), sourceMachineId: null },
+      { account: inspection.account, gpu: inspection.accelerator, highMem: false, models: defaultModalModels(), sourceMachineId: null },
     ];
     ui.modal.fit = null;
     renderModal(true);
@@ -1742,7 +1746,10 @@
       name: retry ? retry.name : m.preset_name,
       idleMinutes: retry ? retry.idle_minutes : m.idle ? m.idle.minutes : BLANK_IDLE_MINUTES,
       machines: [
-        { account: m.account, gpu: m.gpu, models: retry ? [...retry.models] : m.instances.map((i) => i.entry_id), sourceMachineId: null },
+        {
+          account: m.account, gpu: m.gpu, highMem: false, models: retry ? [...retry.models] : m.instances.map((i) => i.entry_id),
+          sourceMachineId: null,
+        },
       ],
       fit: null,
     });
@@ -1800,11 +1807,16 @@
     return ["/api/presets/check", buildModalCheckPayload()];
   }
 
+  // PresetMachineDraft of each card: the body of the check, the deploy and a preset save.
+  function machineDrafts() {
+    return ui.modal.machines.map((m) => ({ account: m.account, gpu: m.gpu, models: [...m.models], high_mem: m.highMem }));
+  }
+
   function buildModalCheckPayload() {
     return {
       name: checkName(),
       idle_minutes: Number(ui.modal.idleMinutes),
-      machines: ui.modal.machines.map((m) => ({ account: m.account, gpu: m.gpu, models: [...m.models] })),
+      machines: machineDrafts(),
       source_preset_id: ui.modal.mode === "deploy" ? ui.modal.presetId : null,
       update_preset: ui.modal.mode === "deploy" ? Boolean(ui.modal.updatePreset) : false,
     };
@@ -2001,6 +2013,19 @@
     }
   }
 
+  // 高内存 is offered for a GPU whose catalog entry offers its high-memory shape (GpuView.high_mem_offered). It also shows
+  // while it is on: a preset may ask it of a GPU the catalog no longer offers it for, which the check refuses, and the
+  // choice stays in sight to be taken off. Picking another GPU takes it off unless that GPU offers it too.
+  function highMemOffered(gpu) {
+    const g = (ui.state.catalog.gpus || []).find((x) => x.id === gpu);
+    return Boolean(g && g.high_mem_offered);
+  }
+
+  function patchDmHighMem(card, md) {
+    setVis(slot(card, "dmm-highmem-wrap"), md.highMem || highMemOffered(md.gpu));
+    slot(card, "dmm-highmem").checked = md.highMem;
+  }
+
   // The inspection's figures as one line; a figure the inspection could not measure (no GPU answered) is left out.
   function measuredHardwareLine(insp) {
     const parts = [insp.accelerator];
@@ -2057,6 +2082,7 @@
       } else {
         fillDmAccountSelect(slot(card, "dmm-account"), md, accounts);
         fillDmGpuChoices(slot(card, "dmm-gpus"), md, idx, accountMap.get(md.account), catalogGpus, catGpuMap);
+        patchDmHighMem(card, md);
       }
 
       const modelsBox = slot(card, "dmm-models");
@@ -2155,6 +2181,29 @@
     }
   }
 
+  // The catalog model a card's check named by its id, served under the name the check gave it (MachineFitView.served_names).
+  function servedAs(mf, cm) {
+    const name = mf && mf.served_names ? mf.served_names[cm.id] : undefined;
+    return name ? { ...cm, served_name: name } : cm;
+  }
+
+  // The models of a card that will be served under a numbered name: another machine serves the catalog's name.
+  function renderServedNames(list, mf) {
+    const renamed = (ui.state.catalog.models || []).filter((cm) => servedAs(mf, cm).served_name !== cm.served_name);
+    list.replaceChildren(
+      ...renamed.map((cm) => {
+        const li = cloneTemplate("tpl-dm-served");
+        const as = servedAs(mf, cm);
+        slot(li, "dms-model").textContent = cm.name;
+        slot(li, "dms-name").textContent = as.served_name;
+        slot(li, "dms-route").replaceChildren(...switchParts.routeNodes({ prefix: cm.route_prefix, served_name: as.served_name, kind: cm.kind }));
+        slot(li, "dms-base").textContent = cm.served_name;
+        return li;
+      })
+    );
+    setVis(list, renamed.length > 0);
+  }
+
   function renderModalFit() {
     const backdrop = slot(document, "deploy-modal");
     if (!ui.modal.open) return;
@@ -2174,6 +2223,7 @@
       const diskFill = slot(card, "dmm-disk-fill");
       const diskEst = slot(card, "dmm-disk-estimated");
       const verdict = slot(card, "dmm-verdict");
+      renderServedNames(slot(card, "dmm-served"), ui.modal.mode === "edit" ? null : mf);
 
       if (!mf) {
         card.classList.remove("is-refused");
@@ -2283,7 +2333,7 @@
     slot(box, "dm-impact-list").replaceChildren(
       ...switchParts.impactItems({
         instances: m.instances,
-        selected: ui.state.catalog.models.filter((cm) => chosen.has(cm.id)),
+        selected: ui.state.catalog.models.filter((cm) => chosen.has(cm.id)).map((cm) => servedAs(ui.modal.fit.machines[0], cm)),
         routeOf: switchRouteOf,
         presetName: m.preset_id != null ? m.preset_name : null,
       })
@@ -2303,11 +2353,7 @@
 
   // PresetDraft: what a preset save and a deployment send (a take-over sends TakeoverRequest instead).
   function buildPresetDraft(name) {
-    return {
-      name,
-      idle_minutes: Number(ui.modal.idleMinutes),
-      machines: ui.modal.machines.map((m) => ({ account: m.account, gpu: m.gpu, models: [...m.models] })),
-    };
+    return { name, idle_minutes: Number(ui.modal.idleMinutes), machines: machineDrafts() };
   }
 
   async function handleModalSubmit() {
@@ -2470,6 +2516,10 @@
     const thSel = slot(row, "threshold-action");
     if (document.activeElement !== thSel) thSel.value = a.action;
     thSel.disabled = busy;
+
+    const capInput = slot(row, "max-machines-input");
+    if (document.activeElement !== capInput) capInput.value = a.max_machines == null ? "" : String(a.max_machines);
+    capInput.disabled = busy;
 
     const gpusBox = slot(row, "gpus");
     gpusBox.textContent = "";
@@ -2661,7 +2711,6 @@
 
     const gpus = cat.gpus || [];
     setVis(slot(document, "catalog-gpus-card"), gpus.length > 0);
-    slot(document, "catalog-concurrency").textContent = `单账号并发上限 ${cat.max_machines_per_account} 台`;
     const gpuBody = slot(document, "catalog-gpus");
     gpuBody.textContent = "";
     const gFrag = document.createDocumentFragment();
@@ -2742,6 +2791,15 @@
     }
     runAccountMutation(acctRow, (email) =>
       apiFetch("PUT", `/api/accounts/${encodeURIComponent(email)}/threshold`, { threshold: rawVal, action })
+    );
+  }
+
+  // 同时运行台数上限: empty is 不限 (null); the manager checks the number and states what it refuses.
+  function handleAccountMaxMachinesSave(acctRow) {
+    const raw = slot(acctRow, "max-machines-input").value.trim();
+    const max_machines = raw === "" ? null : Number(raw);
+    runAccountMutation(acctRow, (email) =>
+      apiFetch("PUT", `/api/accounts/${encodeURIComponent(email)}/max-machines`, { max_machines })
     );
   }
 
@@ -3155,6 +3213,11 @@
         if (acctRow) handleAccountThresholdSave(acctRow);
         return;
       }
+      if (target.matches('[data-slot="max-machines-input"]')) {
+        const acctRow = target.closest(".acct");
+        if (acctRow) handleAccountMaxMachinesSave(acctRow);
+        return;
+      }
       if (target.matches('[data-action="set-idle"]')) {
         const row = target.closest(".machine-row");
         if (row) handleMachineIdleChange(row.dataset.machineId, target);
@@ -3193,6 +3256,11 @@
         scheduleModalCheck(false);
       } else if (target.matches('[data-slot="gpu-radio"]')) {
         md.gpu = target.value;
+        md.highMem = md.highMem && highMemOffered(md.gpu);
+        patchDmHighMem(mCard, md);
+        scheduleModalCheck(false);
+      } else if (target.matches('[data-slot="dmm-highmem"]')) {
+        md.highMem = target.checked;
         scheduleModalCheck(false);
       } else if (target.matches('[data-slot="model-check"]')) {
         const set = new Set(md.models);

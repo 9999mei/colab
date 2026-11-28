@@ -347,51 +347,50 @@ class TestDeploy(unittest.TestCase):
             self.assertEqual(env.deploy.get_record(mid).phase, MachinePhase.release_failed)
             self.assertEqual(auth(), AuthStatus.reauth_required)
 
-    def test_concurrent_deploy_same_model_only_one_succeeds(self) -> None:
+    def test_the_same_model_deployed_at_once_on_several_machines_gets_distinct_numbered_names(self) -> None:
+        """Preset deploys and draft deploys racing each other: each name is given under the deploy lock, once; the
+        record and the plan carry it; an ended machine's name is free again (the lowest is taken)."""
         with tempfile.TemporaryDirectory() as td:
             env = _Env(Path(td))
             env.add_ready_account("a1@example.test")
-            env.add_ready_account("a2@example.test")
-            p1 = env.presets.create(
-                PresetDraft(
-                    name="预设1",
-                    idle_minutes=30,
-                    machines=[PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
-                )
-            )
-            p2 = env.presets.create(
-                PresetDraft(
-                    name="预设2",
-                    idle_minutes=30,
-                    machines=[PresetMachineDraft(account="a2@example.test", gpu="G4", models=["qwen3-8b-fp8"])],
-                )
-            )
-            barrier = threading.Barrier(2)
-            results: list[Any] = []
 
-            def run(pid: str) -> None:
+            def draft(name: str) -> PresetDraft:
+                return PresetDraft(name=name, idle_minutes=30, machines=[
+                    PresetMachineDraft(account="a1@example.test", gpu="G4", models=["qwen-image-2.1-uc"])])
+
+            presets = [env.presets.create(draft(f"预设{i}")) for i in range(2)]
+            launches = [lambda p=p: env.deploy.start_preset(p) for p in presets]
+            launches += [lambda i=i: env.deploy.start_deploy(draft(f"临时{i}"))[0] for i in range(2)]
+            barrier = threading.Barrier(len(launches))
+            mids: list[str] = []
+
+            def run(launch: Any) -> None:
                 barrier.wait()
-                try:
-                    results.append(("ok", env.deploy.start_preset(pid)))
-                except ApiError as exc:
-                    results.append(("err", exc.code))
+                mids.extend(launch())
 
-            t1 = threading.Thread(target=run, args=(p1,))
-            t2 = threading.Thread(target=run, args=(p2,))
-            t1.start(); t2.start(); t1.join(); t2.join()
+            threads = [threading.Thread(target=run, args=(launch,)) for launch in launches]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
 
-            oks = [r for r in results if r[0] == "ok"]
-            errs = [r for r in results if r[0] == "err"]
-            self.assertEqual(len(oks), 1)
-            self.assertEqual(errs, [("err", ErrorCode.deploy_refused)])
+            def served(mid: str) -> tuple[str, str]:
+                rec = env.deploy.get_record(mid)
+                return rec.instances[0].served_name, rec.plan["instances"][0]["served_name"]
+
+            names = sorted(served(mid) for mid in mids)
+            numbered = ("qwen-image-2.1", "qwen-image-2.1-2", "qwen-image-2.1-3", "qwen-image-2.1-4")
+            self.assertEqual(names, [(n, n) for n in numbered])
+            second = next(mid for mid in mids if served(mid)[0] == "qwen-image-2.1-2")
+            env.deploy.stop_machine(second, async_run=False)
+            [again] = env.deploy.start_deploy(draft("再来一台"))[0]
+            self.assertEqual(served(again), ("qwen-image-2.1-2", "qwen-image-2.1-2"))
 
     def test_concurrent_deploy_same_account_limit_1_only_one_succeeds(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            env = _Env(
-                Path(td),
-                catalog_mutate=lambda d: d["platform"].__setitem__("max_machines_per_account", 1),
-            )
+            env = _Env(Path(td))
             env.add_ready_account("a1@example.test")
+            env.accounts.update_max_machines("a1@example.test", 1)  # the account's own cap (账号 page)
             p1 = env.presets.create(
                 PresetDraft(
                     name="预设A",
@@ -520,19 +519,23 @@ class TestDeploy(unittest.TestCase):
             self.assertTrue(res.cancelled)
             self.assertGreaterEqual(len([a for a in attempts if a[1] is not None]), 2)
 
-    def test_allocation_asks_for_the_high_memory_shape_the_catalog_marks(self) -> None:
-        for gpu, high_mem in (("G4", True), ("L4", False)):  # G4 marked in this test's own catalog only
-            with self.subTest(gpu=gpu), tempfile.TemporaryDirectory() as td:
-                env = _Env(Path(td), catalog_mutate=lambda d: d["gpus"]["G4"].__setitem__("high_mem", True))
-                env.add_ready_account("a1@example.test")
-                pid = env.presets.create(
-                    PresetDraft(name="形状", idle_minutes=30, machines=[PresetMachineDraft(account="a1@example.test", gpu=gpu, models=["qwen3-8b-fp8"])])
-                )
-                mid = env.deploy.start_preset(pid)[0]
+    def test_each_machine_is_allocated_in_the_shape_its_draft_asks_for(self) -> None:
+        """Two A100s of one preset, one in the high-memory shape: only its `colab new` carries --high-mem, and its
+        record keeps what was requested."""
+        with tempfile.TemporaryDirectory() as td:
+            env = _Env(Path(td))
+            env.add_ready_account("a1@example.test", gpus=("A100",))
+            pid = env.presets.create(PresetDraft(name="形状", idle_minutes=30, machines=[
+                PresetMachineDraft(account="a1@example.test", gpu="A100", models=["qwen3-8b-fp8"], high_mem=True),
+                PresetMachineDraft(account="a1@example.test", gpu="A100", models=["qwen-image-2.1-uc"]),
+            ]))
+            asked: dict[bool, list[str]] = {}
+            for mid in env.deploy.start_preset(pid):
+                env.popen_calls.clear()
                 env.deploy.run_machine_worker(mid)
-                new_calls = [argv for argv in env.popen_calls if "new" in argv]
-                self.assertEqual(len(new_calls), 1, env.popen_calls)
-                self.assertEqual(new_calls[0][new_calls[0].index("--gpu"):], ["--gpu", gpu, *(["--high-mem"] if high_mem else [])])
+                [new] = [argv for argv in env.popen_calls if "new" in argv]
+                asked[env.deploy.get_record(mid).high_mem] = new[new.index("--gpu"):]
+            self.assertEqual(asked, {True: ["--gpu", "A100", "--high-mem"], False: ["--gpu", "A100"]})
 
     def test_allocation_412_and_400_mark_alloc_failed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -540,11 +543,12 @@ class TestDeploy(unittest.TestCase):
             cred = base / "a.json"
             cred.write_text("{}", encoding="utf-8")
             for case, high_mem, expect_substr in (
-                ("post_412", False, "412"),
-                ("get_412", False, "412"),
-                ("post_400", False, "400 后端拒绝所选 GPU："),
+                # Colab's own words, as the CLI printed them
+                ("post_412", False, "Colab 拒绝了这次申请：[colab] Allocation refused (precondition failed). This can mean"),
+                ("get_412", False, "Colab 拒绝了这次申请：colab_cli.client.ColabRequestError: Failed to issue request GET"),
+                ("post_400", False, "Colab 拒绝了这次申请：[colab] Backend rejected accelerator 'G4'."),
                 # the high-memory shape asked for and refused (seen for G4 on an account without it)
-                ("post_400", True, "以高内存规格申请"),
+                ("post_400", True, "（本次以高内存规格申请，--high-mem；没有该规格资格的账号会被拒绝）"),
             ):
                 rc, out_msg = recorded_new(case)
                 res = allocation.run_allocation(
@@ -2569,8 +2573,8 @@ class TestDeploy(unittest.TestCase):
             self.assertEqual(env.deploy.clear_ended_machines(), 0)
             self.assertEqual(writes, 0)
 
-    def test_start_deploy_four_branches_atomic_rollback_and_model_taken(self) -> None:
-        """ST-2: POST /api/deploy 4 branches, single JsonStore.update atomicity, and ad-hoc model_taken."""
+    def test_start_deploy_four_branches_and_atomic_rollback(self) -> None:
+        """ST-2: POST /api/deploy 4 branches and single JsonStore.update atomicity."""
         with tempfile.TemporaryDirectory() as td:
             env = _Env(Path(td))
             env.add_ready_account("a1@example.test")
@@ -2635,13 +2639,6 @@ class TestDeploy(unittest.TestCase):
             self.assertIsNone(env.deploy.get_record(mids_adhoc[0]).preset_id)
             self.assertFalse(env.deploy.has_non_terminal_for_preset(pid_tpl))
             self.assertEqual(env.presets.get(pid_tpl).name, "空白参考模板")
-
-            # Decision #8 + B-2: duplicate model against ad-hoc machine refused WITHOUT mislabeling as "预设".
-            with self.assertRaises(ApiError) as ctx_dup:
-                env.deploy.start_deploy(tweaked_img)
-            self.assertEqual(ctx_dup.exception.code, ErrorCode.deploy_refused)
-            self.assertIn("已由「双机模板（改图）」提供", ctx_dup.exception.message)
-            self.assertNotIn("已由预设「双机模板（改图）」提供", ctx_dup.exception.message)
 
             # Branch 3 fit failure -> 409 deploy_refused without mutating idle preset.
             over_vram = PresetDraft(
@@ -3075,6 +3072,15 @@ class TestTakeOver(unittest.TestCase):
             self.assertEqual(self._verbs(env)[:3], ["open", "clear", "upload"])
             self.assertEqual(env.deploy.get_record(mid).phase, MachinePhase.deploying)
             self.assertFalse(env.deploy.is_bootstrapping(mid))
+
+    def test_a_take_over_of_a_model_another_machine_serves_is_numbered(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td)
+            env.deploy.start_deploy(PresetDraft(name="另一台", idle_minutes=30, machines=[  # the same model, allocated
+                PresetMachineDraft(account=self.ACCOUNT, gpu="G4", models=["qwen3.8-27b-uc-1m"])]))
+            rec = env.deploy.get_record(self._take(env))
+            self.assertEqual((rec.instances[0].served_name, rec.plan["instances"][0]["served_name"]),
+                             ("qwen3.8-27b-2", "qwen3.8-27b-2"))
 
     def test_a_machine_that_is_no_longer_unmanaged_is_refused(self) -> None:
         cases = {

@@ -23,6 +23,7 @@ from manager import procs, proxy
 from manager.app import ManagerApp
 from manager.contract import (
     AccountAddRequest,
+    AccountMaxMachinesRequest,
     AccountThresholdRequest,
     ApiError,
     CatalogCheckRequest,
@@ -123,6 +124,13 @@ def _h_update_threshold(
 ):
     req = _parse_model(AccountThresholdRequest, b)
     return 200, app.update_threshold(p["email"], req)
+
+
+def _h_update_max_machines(
+    app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]
+):
+    req = _parse_model(AccountMaxMachinesRequest, b)
+    return 200, app.update_max_machines(p["email"], req)
 
 
 def _h_delete_account(
@@ -412,6 +420,9 @@ ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", re.compile(r"^/api/oauth$"), _h_oauth, "oauth_start"),
     RouteSpec("POST", re.compile(r"^/api/accounts$"), _h_add_account, "account_add"),
     RouteSpec("PUT", re.compile(r"^/api/accounts/(?P<email>[^/]+)/threshold$"), _h_update_threshold, "account_threshold"),
+    RouteSpec(
+        "PUT", re.compile(r"^/api/accounts/(?P<email>[^/]+)/max-machines$"), _h_update_max_machines, "account_max_machines"
+    ),
     RouteSpec("DELETE", re.compile(r"^/api/accounts/(?P<email>[^/]+)$"), _h_delete_account, "account_delete"),
     RouteSpec("POST", re.compile(r"^/api/presets/check$"), _h_check_preset, "preset_check"),
     RouteSpec("POST", re.compile(r"^/api/presets$"), _h_create_preset, "preset_create"),

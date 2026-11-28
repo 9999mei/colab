@@ -85,8 +85,11 @@ def run_r0() -> int:
                 flush=True,
             )
 
-            # R0-②: Refusal real chain (over-VRAM + over-account-limit -> 409 deploy_refused, 0 colab calls)
-            limit = state.catalog.max_machines_per_account
+            # R0-②: Refusal real chain (over-VRAM + over the account's own cap -> 409 deploy_refused, 0 colab calls)
+            limit = 1
+            enc_email = quote(imported, safe="")
+            st_cap, raw_cap = _http_json(port, "PUT", f"/api/accounts/{enc_email}/max-machines", {"max_machines": limit})
+            assert st_cap == 200 and json.loads(raw_cap)["max_machines"] == limit, f"cap update failed: {st_cap} {raw_cap!r}"
             bad_machines = [
                 {
                     "account": imported,
@@ -129,7 +132,6 @@ def run_r0() -> int:
 
             # R0-③: Low-balance remind real chain (threshold above balance -> todo.low_balance + notify once)
             high_threshold = round(ccu_before.balance + 50.0, 2)
-            enc_email = quote(imported, safe="")
             st_th, raw_th = _http_json(
                 port,
                 "PUT",

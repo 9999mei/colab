@@ -25,7 +25,7 @@ from agent.resources import (
 )
 from manager.catalog import GpuSpec, load_catalog
 from manager.placement import instance_plan
-from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH
+from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH, own_names
 from tests.fixtures.fakes import FakeClock
 
 
@@ -41,6 +41,7 @@ class TestAgentResources(unittest.TestCase):
                 deployment_id="dep1",
                 gpu=self.catalog.gpus["G4"],
                 entries=[self.catalog.models["qwen3.8-27b-uc-1m"]],
+                served=own_names(self.catalog),
                 engines=self.catalog.engines,
                 idle_minutes=30,
             )
@@ -92,6 +93,7 @@ class TestAgentResources(unittest.TestCase):
                 deployment_id="dep-l4",
                 gpu=self.catalog.gpus["L4"],
                 entries=[self.catalog.models["qwen3-8b-fp8"]],
+                served=own_names(self.catalog),
                 engines=self.catalog.engines,
                 idle_minutes=30,
             )
@@ -103,6 +105,7 @@ class TestAgentResources(unittest.TestCase):
                 deployment_id="dep-l4-24",
                 gpu=GpuSpec(id="L4", vram_gib=24.0, disk_gib=166.0, disk_estimated=True),
                 entries=[self.catalog.models["qwen3-8b-fp8"]],
+                served=own_names(self.catalog),
                 engines=self.catalog.engines,
                 idle_minutes=30,
             )
@@ -116,6 +119,7 @@ class TestAgentResources(unittest.TestCase):
                 deployment_id="dep-h100",
                 gpu=self.catalog.gpus["H100"],
                 entries=[self.catalog.models["qwen3.8-27b-uc-1m"]],
+                served=own_names(self.catalog),
                 engines=self.catalog.engines,
                 idle_minutes=30,
             )
@@ -130,6 +134,7 @@ class TestAgentResources(unittest.TestCase):
                     self.catalog.models["qwen3.8-27b-uc-1m"],
                     self.catalog.models["qwen3-8b-fp8"],
                 ],
+                served=own_names(self.catalog),
                 engines=self.catalog.engines,
                 idle_minutes=30,
             )
@@ -142,6 +147,7 @@ class TestAgentResources(unittest.TestCase):
             deployment_id="dep-l4-small",
             gpu=self.catalog.gpus["L4"],
             entries=[self.catalog.models["qwen3-8b-fp8"]],
+            served=own_names(self.catalog),
             engines=self.catalog.engines,
             idle_minutes=30,
         )
@@ -161,6 +167,7 @@ class TestAgentResources(unittest.TestCase):
                 self.catalog.models["qwen3.8-27b-uc-1m"],
                 self.catalog.models["qwen3-8b-fp8"],
             ],
+            served=own_names(self.catalog),
             engines=self.catalog.engines,
             idle_minutes=30,
         )
@@ -178,6 +185,7 @@ class TestAgentResources(unittest.TestCase):
             deployment_id="dep-cpu",
             gpu=self.catalog.gpus["G4"],
             entries=[self.catalog.models["qwen3-8b-fp8"]],
+            served=own_names(self.catalog),
             engines=self.catalog.engines,
             idle_minutes=15,
         )
@@ -225,6 +233,7 @@ class TestAgentResources(unittest.TestCase):
                 deployment_id="dep-gpu",
                 gpu=self.catalog.gpus["G4"],
                 entries=[self.catalog.models["qwen3-8b-fp8"]],
+                served=own_names(self.catalog),
                 engines=self.catalog.engines,
                 idle_minutes=15,
             )
@@ -267,6 +276,7 @@ class TestAgentResources(unittest.TestCase):
                     deployment_id="dep-join",
                     gpu=self.catalog.gpus["G4"],
                     entries=[self.catalog.models["qwen3-8b-fp8"]],
+                    served=own_names(self.catalog),
                     engines=self.catalog.engines,
                     idle_minutes=15,
                 )

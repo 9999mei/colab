@@ -55,6 +55,23 @@ class TestPresets(unittest.TestCase):
             mgr.delete(pid, is_busy_fn=lambda _id: False)
             self.assertEqual(mgr.list_presets(), [])
 
+    def test_a_machine_keeps_its_high_memory_choice_and_an_older_preset_reads_as_standard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = JsonStore(Path(td) / "state.json", dict)
+            mgr = PresetManager(store)
+            draft = PresetDraft(name="两台", idle_minutes=30, machines=[
+                PresetMachineDraft(account="a1@example.test", gpu="A100", models=["qwen3-8b-fp8"], high_mem=True),
+                PresetMachineDraft(account="a1@example.test", gpu="A100", models=["qwen3-8b-fp8"]),
+            ])
+            pid = mgr.create(draft)
+            self.assertEqual([m.high_mem for m in mgr.get(pid).machines], [True, False])
+            self.assertTrue(same_draft(mgr.get(pid).to_draft(), draft))
+            flipped = draft.model_copy(update={"machines": [draft.machines[1], draft.machines[0]]})
+            self.assertFalse(same_draft(flipped, draft))  # the same machines but each in the other shape
+            # a preset saved before the choice existed (no high_mem key) is read as the standard shape
+            store.update(lambda d: [m.pop("high_mem") for m in d["presets"][pid]["machines"]])
+            self.assertEqual([m.high_mem for m in mgr.get(pid).machines], [False, False])
+
     def test_update_and_delete_blocked_with_409_when_preset_busy(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             mgr = PresetManager(JsonStore(Path(td) / "state.json", dict))

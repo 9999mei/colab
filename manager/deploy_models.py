@@ -225,6 +225,7 @@ class MachineRecord:
     session_name: str
     idle_minutes: int
     phase: MachinePhase = MachinePhase.allocating
+    high_mem: bool = False  # allocated in the GPU's high-memory shape (as its deployment asked)
     endpoint: str | None = None
     exec_pid: int | None = None
     alloc_pid: int | None = None
@@ -272,6 +273,7 @@ class MachineRecord:
             "session_name": self.session_name,
             "idle_minutes": self.idle_minutes,
             "phase": self.phase.value,
+            "high_mem": self.high_mem,
             "endpoint": self.endpoint,
             "exec_pid": self.exec_pid,
             "alloc_pid": self.alloc_pid,
@@ -318,6 +320,7 @@ class MachineRecord:
             session_name=str(raw["session_name"]),
             idle_minutes=int(raw["idle_minutes"]),
             phase=MachinePhase(raw["phase"]),
+            high_mem=bool(raw.get("high_mem", False)),
             endpoint=raw.get("endpoint"),
             exec_pid=raw.get("exec_pid"),
             alloc_pid=raw.get("alloc_pid"),
@@ -356,9 +359,9 @@ REDEPLOYED_FIELDS: frozenset[str] = frozenset({
     "no_agent",
 })
 KEPT_ON_REDEPLOY: frozenset[str] = frozenset({
-    "id", "index", "account", "gpu", "session_name", "phase", "endpoint", "alloc_pid", "alloc_before_endpoints",
-    "alert", "allocating", "resources", "started_at", "ended_at", "start_balance", "current_balance", "end_balance",
-    "includes_others", "release_error", "takeover",
+    "id", "index", "account", "gpu", "high_mem", "session_name", "phase", "endpoint", "alloc_pid",
+    "alloc_before_endpoints", "alert", "allocating", "resources", "started_at", "ended_at", "start_balance",
+    "current_balance", "end_balance", "includes_others", "release_error", "takeover",
 })
 
 
@@ -632,6 +635,7 @@ def build_machine_views(
                 index=m.index,
                 account=m.account,
                 gpu=m.gpu,
+                high_mem=m.high_mem,
                 session_name=m.session_name,
                 phase=m.phase,
                 alert=m.alert,

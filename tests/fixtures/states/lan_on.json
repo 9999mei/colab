@@ -9,35 +9,35 @@
         "vram_gib": 96.0,
         "disk_gib": 235.0,
         "disk_estimated": true,
-        "high_mem": false
+        "high_mem_offered": false
       },
       {
         "id": "A100",
         "vram_gib": 40.0,
         "disk_gib": 235.0,
         "disk_estimated": false,
-        "high_mem": false
+        "high_mem_offered": true
       },
       {
         "id": "L4",
         "vram_gib": 22.0,
         "disk_gib": 235.0,
         "disk_estimated": false,
-        "high_mem": false
+        "high_mem_offered": false
       },
       {
         "id": "T4",
         "vram_gib": 15.0,
         "disk_gib": 78.0,
         "disk_estimated": true,
-        "high_mem": false
+        "high_mem_offered": true
       },
       {
         "id": "H100",
         "vram_gib": 80.0,
         "disk_gib": 166.0,
         "disk_estimated": true,
-        "high_mem": false
+        "high_mem_offered": false
       }
     ],
     "models": [
@@ -206,8 +206,7 @@
           "reason": null
         }
       }
-    ],
-    "max_machines_per_account": 2
+    ]
   },
   "accounts": [
     {
@@ -220,6 +219,7 @@
       "threshold": 20.0,
       "action": "remind",
       "below_threshold": false,
+      "max_machines": null,
       "gpus": [
         {
           "id": "G4",
@@ -261,6 +261,7 @@
       "threshold": 10.0,
       "action": "release",
       "below_threshold": false,
+      "max_machines": null,
       "gpus": [
         {
           "id": "G4",
@@ -308,6 +309,7 @@
             "qwen3.8-27b-uc-1m",
             "qwen3-8b-fp8"
           ],
+          "high_mem": false,
           "machine_id": "p1-m1"
         }
       ],
@@ -326,7 +328,8 @@
               "have": 235.0,
               "estimated": true
             },
-            "reasons": []
+            "reasons": [],
+            "served_names": {}
           }
         ]
       },
@@ -354,6 +357,7 @@
             "qwen3.8-27b-uc-1m",
             "qwen3.8-27b-official-1m"
           ],
+          "high_mem": false,
           "machine_id": null
         },
         {
@@ -363,6 +367,7 @@
           "models": [
             "qwen3-8b-fp8"
           ],
+          "high_mem": false,
           "machine_id": null
         }
       ],
@@ -395,7 +400,8 @@
                 "code": "vram_over",
                 "message": "机器 1 显存需要 130 GB，G4 只有 96 GB"
               }
-            ]
+            ],
+            "served_names": {}
           },
           {
             "ok": false,
@@ -413,7 +419,8 @@
                 "code": "gpu_ineligible",
                 "message": "机器 2 账号 a2*** 没有 A100 资格"
               }
-            ]
+            ],
+            "served_names": {}
           }
         ]
       },
@@ -437,6 +444,7 @@
       "index": 0,
       "account": "a1user@example.test",
       "gpu": "G4",
+      "high_mem": false,
       "session_name": "cm-p1-m1-a1b2c3d4",
       "phase": "running",
       "alert": null,
@@ -518,6 +526,7 @@
       "index": 0,
       "account": "a2user@example.test",
       "gpu": "G4",
+      "high_mem": false,
       "session_name": "cm-adhoc-m1-9f2a1024",
       "phase": "running",
       "alert": null,

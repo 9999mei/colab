@@ -42,6 +42,17 @@ _RETRIED_NAMES: dict[NewErrorKind, str] = {
     NewErrorKind.network: "网络错误",
     NewErrorKind.server_error: "服务器暂时出错（502/504）",
 }
+# What a failed allocation says before Colab's own words when Colab refused it (412: too many sessions or a usage
+# or capacity limit; 400: no quota or entitlement for the accelerator or its shape).
+_COLAB_REFUSED = "Colab 拒绝了这次申请："
+
+
+def colab_refused(output: str, *, high_mem: bool) -> str:
+    """The failure of an allocation Colab refused (412 / 400): Colab's own answer as `colab new` printed it (the
+    CLI's line, or the assignment call's HTTP status), and whether the high-memory shape was asked for. The manager
+    sets no machine count of its own unless the account has one (placement.fit)."""
+    shape = "（本次以高内存规格申请，--high-mem；没有该规格资格的账号会被拒绝）" if high_mem else ""
+    return f"{_COLAB_REFUSED}{new_error_cause(output)}{shape}"
 
 
 @dataclass(frozen=True)
@@ -386,11 +397,8 @@ def _after_failure(
         return None, _RETRIED[kind], what
     if kind == NewErrorKind.auth_error:
         return AllocationResult(ok=False, auth_expired=True, error=f"授权失效：{tail}"), None, ""
-    if kind == NewErrorKind.too_many_412:
-        return AllocationResult(ok=False, error=f"412 会话数达上限或临时限流：{tail}"), None, ""
-    if kind == NewErrorKind.rejected_400:
-        shape = "（以高内存规格申请，--high-mem；没有该规格资格的账号会被拒绝）" if high_mem else ""
-        return AllocationResult(ok=False, error=f"400 后端拒绝所选 GPU{shape}：{tail}"), None, ""
+    if kind in (NewErrorKind.too_many_412, NewErrorKind.rejected_400):
+        return AllocationResult(ok=False, error=colab_refused(output, high_mem=high_mem)), None, ""
     return AllocationResult(ok=False, error=f"colab new 失败（code {rc}）：{tail}"), None, ""
 
 

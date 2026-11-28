@@ -90,23 +90,11 @@ def validate_document(doc: Any, *, text: str, project_root: Path) -> list[Catalo
     if not isinstance(doc, dict):
         reasons.add("目录顶层必须是 JSON 对象", line=1)
         return reasons.items
-    _check_platform(doc.get("platform"), reasons)
+    # A `platform` section (platform.max_machines_per_account, the cap before each account set its own) is ignored.
     _check_gpus(doc.get("gpus"), reasons)
     engines, runtimes = _check_engines(doc.get("engines"), reasons)
     _check_models(doc.get("models"), reasons, engines=engines, runtimes=runtimes, project_root=project_root)
     return reasons.items
-
-
-def _check_platform(raw: Any, reasons: _Reasons) -> None:
-    line = find_key_line(reasons.text, "platform")
-    if not isinstance(raw, dict):
-        reasons.add("缺少 platform 段", line=line)
-        return
-    if not _is_positive_int(raw.get("max_machines_per_account")):
-        reasons.add(
-            "platform.max_machines_per_account 必须为正整数",
-            line=find_key_line(reasons.text, "max_machines_per_account") or line,
-        )
 
 
 def _check_gpus(raw: Any, reasons: _Reasons) -> None:
@@ -125,8 +113,9 @@ def _check_gpus(raw: Any, reasons: _Reasons) -> None:
             reasons.add(f"GPU {gpu_id} 缺少正数 disk_gib", line=line, entry=gpu_id)
         if not isinstance(spec.get("disk_estimated", False), bool):
             reasons.add(f"GPU {gpu_id} 的 disk_estimated 必须为布尔值", line=line, entry=gpu_id)
-        if not isinstance(spec.get("high_mem", False), bool):
-            reasons.add(f"GPU {gpu_id} 的 high_mem 必须为布尔值", line=line, entry=gpu_id)
+        for key in ("high_mem_offered", "high_mem"):  # high_mem: the older catalog's form of the offer
+            if not isinstance(spec.get(key, False), bool):
+                reasons.add(f"GPU {gpu_id} 的 {key} 必须为布尔值", line=line, entry=gpu_id)
 
 
 def _check_engines(raw: Any, reasons: _Reasons) -> tuple[set[EngineName], Mapping[str, Any]]:

@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from manager import served_names
 from manager.catalog import Catalog, CatalogLoadError, EngineSpec, GpuSpec, ModelEntry
 from manager.contract import (
     AuthStatus,
@@ -34,16 +35,15 @@ class AccountFacts:
     threshold: float
     eligible_gpus: frozenset[str] | None
     unmanaged_count: int | None
+    max_machines: int | None = None  # the account's 同时运行台数上限; None = 不限 (Colab decides)
 
 
 @dataclass(frozen=True)
 class ActiveMachineInfo:
-    """Snapshot of a non-terminal managed machine used for concurrency & model-ownership checks."""
+    """Snapshot of a non-terminal managed machine: counted on its account, and its served names taken."""
 
     machine_id: str
     account: str
-    preset_id: str | None
-    preset_name: str
     served_names: frozenset[str]
 
 
@@ -112,13 +112,15 @@ def instance_plan(
     deployment_id: str,
     gpu: GpuSpec,
     entries: Sequence[ModelEntry],
+    served: Mapping[str, str],
     engines: Mapping[EngineName, EngineSpec],
     idle_minutes: int,
     default_deadline_s: int = DEFAULT_DEPLOY_DEADLINE_S,
     release_policy: str | None = None,
 ) -> dict[str, Any]:
-    """Build the `/content/colab-agent/plan.json` payload for one machine. `release_policy` (agent/protocol.py
-    RELEASE_POLICIES, through manager/vm.py) is written only when given; the agent reads its absence as from_start."""
+    """Build the `/content/colab-agent/plan.json` payload for one machine; `served` is the name each entry is served
+    under (MachineFitView.served_names). `release_policy` (agent/protocol.py RELEASE_POLICIES, through manager/vm.py)
+    is written only when given; the agent reads its absence as from_start."""
     ordered = order_entries(entries)
     shares = vram_shares(ordered, gpu.vram_gib)
     unique_engines: list[EngineName] = []
@@ -147,7 +149,7 @@ def instance_plan(
         "instances": [
             {
                 "entry_id": e.id,
-                "served_name": e.served_name,
+                "served_name": served[e.id],
                 "kind": e.kind.value,
                 "engine": e.engine.value,
                 "vram_share": shares[e.id],
@@ -172,6 +174,38 @@ def _machine_disk_need(entries: Sequence[ModelEntry], catalog: Catalog) -> float
     return round(engine_disk + model_disk, 2)
 
 
+def _starting_names(
+    draft: PresetDraft,
+    catalog: Catalog,
+    active_machines: Sequence[ActiveMachineInfo],
+    start_set: set[int],
+    keep: Mapping[int, Mapping[str, str]],
+) -> dict[int, dict[str, str]]:
+    """By starting machine index, the name each of its known models will be served under (entry id -> name). A model
+    the machine serves now (`keep`: a switch's machine) keeps its name; every other one gets the lowest free name past
+    the names the active machines serve, the kept ones, and those an earlier model of the draft was given, in draft
+    order and each machine's plan order (served_names.assign)."""
+    slots = [
+        (idx, entry)
+        for idx, pm in enumerate(draft.machines)
+        if idx in start_set
+        for entry in order_entries([catalog.models[m] for m in dict.fromkeys(pm.models) if m in catalog.models])
+    ]
+    out: dict[int, dict[str, str]] = {idx: {} for idx in start_set}
+    kept = [(idx, entry) for idx, entry in slots if entry.id in keep.get(idx, {})]
+    for idx, entry in kept:
+        out[idx][entry.id] = keep[idx][entry.id]
+    named = [(idx, entry) for idx, entry in slots if (idx, entry) not in kept]
+    assigned = served_names.assign(
+        [entry.served_name for _, entry in named],
+        taken=[*(name for am in active_machines for name in am.served_names), *(keep[i][e.id] for i, e in kept)],
+        reserved={e.served_name for e in catalog.models.values()},
+    )
+    for (idx, entry), name in zip(named, assigned):
+        out[idx][entry.id] = name
+    return out
+
+
 def fit(
     draft: PresetDraft,
     *,
@@ -181,8 +215,15 @@ def fit(
     active_machines: Sequence[ActiveMachineInfo],
     starting_indices: Sequence[int] | None = None,
     measured: Mapping[int, GpuSpec] | None = None,
+    keep: Mapping[int, Mapping[str, str]] | None = None,
 ) -> FitView:
-    """Evaluate whether a preset (or a subset of its machines) can be deployed.
+    """Evaluate whether a preset (or a subset of its machines) can be deployed, and name what each machine being
+    started will serve (MachineFitView.served_names, _starting_names): a name another machine serves never refuses.
+    `keep` gives, by machine index, the names a machine already running serves now (entry id -> name): a model it
+    serves again keeps its name (a switch, manager/switch.py).
+
+    An account with a 同时运行台数上限 (AccountFacts.max_machines) is refused past it, counting its unmanaged, active
+    and planned machines; without one the count is Colab's alone (its refusal shows on the allocation).
 
     `measured` gives, by machine index, the GPU figure measured on a machine that is already running on its
     account (a take-over). Such a machine is judged on that figure; the catalog is not asked whether it knows
@@ -211,12 +252,7 @@ def fit(
                 ],
             )
 
-    active_by_served: dict[str, ActiveMachineInfo] = {}
-    active_count_by_account: Counter[str] = Counter()
-    for am in active_machines:
-        active_count_by_account[am.account] += 1
-        for sn in am.served_names:
-            active_by_served[sn] = am
+    active_count_by_account: Counter[str] = Counter(am.account for am in active_machines)
 
     start_set = (
         set(range(len(draft.machines)))
@@ -227,14 +263,7 @@ def fit(
     for idx, pm in enumerate(draft.machines):
         if idx in start_set and idx not in measured:
             planned_count_by_account[pm.account] += 1
-
-    # Detect duplicate served_names across all machines in this draft.
-    served_occurrences: Counter[str] = Counter()
-    for pm in draft.machines:
-        for mid in pm.models:
-            entry = catalog.models.get(mid)
-            if entry is not None:
-                served_occurrences[entry.served_name] += 1
+    names = _starting_names(draft, catalog, active_machines, start_set, keep or {})
 
     machine_views: list[MachineFitView] = []
     all_reasons: list[FitReason] = list(global_reasons)
@@ -246,44 +275,16 @@ def fit(
 
         # Models lookup (always resolve known entries for VRAM/disk display metrics)
         known_entries: list[ModelEntry] = []
-        seen_dup_on_machine: set[str] = set()
-        for mid in pm.models:
+        for mid, count in Counter(pm.models).items():
             entry = catalog.models.get(mid)
-            if entry is None:
-                if is_starting:
-                    m_reasons.append(
-                        FitReason(
-                            code=FitReasonCode.unknown_model,
-                            message=f"{label} 包含未知模型 {mid}",
-                        )
-                    )
-                continue
-            known_entries.append(entry)
-            if is_starting:
-                if (
-                    served_occurrences[entry.served_name] > 1
-                    and entry.served_name not in seen_dup_on_machine
-                ):
-                    seen_dup_on_machine.add(entry.served_name)
-                    m_reasons.append(
-                        FitReason(
-                            code=FitReasonCode.model_duplicated,
-                            message=f"{label} 模型名 {entry.served_name} 在本预设中重复",
-                        )
-                    )
-                if entry.served_name in active_by_served:
-                    owner = active_by_served[entry.served_name]
-                    owner_label = (
-                        f"预设「{owner.preset_name}」"
-                        if owner.preset_id
-                        else f"「{owner.preset_name}」"
-                    )
-                    m_reasons.append(
-                        FitReason(
-                            code=FitReasonCode.model_taken,
-                            message=f"{label} 模型 {entry.served_name} 已由{owner_label}提供",
-                        )
-                    )
+            if is_starting and entry is None:
+                m_reasons.append(FitReason(code=FitReasonCode.unknown_model, message=f"{label} 包含未知模型 {mid}"))
+            if is_starting and count > 1:  # one instance per model on a machine (its entry id names it there)
+                m_reasons.append(
+                    FitReason(code=FitReasonCode.model_duplicated, message=f"{label} 模型 {mid} 列出了 {count} 次")
+                )
+            if entry is not None:
+                known_entries.extend([entry] * count)
 
         vram_need = round(sum(e.vram_gib for e in known_entries), 2)
         disk_need = _machine_disk_need(known_entries, catalog)
@@ -305,6 +306,13 @@ def fit(
             vram_have = gpu_spec.vram_gib
             disk_have = gpu_spec.disk_gib
             disk_est = gpu_spec.disk_estimated
+            if is_starting and pm.high_mem and not gpu_spec.high_mem_offered:
+                m_reasons.append(
+                    FitReason(
+                        code=FitReasonCode.high_mem_unavailable,
+                        message=f"{label} {gpu_spec.id} 在模型目录中不提供高内存规格",
+                    )
+                )
             if is_starting:
                 if vram_need > gpu_spec.vram_gib:
                     m_reasons.append(
@@ -372,8 +380,8 @@ def fit(
                             message=f"{label} 账号 {acct.email} 余额 {acct.balance:g} 不高于阈值 {acct.threshold:g}",
                         )
                     )
-                if idx in measured:
-                    pass  # the account's machine limit does not apply to a machine already running (docstring)
+                if idx in measured or acct.max_machines is None:
+                    pass  # no cap set (Colab decides), or a machine already running, which starts none (docstring)
                 elif acct.unmanaged_count is None:
                     m_reasons.append(
                         FitReason(
@@ -387,7 +395,7 @@ def fit(
                         + active_count_by_account[pm.account]
                         + planned_count_by_account[pm.account]
                     )
-                    limit = catalog.platform.max_machines_per_account
+                    limit = acct.max_machines
                     if total_for_acct > limit:
                         m_reasons.append(
                             FitReason(
@@ -407,6 +415,7 @@ def fit(
                 vram=VramFitView(need=vram_need, have=vram_have),
                 disk=DiskFitView(need=disk_need, have=disk_have, estimated=disk_est),
                 reasons=m_reasons,
+                served_names=names.get(idx, {}),
             )
         )
         if is_starting:

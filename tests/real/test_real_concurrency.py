@@ -67,7 +67,7 @@ def run_r2() -> int:
             if a2.ok and a2.assignment is not None:
                 max_observed = 2
                 second_outcome = f"allocated endpoint={a2.assignment.endpoint}"
-                print(f"[R2] T4 #2 SUCCEEDED: {second_outcome} -> max_machines_per_account >= 2", flush=True)
+                print(f"[R2] T4 #2 SUCCEEDED: {second_outcome} -> Colab gave this account 2 machines at once", flush=True)
             else:
                 second_outcome = f"rejected: {a2.error}"
                 print(f"[R2] T4 #2 REJECTED: {second_outcome}", flush=True)

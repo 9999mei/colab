@@ -399,7 +399,7 @@ class TestManagerServer(unittest.TestCase):
             srv.start()
             try:
                 p = srv.bound_port
-                self.assertEqual(len(ROUTES), 51)
+                self.assertEqual(len(ROUTES), 52)
 
                 # Static index.html + ping
                 st_idx, html = self._req(p, "GET", "/")
@@ -433,6 +433,15 @@ class TestManagerServer(unittest.TestCase):
                 )
                 self.assertEqual(st_th, 200)
                 self.assertEqual(json.loads(b_th)["threshold"], 15.0)
+
+                # 同时运行台数上限: a number, back to 不限 (null); 0 is refused
+                cap_path = f"/api/accounts/{enc_email}/max-machines"
+                for cap in (2, None):
+                    st_cap, b_cap = self._req(p, "PUT", cap_path, body={"max_machines": cap})
+                    self.assertEqual((st_cap, json.loads(b_cap)["max_machines"]), (200, cap))
+                    self.assertEqual(app.accounts.get_config(email).max_machines, cap)
+                st_bad, b_bad = self._req(p, "PUT", cap_path, body={"max_machines": 0})
+                self.assertEqual((st_bad, ErrorResponse.model_validate_json(b_bad).error.code), (400, "invalid_request"))
 
                 # Check, create (201), update (200) preset
                 draft = {
@@ -570,18 +579,16 @@ class TestManagerServer(unittest.TestCase):
                 self.assertEqual(d1["preset_id"], pid)
                 self.assertEqual(len(d1["machine_ids"]), 2)
 
-                # 3. Anti-fake-green (B-1): when ALL machines are active (starts==[]),
-                #    unmodified /api/presets/check MUST return ok=False (model_taken)!
+                # 3. Anti-fake-green (B-1): when ALL machines are active (starts==[]), the unmodified check answers
+                #    as its deploy would: 409 preset_busy (a name being served no longer refuses anything).
                 st_all, b_all = self._req(
                     p,
                     "POST",
                     "/api/presets/check",
                     body={**dual_body, "source_preset_id": pid, "update_preset": False},
                 )
-                self.assertEqual(st_all, 200)
-                fit_all = json.loads(b_all)
-                self.assertFalse(fit_all["ok"])
-                self.assertTrue(any(r["code"] == "model_taken" for r in fit_all["reasons"]))
+                err_all = ErrorResponse.model_validate_json(b_all).error
+                self.assertEqual((st_all, err_all.code, err_all.message), (409, "preset_busy", "预设「双机预设」所有机器都在运行中"))
 
                 # 4. Partial state (machine 1 alloc_failed) -> unmodified /api/presets/check returns ok=True!
                 m_fail = d1["machine_ids"][1]

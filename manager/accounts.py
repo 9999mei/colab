@@ -23,6 +23,7 @@ from manager.contract import (
     ThresholdAction,
 )
 from manager.oauth import OAuthManager, write_credentials_atomic
+from manager.page_access import StoredSettingError
 from manager.placement import AccountFacts
 from manager.store import JsonStore
 
@@ -35,11 +36,16 @@ def mask_email(email: str) -> str:
     return f"{prefix}***@{domain}"
 
 
+class AccountSettingError(StoredSettingError):
+    """state.json holds an account setting that cannot be used (it is written only through the page; a hand edit)."""
+
+
 @dataclass(frozen=True)
 class AccountConfig:
     email: str
     threshold: float = 0.0
     action: ThresholdAction = ThresholdAction.remind
+    max_machines: int | None = None  # 同时运行台数上限; None = 不限 (Colab decides)
 
 
 @dataclass(frozen=True)
@@ -90,8 +96,21 @@ class AccountManager:
                 email=email,
                 threshold=float(item.get("threshold", 0.0)),
                 action=ThresholdAction(item.get("action", ThresholdAction.remind.value)),
+                max_machines=self._stored_max_machines(email, item.get("max_machines")),
             )
         return out
+
+    def _stored_max_machines(self, email: str, raw: Any) -> int | None:
+        """同时运行台数上限 as stored: null (不限) or an integer of at least 1, the values the page can write."""
+        if raw is None or (isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1):
+            return raw
+        raise AccountSettingError(
+            f"{self._store.path} 中账号 {email} 的 max_machines 必须是不小于 1 的整数或 null（不限），读到 {raw!r}"
+        )
+
+    def load(self) -> None:
+        """Read the stored account settings (manager start): one that cannot be used stops the start."""
+        self._persisted_accounts()
 
     def list_emails(self) -> list[str]:
         return sorted(self._persisted_accounts().keys())
@@ -241,6 +260,19 @@ class AccountManager:
         self._store.update(_mut)
         return self.get_config(norm)
 
+    def update_max_machines(self, email: str, max_machines: int | None) -> AccountConfig:
+        """Set the account's 同时运行台数上限 (None: 不限); the request model has checked it (>= 1 or null)."""
+        norm = self.get_config(email).email
+
+        def _mut(doc: dict[str, Any]) -> None:
+            accts = doc.setdefault("accounts", {})
+            if norm not in accts:
+                raise ApiError(ErrorCode.not_found, f"账号不存在：{email}")
+            accts[norm]["max_machines"] = max_machines
+
+        self._store.update(_mut)
+        return self.get_config(norm)
+
     def delete_account(
         self, email: str, *, owns_machines_fn: Callable[[str], bool]
     ) -> None:
@@ -307,6 +339,7 @@ class AccountManager:
                 threshold=cfg.threshold,
                 eligible_gpus=facts.eligible_gpus,
                 unmanaged_count=unmanaged_count,
+                max_machines=cfg.max_machines,
             )
         return out
 
@@ -357,6 +390,7 @@ class AccountManager:
                     threshold=cfg.threshold,
                     action=cfg.action,
                     below_threshold=below,
+                    max_machines=cfg.max_machines,
                     gpus=gpus_view,
                     machines_count=count,
                     deletable=not owns,

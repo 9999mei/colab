@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from manager.accounts import AccountManager
+from manager.accounts import AccountManager, AccountSettingError
 from manager.colab_lib import CcuSnapshot, ServerAssignment
 from manager.contract import ApiError, AuthStatus, ErrorCode, ThresholdAction
 from manager.oauth import OAuthManager
@@ -140,6 +140,44 @@ class TestAccounts(unittest.TestCase):
             self.assertTrue(views[0].below_threshold)
             self.assertEqual(views[0].hours_left, 2.0)
             self.assertFalse(views[0].deletable)
+
+    def test_the_accounts_own_machine_cap_is_kept_shown_and_counted_and_none_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, store, mgr, _clock = self._make_mgr(Path(td), email_returned="a1@example.test")
+            fid, _ = mgr.start_oauth()
+            mgr.complete_oauth(fid, "ok")
+
+            def seen() -> tuple:
+                [view] = mgr.views(catalog=None, active_counts={}, has_any_machines=lambda _e: False)
+                facts = mgr.placement_facts(managed_endpoints_by_account={}, hidden=lambda _a, _b: False)
+                return mgr.get_config("a1@example.test").max_machines, view.max_machines, facts["a1@example.test"].max_machines
+
+            self.assertEqual(seen(), (None, None, None))  # 不限: Colab decides
+            mgr.update_threshold("a1@example.test", threshold=20.0, action=ThresholdAction.release)
+            self.assertEqual(mgr.update_max_machines("A1@example.test", 3).max_machines, 3)
+            self.assertEqual(seen(), (3, 3, 3))
+            kept = store.read()["accounts"]["a1@example.test"]
+            self.assertEqual((kept["threshold"], kept["action"]), (20.0, "release"))  # the other settings stay
+            mgr.update_max_machines("a1@example.test", None)
+            self.assertEqual(seen(), (None, None, None))
+            with self.assertRaises(ApiError) as missing:
+                mgr.update_max_machines("nobody@example.test", 2)
+            self.assertEqual(missing.exception.code, ErrorCode.not_found)
+
+    def test_a_stored_cap_that_cannot_be_used_is_refused_naming_the_file_and_the_value(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg, store, mgr, _clock = self._make_mgr(Path(td), email_returned="a1@example.test")
+            fid, _ = mgr.start_oauth()
+            mgr.complete_oauth(fid, "ok")
+            for bad in ("2", 0, True, 1.5):  # a hand edit of state.json: the page writes only an integer >= 1 or null
+                with self.subTest(bad=bad):
+                    store.update(lambda d, v=bad: d["accounts"]["a1@example.test"].__setitem__("max_machines", v))
+                    facts = lambda: mgr.placement_facts(managed_endpoints_by_account={}, hidden=lambda _a, _b: False)  # noqa: E731
+                    for read in (mgr.load, facts):
+                        with self.assertRaises(AccountSettingError) as caught:
+                            read()
+                        self.assertEqual(str(caught.exception), f"{cfg.state_path} 中账号 a1@example.test 的 max_machines "
+                                                                f"必须是不小于 1 的整数或 null（不限），读到 {bad!r}")
 
     def test_record_facts_sole_writer_updates_ccu_assignments_and_placement_facts(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -18,14 +18,14 @@
     {
       "message": "条目 new-image 缺少 name",
       "entry": "new-image",
-      "line": 949,
+      "line": 948,
       "file_index": null,
       "retryable": false
     },
     {
       "message": "条目 new-image 的 smoke.graph 节点 'u' 引用了未声明的 unet_name='new_image_bf16.safetensors'（未命中 files[]/convert[] 目标）",
       "entry": "new-image",
-      "line": 949,
+      "line": 948,
       "file_index": null,
       "retryable": false
     }
@@ -41,5 +41,5 @@
   ],
   "vllm_revision": null,
   "total_bytes": 2000000039,
-  "fingerprint": "c6423ccd5a4287bc8dbca180fbda759f582ab8d9bf405238747127c9fcd2c6ad"
+  "fingerprint": "d25ec8f2efe2afae2382e66adead9c167c8008f64083a491ff97a02f9ca9bc28"
 }

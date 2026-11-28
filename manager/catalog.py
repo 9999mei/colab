@@ -54,17 +54,12 @@ class CatalogLoadError(Exception):
 
 
 @dataclass(frozen=True)
-class PlatformSpec:
-    max_machines_per_account: int
-
-
-@dataclass(frozen=True)
 class GpuSpec:
     id: str
     vram_gib: float
     disk_gib: float
     disk_estimated: bool
-    high_mem: bool = False  # requested in its high-memory shape (`colab new --high-mem`)
+    high_mem_offered: bool = False  # a machine may ask for its high-memory shape (`colab new --high-mem`)
 
 
 @dataclass(frozen=True)
@@ -137,7 +132,6 @@ class ModelEntry:
 
 @dataclass(frozen=True)
 class Catalog:
-    platform: PlatformSpec
     gpus: dict[str, GpuSpec]
     engines: dict[EngineName, EngineSpec]
     models: dict[str, ModelEntry]
@@ -177,11 +171,13 @@ class Catalog:
             fingerprint=fingerprint,
             error=error.to_view() if error else None,
             gpus=[
-                GpuView(id=g.id, vram_gib=g.vram_gib, disk_gib=g.disk_gib, disk_estimated=g.disk_estimated, high_mem=g.high_mem)
+                GpuView(
+                    id=g.id, vram_gib=g.vram_gib, disk_gib=g.disk_gib, disk_estimated=g.disk_estimated,
+                    high_mem_offered=g.high_mem_offered,
+                )
                 for g in self.gpus.values()
             ],
             models=models,
-            max_machines_per_account=self.platform.max_machines_per_account,
         )
 
 
@@ -199,6 +195,12 @@ def _runtime_specs(engines_doc: dict[str, Any]) -> dict[str, RuntimeSpec]:
         )
         for name, spec in raw.items()
     }
+
+
+def _high_mem_offered(spec: dict[str, Any]) -> bool:
+    """A GPU's offer of its high-memory shape: `high_mem_offered`; a catalog written before the choice moved to each
+    machine has `high_mem` (the shape always requested), read as the offer (README §5)."""
+    return bool(spec.get("high_mem_offered", spec.get("high_mem", False)))
 
 
 def _build_catalog(doc: dict[str, Any]) -> Catalog:
@@ -227,14 +229,13 @@ def _build_catalog(doc: dict[str, Any]) -> Catalog:
             runtime=runtimes[args["runtime"]] if engine == EngineName.comfyui else None,
         )
     return Catalog(
-        platform=PlatformSpec(max_machines_per_account=doc["platform"]["max_machines_per_account"]),
         gpus={
             gpu_id: GpuSpec(
                 id=gpu_id,
                 vram_gib=float(spec["vram_gib"]),
                 disk_gib=float(spec["disk_gib"]),
                 disk_estimated=spec.get("disk_estimated", False),
-                high_mem=spec.get("high_mem", False),
+                high_mem_offered=_high_mem_offered(spec),
             )
             for gpu_id, spec in doc["gpus"].items()
         },
@@ -332,5 +333,4 @@ class CatalogStore:
             error=self._error.to_view() if self._error else None,
             gpus=[],
             models=[],
-            max_machines_per_account=1,
         )

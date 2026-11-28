@@ -1114,7 +1114,7 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path, chrome: _HeadlessChrome) -
                 if dur_after != dur_before:
                     raise AssertionError(f"[ended] NB-1 regression: duration ticked {dur_before} -> {dur_after}")
 
-        from scripts.gate import ui_shots_catalog, ui_shots_generate, ui_shots_switch, ui_shots_takeover
+        from scripts.gate import ui_shots_catalog, ui_shots_generate, ui_shots_multi, ui_shots_switch, ui_shots_takeover
 
         def shot(name: str, width: int) -> None:
             _capture_shot(cdp, out_dir, f"{name}-{width}", width, records)
@@ -1124,6 +1124,7 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path, chrome: _HeadlessChrome) -
         ui_shots_catalog.run(cdp, srv, base, shot, widths)
         ui_shots_takeover.run(cdp, srv, base, shot, widths)
         ui_shots_switch.run(cdp, srv, base, shot, widths)
+        ui_shots_multi.run(cdp, srv, base, shot, widths)
         for width in widths:
             _check_ended_failure(cdp, srv, base, shot, width)
     finally:
@@ -1707,6 +1708,11 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         shot_deploy_drawer = out_dir / "shot-live-deploy-drawer.png"
         wdep, hdep = cdp.screenshot(shot_deploy_drawer, DESKTOP_WIDTH)
 
+        # 6b. A second machine of a running model (numbered name, high-memory shape) and the account's cap
+        from scripts.gate import ui_shots_multi
+
+        ui_shots_multi.run_live(cdp, app, account=email, other=email2)
+
         # 7. Presets 6-col table: create (edit mode) -> edit -> delete, plus stop running preset pid_img
         cdp.select_tab("presets")
         cdp.eval_js('document.querySelector(\'[data-slot="btn-new-preset"]\').click()')
@@ -1855,6 +1861,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
                 "machine_idle_update",
                 "gateway_key_3x_zero_shift_regen_llm_and_image_route_test",
                 "deploy_modal_running_guard_l4_refusal_g4_adhoc_deploy_auto_drawer",
+                "second_machine_numbered_name_high_mem_and_account_cap",
                 "presets_6col_create_edit_delete_and_stop_running",
                 "history_subtab_not_serving_and_clear_ended_auto_close_drawer",
                 "cross_tab_todo_jump_and_account_threshold",

@@ -29,7 +29,11 @@
             "code": "vram_over",
             "message": "机器 1 显存需要 145 GB，G4 只有 96 GB"
           }
-        ]
+        ],
+        "served_names": {
+          "qwen3.8-27b-uc-1m": "qwen3.8-27b",
+          "minimax-h3": "minimax-h3"
+        }
       }
     ]
   }

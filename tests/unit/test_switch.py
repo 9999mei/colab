@@ -132,13 +132,13 @@ class TestSwitchFit(unittest.TestCase):
 
     def _fit(
         self, models: list[str], *, balance: float = 100.0, unmanaged: int = 0, others: tuple[str, ...] = (),
-        used: float = 60.0,
+        used: float = 60.0, cap: int | None = None, serves: list[MachineInstanceRecord] | None = None,
     ) -> Any:
-        rec = _record(resources={**RESOURCES, "disk_used_gib": used})
+        rec = _record(resources={**RESOURCES, "disk_used_gib": used}, **({"instances": serves} if serves else {}))
         facts = AccountFacts(email=ACCOUNT, auth=AuthStatus.ok, balance=balance, threshold=10.0,
-                             eligible_gpus=frozenset({"T4"}), unmanaged_count=unmanaged)
-        active = [ActiveMachineInfo(rec.id, ACCOUNT, "p1", "日常对话", frozenset({"qwen3-8b"})),
-                  ActiveMachineInfo("other-m1", ACCOUNT, None, "别的机器", frozenset(others))]
+                             eligible_gpus=frozenset({"T4"}), unmanaged_count=unmanaged, max_machines=cap)
+        active = [ActiveMachineInfo(rec.id, ACCOUNT, frozenset(i.served_name for i in rec.instances)),
+                  ActiveMachineInfo("other-m1", ACCOUNT, frozenset(others))]
         figure = switch.measured_figure(rec, self.catalog)
         assert figure is not None
         return switch.check_fit(rec, MachineSwitchRequest(name="新名字", idle_minutes=30, models=models),
@@ -146,13 +146,28 @@ class TestSwitchFit(unittest.TestCase):
                                 active_machines=active, figure=figure)
 
     def test_its_own_models_are_not_taken_and_neither_the_account_limit_nor_the_gpu_list_applies(self) -> None:
-        fit = self._fit(["qwen3-8b-fp8", "qwen-image-2.1-uc"], unmanaged=5)  # G4 not on the account's list
+        fit = self._fit(["qwen3-8b-fp8", "qwen-image-2.1-uc"], unmanaged=5, cap=1)  # G4 not on the account's list
         self.assertTrue(fit.ok, fit.reasons)
         self.assertEqual((fit.machines[0].disk.need, fit.machines[0].disk.have), (98.0, 175.0))  # free disk now
+        # the model it serves now keeps its name
+        self.assertEqual(fit.machines[0].served_names, {"qwen3-8b-fp8": "qwen3-8b", "qwen-image-2.1-uc": "qwen-image-2.1"})
 
-    def test_what_another_machine_serves_the_measured_card_its_free_disk_and_the_balance_refuse(self) -> None:
+    def test_a_name_another_machine_serves_is_numbered_past_the_others_but_not_its_own(self) -> None:
+        fit = self._fit(["qwen-image-2.1-uc", "qwen3-8b-fp8"], others=("qwen-image-2.1", "qwen-image-2.1-2"))
+        self.assertTrue(fit.ok, fit.reasons)
+        self.assertEqual(fit.machines[0].served_names, {"qwen-image-2.1-uc": "qwen-image-2.1-3", "qwen3-8b-fp8": "qwen3-8b"})
+
+    def test_a_model_it_serves_again_keeps_its_name_and_a_new_one_gets_the_lowest_free(self) -> None:
+        # it serves the image model as qwen-image-2.1-3 (the -2 machine has ended); another one serves the base names
+        image = MachineInstanceRecord(index=0, entry_id="qwen-image-2.1-uc", name="Qwen-Image 2.1", kind=ModelKind.image,
+                                      served_name="qwen-image-2.1-3", port=8001)
+        fit = self._fit(["qwen-image-2.1-uc", "qwen3-8b-fp8"], serves=[image], others=("qwen-image-2.1", "qwen3-8b"))
+        self.assertTrue(fit.ok, fit.reasons)
+        self.assertEqual(fit.machines[0].served_names,
+                         {"qwen-image-2.1-uc": "qwen-image-2.1-3", "qwen3-8b-fp8": "qwen3-8b-2"})
+
+    def test_the_measured_card_its_free_disk_and_the_balance_refuse(self) -> None:
         refusals = {
-            "taken": (dict(models=["qwen3-8b-fp8"], others=("qwen3-8b",)), "model_taken"),
             "vram": (dict(models=["qwen3.8-27b-uc-1m", "minimax-h3"]), "vram_over"),
             "disk": (dict(models=["qwen-image-2.1-uc", "minimax-h3"], used=100.0), "disk_over"),  # 151 GB > 135 free
             "balance": (dict(models=["qwen3-8b-fp8"], balance=5.0), "balance_low"),
@@ -398,6 +413,37 @@ class TestSwitchFlow(unittest.TestCase):
             self.assertFalse([v for v in vm.verbs if v.startswith("idle=")])  # the agent put it in force, not the manager
             self.assertEqual((rec.phase, rec.switch, rec.idle_minutes), (MachinePhase.running, None, 15))
             self.assertEqual(self._routes(env), {"qwen3.8-27b-512k": RouteState.available})
+
+    def test_the_new_set_is_planned_under_the_names_the_check_gave_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env, _vm, service, mid = self._env(td)
+            env.deploy.start_deploy(PresetDraft(name="另一台", idle_minutes=30, machines=[  # serves the 512K model
+                PresetMachineDraft(account=ACCOUNT, gpu="G4", models=["qwen3.8-27b-uc-512k"])]))
+            service.switch(mid, self._req(["qwen3.8-27b-uc-512k", "qwen3-8b-fp8"]))
+            rec = env.deploy.get_record(mid)
+            expected = ["qwen3.8-27b-512k-2", "qwen3-8b"]  # numbered past the other machine; its own name kept
+            self.assertEqual(([i.served_name for i in rec.instances], [i["served_name"] for i in rec.plan["instances"]]),
+                             (expected, expected))
+
+    def test_the_names_a_switch_will_serve_are_taken_while_it_stops_the_old_models(self) -> None:
+        """Claimed with the switch, they reach the record's instances only at its commit; meanwhile (up to 120 s, and
+        across a restart) another deployment of that model is numbered past them."""
+        with tempfile.TemporaryDirectory() as td:
+            env, vm, service, mid = self._env(td)
+            vm.on_stop = "ignore"  # the old agent keeps the switch at step stopping
+            seen: list[tuple[str, str]] = []
+
+            def deploy_meanwhile(_ev: Any, _seconds: float) -> None:
+                if seen:
+                    return
+                rec = env.deploy.get_record(mid)
+                [other] = env.deploy.start_deploy(PresetDraft(name="另一台", idle_minutes=30, machines=[
+                    PresetMachineDraft(account=ACCOUNT, gpu="G4", models=["qwen-image-2.1-uc"])]))[0]
+                seen.append((rec.switch.step, env.deploy.get_record(other).instances[0].served_name))
+
+            env.on_wait = deploy_meanwhile
+            service.switch(mid, self._req(["qwen-image-2.1-uc"]))
+            self.assertEqual(seen, [("stopping", "qwen-image-2.1-2")])
 
     def test_an_old_agent_that_does_not_stop_in_time_leaves_the_old_deployment_as_it_was(self) -> None:
         with tempfile.TemporaryDirectory() as td:

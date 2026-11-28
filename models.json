@@ -1,7 +1,4 @@
 {
-  "platform": {
-    "max_machines_per_account": 2
-  },
   "gpus": {
     "G4": {
       "vram_gib": 96,
@@ -11,7 +8,8 @@
     "A100": {
       "vram_gib": 40,
       "disk_gib": 235,
-      "disk_estimated": false
+      "disk_estimated": false,
+      "high_mem_offered": true
     },
     "L4": {
       "vram_gib": 22,
@@ -21,7 +19,8 @@
     "T4": {
       "vram_gib": 15,
       "disk_gib": 78,
-      "disk_estimated": true
+      "disk_estimated": true,
+      "high_mem_offered": true
     },
     "H100": {
       "vram_gib": 80,

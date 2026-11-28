@@ -23,6 +23,7 @@ from manager.config import Config
 from manager.contract import (
     AccountAddRequest,
     AccountAddResponse,
+    AccountMaxMachinesRequest,
     AccountThresholdRequest,
     AccountView,
     ActionView,
@@ -78,7 +79,7 @@ from manager.contract import (
     UnmanagedView,
     VideoTestResult,
 )
-from manager.deploy import DeployManager, MachineRecord, Taken
+from manager.deploy import DeployManager, MachineRecord, Taken, preset_all_running
 from manager.deploy_models import MachineInstanceRecord, TakeoverFacts
 from manager.gateway import GatewayKeyStore, GatewayServer
 from manager.generate import GenerateService
@@ -280,6 +281,7 @@ class ManagerApp:
         """Run startup self-check, load catalog, import keyring once, adopt state, start services."""
         self.page_access.load()
         self.local_comfy.load()
+        self.accounts.load()
         self._self_check_fn()
         self.catalog_store.reload()
         self.accounts.import_keyring_once(export_fn=self._export_keyring_fn)
@@ -387,6 +389,7 @@ class ManagerApp:
                             account=pm.account,
                             gpu=pm.gpu,
                             models=list(pm.models),
+                            high_mem=pm.high_mem,
                             machine_id=active_id_by_slot.get((preset.id, idx)),
                         )
                         for idx, pm in enumerate(preset.machines)
@@ -561,13 +564,21 @@ class ManagerApp:
 
     def update_threshold(self, email: str, req: AccountThresholdRequest) -> AccountView:
         cfg = self.accounts.update_threshold(email, threshold=req.threshold, action=req.action)
+        return self._account_view(cfg.email)
+
+    def update_max_machines(self, email: str, req: AccountMaxMachinesRequest) -> AccountView:
+        """同时运行台数上限 of the account (null: 不限); the next check and deploy count against it."""
+        cfg = self.accounts.update_max_machines(email, req.max_machines)
+        return self._account_view(cfg.email)
+
+    def _account_view(self, email: str) -> AccountView:
         views = self.accounts.views(
             catalog=self.catalog_store.last_good,
             active_counts=self.deploy.active_counts_by_account(),
             has_any_machines=self.deploy.has_non_terminal_for_account,
         )
         for v in views:
-            if v.email == cfg.email:
+            if v.email == email:
                 return v
         raise ApiError(ErrorCode.not_found, f"账号不存在：{email}")
 
@@ -588,10 +599,9 @@ class ManagerApp:
             source = self.presets.get(source_id)  # 404 not_found when missing
             if not update_preset and same_draft(pure_draft, source.to_draft()):
                 starts = self.deploy.starting_indices_for_preset(source)
-                if len(starts) > 0:
-                    starting_indices = starts
-                # When len(starts) == 0 (all machines active), keep starting_indices=None
-                # so placement.fit() reports ok=False (model_taken) instead of a fake green.
+                if not starts:  # the deploy of it would start nothing: the check answers as the deploy does
+                    raise preset_all_running(source)
+                starting_indices = starts
 
         placement_facts = self.accounts.placement_facts(
             managed_endpoints_by_account=self.deploy.managed_endpoints_by_account(),

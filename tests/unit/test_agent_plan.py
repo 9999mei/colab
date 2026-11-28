@@ -15,7 +15,7 @@ from agent.protocol import BASE_PORT
 from agent.status import StatusStore
 from manager.catalog import load_catalog
 from manager.placement import instance_plan
-from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH
+from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH, own_names
 from tests.fixtures.fakes import FakeClock
 
 
@@ -76,6 +76,7 @@ class TestAgentPlan(unittest.TestCase):
                 self.catalog.models["qwen3.8-27b-uc-1m"],
                 self.catalog.models["qwen3-8b-fp8"],
             ],
+            served=own_names(self.catalog),
             engines=self.catalog.engines,
             idle_minutes=30,
         )

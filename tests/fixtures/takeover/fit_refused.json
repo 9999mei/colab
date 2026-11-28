@@ -29,7 +29,11 @@
             "code": "vram_over",
             "message": "机器 1 显存需要 130 GB，A100 只有 80 GB"
           }
-        ]
+        ],
+        "served_names": {
+          "qwen3.8-27b-uc-1m": "qwen3.8-27b",
+          "qwen3.8-27b-official-1m": "qwen3.8-27b-official"
+        }
       }
     ]
   }

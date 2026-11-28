@@ -46,6 +46,7 @@ from manager import placement
 from manager.contract import MachinePhase, PresetDraft, PresetMachineDraft
 from manager.gateway import ThreadingHTTPServer
 from tests.real import PROJECT_ROOT, build_real_app, paid, safe_account_label
+from tests.fixtures.catalog import own_names
 from tests.fixtures.fakes import FakeColabAccount
 from tests.real import test_real_video_gpu as video_checks
 from tests.real.paid import MAX_FAILED_READS, PaidSession, RunStopped, Timing, approved_ceiling, choose_gpu, deploy_and_wait
@@ -672,7 +673,8 @@ class TestGpuChoice(unittest.TestCase):
         catalog = app.catalog_store.last_good
         self.assertAlmostEqual(catalog.models[self.MODEL].vram_gib, fit)  # what the manager loads
         plan = placement.instance_plan(machine_id="m", deployment_id="d", gpu=catalog.gpus["T4"],
-                                       entries=[catalog.models[self.MODEL]], engines=catalog.engines, idle_minutes=15)
+                                       entries=[catalog.models[self.MODEL]], served=own_names(catalog),
+                                       engines=catalog.engines, idle_minutes=15)
         self.assertAlmostEqual(plan["instances"][0]["entry"]["vram_gib"], fit)  # what the plan sends
         self.assertIsNone(check_preflight(parse_plan(plan), disk_free_gib=1000.0, vram_total_gib=fit))  # the agent
 
@@ -690,7 +692,7 @@ class TestGpuChoice(unittest.TestCase):
         catalog = app.catalog_store.last_good
         entries = placement.order_entries([catalog.models[m] for m in pair])
         plan = placement.instance_plan(machine_id="m", deployment_id="d", gpu=catalog.gpus["G4"], entries=entries,
-                                       engines=catalog.engines, idle_minutes=15)
+                                       served=own_names(catalog), engines=catalog.engines, idle_minutes=15)
         self.assertEqual([i["entry"]["vram_gib"] for i in plan["instances"]], [17.6, 70.6])
         self.assertIsNone(check_preflight(parse_plan(plan), disk_free_gib=1000.0, vram_total_gib=budget))
         self.assertEqual(plan["deploy_deadline_s"], 90 * 60)  # the larger of the two models' deploy deadlines
@@ -707,7 +709,7 @@ class TestGpuChoice(unittest.TestCase):
         catalog = app.catalog_store.last_good
         entries = placement.order_entries([catalog.models[m] for m in combined.MODELS])
         plan = placement.instance_plan(machine_id="m", deployment_id="d", gpu=catalog.gpus["G4"], entries=entries,
-                                       engines=catalog.engines, idle_minutes=15)
+                                       served=own_names(catalog), engines=catalog.engines, idle_minutes=15)
         self.assertEqual(plan["deploy_deadline_s"], 150 * 60)  # what deploy_and_wait and the agent go by
         for inst in parse_plan(plan).instances:  # what the agent appends to ComfyUI's command
             self.assertIn("--disable-smart-memory", inst.entry["engine_args"]["comfyui"]["extra_args"])

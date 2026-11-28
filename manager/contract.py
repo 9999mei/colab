@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, model_validator
 
 IdleMinutes = Literal[0, 15, 30, 60]
 ALLOWED_IDLE_MINUTES: tuple[int, ...] = (0, 15, 30, 60)
@@ -132,9 +132,9 @@ class FitReasonCode(StrEnum):
     balance_unknown = "balance_unknown"
     balance_low = "balance_low"
     account_facts_unknown = "account_facts_unknown"
-    account_limit = "account_limit"
-    model_taken = "model_taken"
-    model_duplicated = "model_duplicated"
+    account_limit = "account_limit"  # the account's own cap (AccountView.max_machines) is reached
+    model_duplicated = "model_duplicated"  # one machine lists the same model twice
+    high_mem_unavailable = "high_mem_unavailable"  # high memory asked of a GPU the catalog does not offer it for
 
 
 class ErrorCode(StrEnum):
@@ -277,10 +277,17 @@ class AccountThresholdRequest(ContractModel):
     action: ThresholdAction
 
 
+class AccountMaxMachinesRequest(ContractModel):
+    """同时运行台数上限 of an account: null = 不限 (Colab itself decides)."""
+
+    max_machines: StrictInt | None = Field(ge=1)
+
+
 class PresetMachineDraft(ContractModel):
     account: str = Field(min_length=1)
     gpu: str = Field(min_length=1)
     models: list[str] = Field(min_length=1)
+    high_mem: bool = False  # ask for the GPU's high-memory shape (`colab new --high-mem`; GpuView.high_mem_offered)
 
 
 class PresetDraft(ContractModel):
@@ -409,6 +416,10 @@ class MachineFitView(ContractModel):
     vram: VramFitView
     disk: DiskFitView
     reasons: list[FitReason] = Field(default_factory=list)
+    # A machine being started: the name each of its models will be served under (catalog entry id -> name), the
+    # catalog's served name or, when another machine serves that, a numbered one (manager/served_names.py); empty
+    # for a machine not being started.
+    served_names: dict[str, str] = Field(default_factory=dict)
 
 
 class FitView(ContractModel):
@@ -453,7 +464,7 @@ class GpuView(ContractModel):
     vram_gib: float
     disk_gib: float
     disk_estimated: bool = False
-    high_mem: bool = False  # the manager requests this GPU in its high-memory shape
+    high_mem_offered: bool = False  # a machine of it may ask for its high-memory shape (PresetMachineDraft.high_mem)
 
 
 class CatalogModelView(ContractModel):
@@ -477,7 +488,6 @@ class CatalogView(ContractModel):
     error: CatalogErrorView | None = None
     gpus: list[GpuView] = Field(default_factory=list)
     models: list[CatalogModelView] = Field(default_factory=list)
-    max_machines_per_account: int = 1
 
 
 # ---------------------------------------------------------------- catalog editing (mapping §4.0, §4.2)
@@ -621,6 +631,7 @@ class AccountView(ContractModel):
     threshold: float = 0.0
     action: ThresholdAction = ThresholdAction.remind
     below_threshold: bool = False
+    max_machines: int | None = None  # 同时运行台数上限; null = 不限
     gpus: list[AccountGpuView] = Field(default_factory=list)
     machines_count: int = 0
     deletable: bool = True
@@ -632,6 +643,7 @@ class PresetMachineView(ContractModel):
     account: str
     gpu: str
     models: list[str]
+    high_mem: bool = False
     machine_id: str | None = None
 
 
@@ -796,6 +808,7 @@ class MachineView(ContractModel):
     index: int
     account: str
     gpu: str
+    high_mem: bool = False  # requested in the GPU's high-memory shape
     session_name: str
     phase: MachinePhase
     alert: MachineAlertView | None = None

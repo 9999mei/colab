@@ -68,6 +68,7 @@ def same_draft(a: PresetDraft, b: PresetDraft) -> bool:
     return all(
         ma.account.strip().lower() == mb.account.strip().lower()
         and ma.gpu == mb.gpu
+        and ma.high_mem == mb.high_mem
         and ma.models == mb.models
         for ma, mb in zip(a.machines, b.machines)
     )

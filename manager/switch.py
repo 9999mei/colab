@@ -138,7 +138,7 @@ def check_fit(
     figure: GpuSpec,
 ) -> FitView:
     """The fit of the new set on `figure` (a machine already running: no account machine limit), with this
-    machine left out of the machines whose models count as taken."""
+    machine left out of the machines whose served names count as taken: a model it serves again keeps its name."""
     return placement.fit(
         switch_draft(rec, req),
         catalog=catalog,
@@ -146,6 +146,7 @@ def check_fit(
         accounts=accounts,
         active_machines=[a for a in active_machines if a.machine_id != rec.id],
         measured={0: figure},
+        keep={0: {i.entry_id: i.served_name for i in rec.instances}},
     )
 
 

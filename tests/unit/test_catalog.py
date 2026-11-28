@@ -14,6 +14,7 @@ from tests.fixtures.catalog import (
     PROJECT_ROOT,
     REAL_CATALOG_PATH,
     load_real_catalog_dict,
+    own_names,
     write_catalog_copy,
 )
 
@@ -36,10 +37,10 @@ def _messages(exc: CatalogLoadError) -> str:
 class TestCatalog(unittest.TestCase):
     def test_load_real_catalog_valid(self) -> None:
         cat = load_catalog(REAL_CATALOG_PATH, PROJECT_ROOT)
-        self.assertEqual(cat.platform.max_machines_per_account, 2)
         self.assertTrue(cat.gpus["G4"].disk_estimated)
         self.assertEqual(cat.gpus["G4"].vram_gib, 96.0)
-        self.assertEqual({g.id for g in cat.gpus.values() if g.high_mem}, set())  # nothing asks for high memory
+        # the shapes the official CLI offers (A100, T4); G4 is not: this account's backend refused it (README §5)
+        self.assertEqual({g.id for g in cat.gpus.values() if g.high_mem_offered}, {"A100", "T4"})
         self.assertEqual(cat.engines[EngineName.vllm].disk_gib, 12.0)
         self.assertEqual(cat.engines[EngineName.comfyui].disk_gib, 8.0)
         expected_ids = {
@@ -126,14 +127,19 @@ class TestCatalog(unittest.TestCase):
         self.assertIn("comfy_assets/custom_nodes/colab_routers/__init__.py", extra)
         self.assertIn("comfy_assets/workflows/h3_auto_api.json", extra)
 
-    def test_a_gpu_marked_high_memory_is_loaded_and_shown(self) -> None:
+    def test_the_high_memory_offer_is_shown_and_an_older_catalogs_keys_still_load(self) -> None:
+        def older(d: dict) -> None:  # written before: the cap of every account, and the shape always requested
+            d["platform"] = {"max_machines_per_account": 2}
+            d["gpus"]["G4"]["high_mem"] = True
+            d["gpus"]["A100"]["high_mem"] = False  # the newer key wins where both are written
         with tempfile.TemporaryDirectory() as td:
-            path = write_catalog_copy(Path(td) / "hm.json", lambda d: d["gpus"]["A100"].__setitem__("high_mem", True))
-            self.assertEqual({g.id for g in load_catalog(path, PROJECT_ROOT).gpus.values() if g.high_mem}, {"A100"})
+            path = write_catalog_copy(Path(td) / "older.json", older)
             store = CatalogStore(path, PROJECT_ROOT)
             store.reload()
-            view = store.view(lambda _id: (CatalogUsageView(machines=[], presets=[]), ActionView(allowed=True), ActionView(allowed=True)))
-            self.assertEqual({g.id for g in view.gpus if g.high_mem}, {"A100"})  # the page can show it
+            self.assertFalse(store.has_error, store.error)
+            view = store.view(_NO_USAGE)
+            self.assertEqual({g.id for g in view.gpus if g.high_mem_offered}, {"G4", "A100", "T4"})  # the page shows it
+            self.assertNotIn("max_machines_per_account", view.model_dump())  # the cap is the account's (README 账号)
 
     def test_plans_equal_golden_except_keys_changed_on_purpose(self) -> None:
         """A3: plans captured before the runtime migration (tests/fixtures/plan_golden.json)."""
@@ -147,6 +153,7 @@ class TestCatalog(unittest.TestCase):
                     deployment_id="golden0000000000",
                     gpu=cat.gpus["G4"],
                     entries=[cat.models[model_id]],
+                    served=own_names(cat),
                     engines=cat.engines,
                     idle_minutes=30,
                 )
@@ -183,7 +190,7 @@ class TestCatalog(unittest.TestCase):
 
     def test_every_reason_is_reported_at_once(self) -> None:
         def break_three(d: dict) -> None:
-            d["platform"]["max_machines_per_account"] = 0
+            d["gpus"]["G4"]["vram_gib"] = 0
             d["models"][0].pop("name")
             d["models"][3]["engine_args"]["max_model_len"] = -1
 
@@ -193,7 +200,7 @@ class TestCatalog(unittest.TestCase):
                 load_catalog(p, PROJECT_ROOT)
         reasons = ctx.exception.reasons
         self.assertEqual(len(reasons), 3, _messages(ctx.exception))
-        self.assertEqual([r.entry for r in reasons], [None, "qwen3.8-27b-uc-1m", "qwen3-8b-fp8"])
+        self.assertEqual([r.entry for r in reasons], ["G4", "qwen3.8-27b-uc-1m", "qwen3-8b-fp8"])
         self.assertTrue(all(r.retryable is False and r.file_index is None for r in reasons))
         self.assertIn("另有 2 项问题", ctx.exception.summary)
 
@@ -257,15 +264,8 @@ class TestCatalog(unittest.TestCase):
         self.assertIn("条目 minimax-h3 使用了旧的内联运行时格式", reason.message)
         self.assertIn("engines.comfyui.runtimes", reason.message)
 
-    def test_invalid_platform_and_disk_estimated_rejected(self) -> None:
+    def test_invalid_gpu_flags_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            p1 = write_catalog_copy(
-                Path(td) / "bad_plat.json",
-                lambda d: d["platform"].__setitem__("max_machines_per_account", True),
-            )
-            with self.assertRaises(CatalogLoadError):
-                load_catalog(p1, PROJECT_ROOT)
-
             p2 = write_catalog_copy(
                 Path(td) / "bad_est.json",
                 lambda d: d["gpus"]["G4"].__setitem__("disk_estimated", "yes"),
@@ -273,10 +273,11 @@ class TestCatalog(unittest.TestCase):
             with self.assertRaises(CatalogLoadError):
                 load_catalog(p2, PROJECT_ROOT)
 
-            p3 = write_catalog_copy(Path(td) / "bad_hm.json", lambda d: d["gpus"]["G4"].__setitem__("high_mem", "yes"))
-            with self.assertRaises(CatalogLoadError) as bad_hm:
-                load_catalog(p3, PROJECT_ROOT)
-            self.assertIn("high_mem 必须为布尔值", str(bad_hm.exception))
+            for key in ("high_mem_offered", "high_mem"):
+                p3 = write_catalog_copy(Path(td) / "bad_hm.json", lambda d, k=key: d["gpus"]["G4"].__setitem__(k, "yes"))
+                with self.assertRaises(CatalogLoadError, msg=key) as bad_hm:
+                    load_catalog(p3, PROJECT_ROOT)
+                self.assertEqual(_messages(bad_hm.exception), f"GPU G4 的 {key} 必须为布尔值")
 
     def test_store_retains_last_good_on_reload_error(self) -> None:
         with tempfile.TemporaryDirectory() as td:

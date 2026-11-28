@@ -146,15 +146,28 @@ def deploy_refused(fit_view: FitView) -> ApiError:
     )
 
 
-def instance_records(entries: Sequence[ModelEntry]) -> list[MachineInstanceRecord]:
-    """The records of a machine's planned instances, in plan order (ports from 8001)."""
+def preset_all_running(preset: PresetRecord) -> ApiError:
+    """The refusal of starting a preset unchanged while every one of its machines runs (deploy and check alike)."""
+    return ApiError(ErrorCode.preset_busy, f"预设「{preset.name}」所有机器都在运行中")
+
+
+def _held_names(m: MachineRecord) -> frozenset[str]:
+    """The served names a machine holds: those it serves, and while a switch of it is in progress those its new
+    deployment will serve (claimed with the switch, they move to the record's instances only at its commit)."""
+    switching = m.switch.instances if m.switch is not None and m.switch.in_progress else ()
+    return frozenset(i.served_name for i in (*m.instances, *switching))
+
+
+def instance_records(entries: Sequence[ModelEntry], served: Mapping[str, str]) -> list[MachineInstanceRecord]:
+    """The records of a machine's planned instances, in plan order (ports from 8001), under the names `served`
+    gives them (MachineFitView.served_names)."""
     return [
         MachineInstanceRecord(
             index=i,
             entry_id=e.id,
             name=e.name,
             kind=e.kind,
-            served_name=e.served_name,
+            served_name=served[e.id],
             port=8001 + i,
             max_model_len=e.engine_args.get("max_model_len") if e.kind == ModelKind.llm else None,
         )
@@ -407,9 +420,7 @@ class DeployManager:
                 ActiveMachineInfo(
                     machine_id=m.id,
                     account=m.account,
-                    preset_id=m.preset_id,
-                    preset_name=m.preset_name,
-                    served_names=frozenset(i.served_name for i in m.instances),
+                    served_names=_held_names(m),
                 )
                 for m in self._machines.values()
                 if m.phase not in TERMINAL_PHASES
@@ -607,9 +618,11 @@ class DeployManager:
         preset_op: str | None,
         taken: Mapping[int, Taken] | None = None,
     ) -> tuple[list[str], str | None]:
-        """Validate fit, precompute overlaps outside JsonStore._lock, and atomically persist. A machine in
-        `taken` is judged and planned on its measured figure and recorded `deploying` with its endpoint (a
-        take-over); every other one is recorded `allocating`."""
+        """Validate fit, precompute overlaps outside JsonStore._lock, and atomically persist. Each machine serves its
+        models under the names the fit gave them, decided here under the deploy lock, so two launches never give
+        out one name. A machine in `taken` is judged and planned on its measured figure and recorded `deploying`
+        with its endpoint (a take-over); every other one is recorded `allocating`, in the high-memory shape when
+        its draft asks for it."""
         taken = taken or {}
         measured = {idx: t.figure for idx, t in taken.items()}
         catalog = self._catalog_store.last_good
@@ -677,15 +690,17 @@ class DeployManager:
                 entries = placement.order_entries([catalog.models[e_id] for e_id in pm.models])
                 gpu_spec = placement.machine_gpu(catalog, pm, measured.get(idx))
                 assert gpu_spec is not None  # the fit refuses a machine without a figure (gpu_unknown)
+                served = fit_view.machines[idx].served_names
                 plan = placement.instance_plan(
                     machine_id=mid,
                     deployment_id=dep_id,
                     gpu=gpu_spec,
                     entries=entries,
+                    served=served,
                     engines=catalog.engines,
                     idle_minutes=draft.idle_minutes,
                 )
-                instances = instance_records(entries)
+                instances = instance_records(entries, served)
                 bal = acct_balances.get(pm.account)
                 staged[mid] = MachineRecord(
                     id=mid,
@@ -695,6 +710,7 @@ class DeployManager:
                     index=idx,
                     account=pm.account,
                     gpu=pm.gpu,
+                    high_mem=pm.high_mem,
                     session_name=session_name,
                     idle_minutes=draft.idle_minutes,
                     phase=MachinePhase.allocating,
@@ -744,7 +760,7 @@ class DeployManager:
             preset = self._presets.get(preset_id)
             starting_indices = self.starting_indices_for_preset(preset)
             if not starting_indices:
-                raise ApiError(ErrorCode.preset_busy, f"预设「{preset.name}」所有机器都在运行中")
+                raise preset_all_running(preset)
             started_ids, _ = self._launch_draft_locked(
                 preset_id=preset.id,
                 draft=preset.to_draft(),
@@ -777,10 +793,7 @@ class DeployManager:
                 elif same_draft(draft, source.to_draft()):
                     starting_indices = self.starting_indices_for_preset(source)
                     if not starting_indices:
-                        raise ApiError(
-                            ErrorCode.preset_busy,
-                            f"预设「{source.name}」所有机器都在运行中",
-                        )
+                        raise preset_all_running(source)
                     target_pid = source.id
                     preset_op = None
                 else:
@@ -872,14 +885,13 @@ class DeployManager:
         if not self._enter_allocation(machine_id):
             return
         catalog = self._catalog_store.last_good
-        gpu_spec = catalog.gpus.get(rec.gpu) if catalog is not None else None
-        if gpu_spec is None:
+        if catalog is None or rec.gpu not in catalog.gpus:
             self._complete_allocation_and_bootstrap(
                 machine_id, allocation.AllocationResult(ok=False, error=f"模型目录中已没有 GPU {rec.gpu}，未申请")
             )
             return
         self._finish_allocation(
-            machine_id, lambda: self._allocate(machine_id, rec, gpu_spec.high_mem, cancel_ev, _on_attempt, _on_snapshot, _on_pid)
+            machine_id, lambda: self._allocate(machine_id, rec, cancel_ev, _on_attempt, _on_snapshot, _on_pid)
         )
 
     def _finish_allocation(self, machine_id: str, run: Callable[[], allocation.AllocationResult]) -> None:
@@ -907,7 +919,6 @@ class DeployManager:
         self,
         machine_id: str,
         rec: MachineRecord,
-        high_mem: bool,
         cancel_ev: threading.Event,
         on_attempt: Callable[[int, float | None, float, AllocationWaitReason | None], None],
         on_snapshot: Callable[[frozenset[str]], None],
@@ -919,7 +930,7 @@ class DeployManager:
             sessions_path=self._config.account_sessions_path(rec.account),
             session_name=rec.session_name,
             gpu=rec.gpu,
-            high_mem=high_mem,
+            high_mem=rec.high_mem,
             cancel_event=cancel_ev,
             list_fn=self._list_fn,
             check_credentials_fn=self._check_credentials_fn,
@@ -1956,9 +1967,10 @@ class DeployManager:
             assert catalog is not None  # the fit refuses without a catalog
             dep_id = secrets.token_hex(8)
             entries = placement.order_entries([catalog.models[e] for e in draft.machines[0].models])
+            served = fit_view.machines[0].served_names  # this machine's own names are not taken (switch.check_fit)
             plan = placement.instance_plan(
-                machine_id=m.id, deployment_id=dep_id, gpu=figure, entries=entries, engines=catalog.engines,
-                idle_minutes=draft.idle_minutes, release_policy=vm.RELEASE_AFTER_READY,
+                machine_id=m.id, deployment_id=dep_id, gpu=figure, entries=entries, served=served,
+                engines=catalog.engines, idle_minutes=draft.idle_minutes, release_policy=vm.RELEASE_AFTER_READY,
             )
             m.switch = SwitchState(
                 from_deployment_id=m.deployment_id,
@@ -1968,7 +1980,7 @@ class DeployManager:
                 to_models=tuple(e.name for e in entries),
                 deployment_id=dep_id,
                 plan=plan,
-                instances=tuple(instance_records(entries)),
+                instances=tuple(instance_records(entries, served)),
                 name=draft.name,
                 idle_minutes=draft.idle_minutes,
                 step="stopping",

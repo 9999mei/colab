@@ -15,8 +15,9 @@ from collections.abc import Callable
 from typing import Any
 
 from scripts.gate.ui_shots import DESKTOP_WIDTH, _CdpClient, _HeadlessChrome
+from scripts.gate.ui_shots_generate import COMFY
 
-LINK = '#generate [data-slot="gen-models"] .panel-head a'
+LINK = COMFY  # 打开 ComfyUI in the 生成 page's top bar (the screenshot tool's selector)
 GRAPH = {
     "1": {"class_type": "EmptyImage", "inputs": {"width": 64, "height": 64, "batch_size": 1, "color": 0}},
     "2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0], "filename_prefix": "native_ui"}},

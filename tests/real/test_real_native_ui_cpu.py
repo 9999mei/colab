@@ -8,7 +8,7 @@ AF_UNIX socket. Headless Chrome opens the manager page at 127.0.0.1 and at local
 and in the tab that opens checks the native frontend loads and a job queued from that page runs; the same
 request and a WebSocket from the manager page's origin to the listener are refused and queue nothing.
 
-Run: TMPDIR="$PWD/.pp/tmp/rt-tmp" PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 -m unittest -v tests.real.test_real_native_ui_cpu
+Run: TMPDIR="$PWD/.pp/tmp/rt-tmp" "$(bash scripts/colab_env.sh python)" -m unittest -v tests.real.test_real_native_ui_cpu
 """
 
 from __future__ import annotations

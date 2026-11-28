@@ -13,7 +13,7 @@ is closed and new ones get nothing, and a job accepted before the switch still f
 when the machine has no private IPv4 address. Its own module: the paid runs' zero-unit precondition
 (test_real_native_ui_cpu and the others) does not depend on a private address.
 
-Run: TMPDIR="$PWD/.pp/tmp/rt-tmp" PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 -m unittest -v tests.real.test_real_lan_cpu
+Run: TMPDIR="$PWD/.pp/tmp/rt-tmp" "$(bash scripts/colab_env.sh python)" -m unittest -v tests.real.test_real_lan_cpu
 """
 
 from __future__ import annotations

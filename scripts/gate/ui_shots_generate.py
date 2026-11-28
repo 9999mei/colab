@@ -920,11 +920,15 @@ class GenerateChecks:
                 f"[history] {record} lists {used} and leaves out {unused}",
             )
         gone = self.fx("job_reference")
+        # the record's own preview (its base) is read once its detail is shown: its answer is awaited before the rings are read
+        self.js("performance.clearResourceTimings()")
         self.click(f'{LAYER} .g-hc[data-id="{gone["job"]["id"]}"]')
         self.wait(f"document.querySelector('{SIDE} .g-dt-kv') && document.querySelector('{SIDE} .g-dt-kv').textContent.includes('{_no(GONE_SOURCE)}（已不在历史里）')", "[history] a deleted source")
+        self.wait("performance.getEntriesByType('resource').some((e) => /\\/preview$/.test(e.name))", f"[history] the preview of {_no(gone['job']['id'])} answered")
         # no ring where the run made a new picture (its preview has no base); the old fixed rule rang 图1 of every record
-        rings = self.wait(f"""(() => {{ const d = document.querySelector('{SIDE} .g-dt'); const t = [...d.querySelectorAll('.g-dt-thumb')];
-          return d.querySelector('.g-dt-head b').textContent === '{_no(gone['job']['id'])}' && t.length === {len(gone['params']['images'])} ? t.map((x) => x.classList.contains('is-first')) : null; }})()""",
+        # read two frames after that answer, once the page has drawn what it said
+        rings = self.wait(f"""new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => {{ const d = document.querySelector('{SIDE} .g-dt'); const t = [...d.querySelectorAll('.g-dt-thumb')];
+          done(d.querySelector('.g-dt-head b').textContent === '{_no(gone['job']['id'])}' && t.length === {len(gone['params']['images'])} ? t.map((x) => x.classList.contains('is-first')) : null); }})))""",
                           f"[history] the images of {_no(gone['job']['id'])}")
         if any(rings):
             raise AssertionError(f"[history] a record that made a new picture has no base, so no ring (preview base {self.fx('preview_reference')['base']!r}): {rings}")

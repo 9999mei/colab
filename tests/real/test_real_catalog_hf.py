@@ -5,7 +5,7 @@ HuggingFace resolver: check resolves commit / size / sha256 of real weight files
 file as a reason on its row; a vLLM branch resolves to its commit; save writes the entry bound to the
 fingerprint; delete removes it. Nothing touches Colab, an account, or the default ports.
 
-Run: PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 -m unittest -v tests.real.test_real_catalog_hf
+Run: "$(bash scripts/colab_env.sh python)" -m unittest -v tests.real.test_real_catalog_hf
 """
 
 from __future__ import annotations

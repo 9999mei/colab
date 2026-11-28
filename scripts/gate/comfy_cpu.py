@@ -5,7 +5,7 @@ pinned commit, `.pp/comfy-cpu/venv` its Python environment. `setup` builds both 
 models.json, the one source of repo, commit, Python version, and packages (the steps it shares with the GPU
 environment of scripts/local_comfy.py are in scripts/gate/comfy_env.py):
 
-    PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 scripts/gate/comfy_cpu.py setup
+    "$(bash scripts/colab_env.sh python)" scripts/gate/comfy_cpu.py setup
 
 Every step prints what it runs; a failing step stops setup with its command and output. uv's cache,
 any Python it downloads, and temporary files stay under .pp/ as well.
@@ -26,7 +26,7 @@ from scripts.gate.comfy_env import SetupError  # noqa: E402
 
 COMFY_CPU_ROOT = PROJECT_ROOT / ".pp" / "comfy-cpu"
 PLACE = comfy_env.Place(COMFY_CPU_ROOT, "comfy_cpu")
-SETUP_COMMAND = 'PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 scripts/gate/comfy_cpu.py setup'
+SETUP_COMMAND = '"$(bash scripts/colab_env.sh python)" scripts/gate/comfy_cpu.py setup'
 
 
 def comfy_dir() -> Path:

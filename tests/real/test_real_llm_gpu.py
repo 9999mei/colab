@@ -4,10 +4,10 @@ language-model deployment; NOT run by the gate). The one paid real test of the v
 Before a paid run, the zero-unit tests for the same paths must pass, and a Colab account must be logged
 in with the colab CLI (the run takes the account from the CLI's keyring, `seed_keyring_account`):
 
-    TMPDIR="$PWD/.pp/tmp/rt-tmp" PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 -m unittest -v \\
+    TMPDIR="$PWD/.pp/tmp/rt-tmp" "$(bash scripts/colab_env.sh python)" -m unittest -v \\
         tests.real.test_real_paid_steps_cpu tests.real.test_real_image_cpu tests.real.test_real_native_ui_cpu \\
         tests.real.test_real_video_cpu
-    PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 scripts/gate.py --pattern test_real_llm_answers.py
+    "$(bash scripts/colab_env.sh python)" scripts/gate.py --pattern test_real_llm_answers.py
 
 test_real_paid_steps_cpu executes this test's whole post-deployment code (after_deploy) at no cost through
 the real manager, gateway, and page API: a stand-in instance on the machine's socket answering in vLLM's
@@ -16,8 +16,8 @@ stand-in account; the restart and the offline self-release run there too.
 
 Run (spends compute units; hard ceiling 5, approved for this run):
 
-    ALLOW_REAL_LLM_GPU=1 TMPDIR="$PWD/.pp/tmp/rt-tmp" PATH="$PWD/.pp/tmp/venv/bin:$PATH" \\
-        python3 -m tests.real.test_real_llm_gpu
+    ALLOW_REAL_LLM_GPU=1 TMPDIR="$PWD/.pp/tmp/rt-tmp" \\
+        "$(bash scripts/colab_env.sh python)" -m tests.real.test_real_llm_gpu
 
     ALLOW_REAL_LLM_GPU=1  required: without it the run refuses (exit 2) and touches nothing
     LLM_MAX_UNITS=<n>     optional: a lower ceiling (above 0, at most 5)

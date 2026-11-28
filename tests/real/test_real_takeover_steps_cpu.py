@@ -29,7 +29,7 @@ Nothing here needs the page's take-over wiring (F2): every step goes through the
 shows for a take-over is checked by the screenshot tool (GT1). RT2-1's own steps after the take-over (the kernel
 comparison, the running-cell trial, the closed tab) are not written yet; they join this run when they are.
 
-Run: TMPDIR="$PWD/.pp/tmp/rt-tmp" PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 -m unittest -v tests.real.test_real_takeover_steps_cpu
+Run: TMPDIR="$PWD/.pp/tmp/rt-tmp" "$(bash scripts/colab_env.sh python)" -m unittest -v tests.real.test_real_takeover_steps_cpu
 """
 
 from __future__ import annotations

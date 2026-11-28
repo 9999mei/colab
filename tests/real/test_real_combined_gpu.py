@@ -5,7 +5,7 @@ running test_real_image_gpu.py and test_real_video_gpu.py one after the other, a
 Before a paid run, the zero-unit tests for the same paths must pass, and a Colab account must be logged
 in with the colab CLI (the run takes the account from the CLI's keyring, `seed_keyring_account`):
 
-    TMPDIR="$PWD/.pp/tmp/rt-tmp" PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 -m unittest -v \\
+    TMPDIR="$PWD/.pp/tmp/rt-tmp" "$(bash scripts/colab_env.sh python)" -m unittest -v \\
         tests.real.test_real_paid_steps_cpu tests.real.test_real_image_cpu tests.real.test_real_native_ui_cpu \\
         tests.real.test_real_video_cpu
 
@@ -14,8 +14,8 @@ CPU ComfyUI whose heavy model nodes are stand-ins; a mistake in a step function 
 
 Run (spends compute units; hard ceiling 100, approved for this combined run):
 
-    ALLOW_REAL_COMBINED_GPU=1 TMPDIR="$PWD/.pp/tmp/rt-tmp" PATH="$PWD/.pp/tmp/venv/bin:$PATH" \\
-        python3 -m tests.real.test_real_combined_gpu
+    ALLOW_REAL_COMBINED_GPU=1 TMPDIR="$PWD/.pp/tmp/rt-tmp" \\
+        "$(bash scripts/colab_env.sh python)" -m tests.real.test_real_combined_gpu
 
     ALLOW_REAL_COMBINED_GPU=1  required: without it the run refuses (exit 2) and touches nothing
     COMBINED_MAX_UNITS=<n>     optional: a lower ceiling (above 0, at most 100)

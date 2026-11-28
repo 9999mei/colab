@@ -23,7 +23,7 @@ check_size (image) and check_video (video), the sizes only the real weights prod
 What only a real machine shows: the real models' outputs and speed, a real deployment's log, the VM's real
 answers over SSH (files, agent pid, figures, its own release), and the real account's rate and emptying.
 
-Run: TMPDIR="$PWD/.pp/tmp/rt-tmp" PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 -m unittest -v tests.real.test_real_paid_steps_cpu
+Run: TMPDIR="$PWD/.pp/tmp/rt-tmp" "$(bash scripts/colab_env.sh python)" -m unittest -v tests.real.test_real_paid_steps_cpu
 """
 
 from __future__ import annotations

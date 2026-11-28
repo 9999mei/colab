@@ -15,7 +15,7 @@ the corner keys insert the tags the real ComfyUI's /object_info declares, the åº
 preview, the job goes from its progress card straight to the picture, and the full-screen compare shows the inputs
 the manager's records name, fitted whole when their shape differs from the result's.
 
-Run: PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 -m unittest -v tests.real.test_real_image_cpu
+Run: "$(bash scripts/colab_env.sh python)" -m unittest -v tests.real.test_real_image_cpu
 """
 
 from __future__ import annotations

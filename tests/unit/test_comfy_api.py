@@ -239,7 +239,7 @@ class _ApiCases:
         self.assertEqual(queue_counts(self.up), (1, 2))
 
     def test_the_device_is_the_first_one_listed_by_its_gpus_own_name(self) -> None:
-        self.assertEqual(system_stats(self.up), DeviceInfo("NVIDIA GeForce RTX 3090", 25769803776))
+        self.assertEqual(system_stats(self.up), DeviceInfo("NVIDIA GeForce RTX 3090", 25769803776, 1))
         for raw, name in {
             "cuda:0 NVIDIA GeForce RTX 3090 : cudaMallocAsync": "NVIDIA GeForce RTX 3090",
             "cuda:1 NVIDIA A100-SXM4-80GB : native": "NVIDIA A100-SXM4-80GB",
@@ -250,9 +250,10 @@ class _ApiCases:
             "NVIDIA GeForce RTX 4090": "NVIDIA GeForce RTX 4090",
         }.items():
             self.assertEqual(device_name(raw), name, raw)
-        _FakeComfy.stats_doc = {"devices": []}
-        with self.assertRaisesRegex(ComfyApiError, "没有可用的设备信息"):
-            system_stats(self.up)
+        for devices in ([], [{"name": "cuda:0 NVIDIA GeForce RTX 3090 : cudaMallocAsync", "vram_total": 25769803776}]):  # none; no free memory
+            _FakeComfy.stats_doc = {"devices": devices}
+            with self.assertRaisesRegex(ComfyApiError, "没有可用的设备信息"):
+                system_stats(self.up)
 
     def test_unreachable_instance_is_an_error(self) -> None:
         for call in (lambda: list_jobs(self.gone), lambda: queue_counts(self.gone), lambda: system_stats(self.gone)):

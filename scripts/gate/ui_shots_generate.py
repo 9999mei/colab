@@ -1299,5 +1299,8 @@ def run(cdp: Any, srv: Any, chrome: Any, base: str, shot: Shot, widths: tuple[in
                      checks.local_states, checks.local_ready, checks.uploads_mask, checks.offered_flip, checks.history, checks.deletes, checks.viewer, checks.records,
                      checks.settings, checks.power, checks.switch, checks.local_full):
             step(desktop)
+        from scripts.gate import ui_shots_vram  # it builds on this module's checks
+
+        ui_shots_vram.run(checks, desktop)
     finally:
         shutil.rmtree(files)

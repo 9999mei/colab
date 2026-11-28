@@ -1,7 +1,7 @@
 """Unit tests for manager/local_comfy.py: the address rule, the settings file, what a local ComfyUI offers
 (weights, reasons, the workflow to run), the background look at it, and the project's runtime: when the page may
 start and stop it, what the connection says while it starts or is stopped, the connection's switch starting and
-stopping it, and freeing its memory."""
+stopping it, and freeing its memory; and the GPU memory the connection shows."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from manager.contract import ApiError, ErrorCode, LocalComfyRequest
 from manager.local_comfy import LocalComfy, LocalConfigError, parse_url
 from manager.store import JsonStore
 from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH
-from tests.fixtures.local_pc import RTX_3090, USER_PC_CHOICES, USER_PC_FILES, LocalPc, PcRuntime, connect, restarted
+from tests.fixtures.local_pc import RTX_3090, USER_PC_CHOICES, USER_PC_FILES, LocalPc, PcGpu, PcRuntime, connect, restarted
 
 QWEN = "qwen-image-2.1-uc"
 URL = "http://127.0.0.1:8188"
@@ -223,7 +223,7 @@ class TestOffers(unittest.TestCase):
                  "本机缺少权重：文本编码器需要 qwen3vl_8b_bf16.safetensors（另有 2 项），可在本机设置里改选"),
                 ("no-loader", LocalPc(USER_PC_FILES, missing_classes=["VAELoader"]), USER_PC_CHOICES,
                  "本机缺少权重：VAE需要 qwen_image_2.1_vae_bf16.safetensors，可在本机设置里改选"),  # a loader class it does not have lists nothing
-                ("small-card", LocalPc(USER_PC_FILES, device=DeviceInfo("Tiny GPU", 8 * 2**30)), USER_PC_CHOICES,
+                ("small-card", LocalPc(USER_PC_FILES, device=DeviceInfo("Tiny GPU", 8 * 2**30, 6 * 2**30)), USER_PC_CHOICES,
                  "需要约 20 GB 显存，本机 Tiny GPU 只有 8 GB"),
             ):
                 with self.subTest(case=name):
@@ -336,7 +336,7 @@ class TestTheLook(unittest.TestCase):
         local.save(LocalComfyRequest(enabled=True, url=URL))
         return local
 
-    def test_the_queue_is_asked_each_time_and_the_device_and_nodes_when_due(self) -> None:
+    def test_the_queue_and_the_device_are_asked_each_time_and_the_nodes_when_due(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             clock = [100.0]
             pc = LocalPc(USER_PC_FILES, queue=(1, 0))
@@ -351,12 +351,12 @@ class TestTheLook(unittest.TestCase):
             pc.calls.clear()
             pc.queue = (0, 3)
             clock[0] += 10
-            local.probe()  # 10 s later: only the queue
-            self.assertEqual(pc.calls, ["/queue"])
+            local.probe()  # 10 s later: the queue and the device, not the nodes
+            self.assertEqual(pc.calls, ["/queue", "/system_stats"])
             self.assertEqual((local.view().running, local.view().pending), (0, 3))
             pc.calls.clear()
             clock[0] += 25
-            local.probe()  # 35 s after the details were read: the device and the nodes again
+            local.probe()  # 35 s after the nodes were read: the nodes again
             self.assertEqual(pc.calls[:2], ["/queue", "/system_stats"])
             self.assertGreater(len(pc.calls), 2)
 
@@ -637,3 +637,42 @@ class TestTheProjectsRuntime(unittest.TestCase):
             with self.assertRaises(ApiError) as ctx:
                 local.free()
             self.assertEqual(ctx.exception.code, ErrorCode.not_offered)
+
+
+def _figures(view):
+    return (view.gpu, view.vram_gib, view.vram_used_gib, view.comfy_vram_gib, view.vram_source)
+
+
+class TestTheGpuMemory(unittest.TestCase):
+    # PcGpu: the desktop holds 1024 MiB (1.0), the runtime 10957 MiB (10.7) while it runs, of 24576 MiB (24)
+    CARD = ("NVIDIA GeForce RTX 3090", 24.0)
+
+    def test_this_pcs_card_with_what_the_runtime_holds_of_it_and_freed_once_it_is_stopped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pc = LocalPc(USER_PC_FILES)
+            runtime = PcRuntime(pc, available=True, port=8188, gpu=PcGpu())
+            local = connect(Path(td), pc, _store(), PROJECT_ROOT, runtime=runtime)  # on, the runtime running as pid 4242
+            self.assertEqual(_figures(local.view()), (*self.CARD, 11.7, 10.7, "nvidia-smi"))  # the desktop's share is not its
+            self.assertEqual(_figures(local.stop_runtime()), (*self.CARD, 1.0, None, "nvidia-smi"))  # freed, nothing answering
+            off = local.save(LocalComfyRequest(enabled=False, url=URL))
+            local.probe()  # a look while off reads the card too
+            self.assertEqual((off.status, _figures(off), _figures(local.view())), ("disabled", (*self.CARD, 1.0, None, "nvidia-smi"), _figures(off)))
+            on = local.save(LocalComfyRequest(enabled=True, url=URL))  # started again: a process of another pid
+            self.assertEqual((on.runtime.pid, _figures(on)), (5151, (*self.CARD, 11.7, 10.7, "nvidia-smi")))
+
+    def test_off_this_pc_or_without_a_reading_the_comfyuis_own_device_or_nothing(self) -> None:
+        lan = "http://192.168.1.20:8188"
+        own = (RTX_3090.name, 24.0, 11.0, None, "comfyui")  # 24 GiB, 13 free, as the ComfyUI reports its device
+        none = (None, None, None, None, None)
+        cases = [
+            # (the address, it answers, this PC's card has a reading) -> the figures
+            (URL, True, False, own),  # no nvidia-smi (macOS): what the ComfyUI says
+            (URL, False, False, none),
+            (lan, True, True, own),  # another machine: never this PC's card
+            (lan, False, True, none),
+        ]
+        for url, answers, card, figures in cases:
+            with self.subTest(url=url, answers=answers, card=card), tempfile.TemporaryDirectory() as td:
+                pc = LocalPc(USER_PC_FILES, reachable=answers)
+                local = connect(Path(td), pc, _store(), PROJECT_ROOT, url=url, runtime=PcRuntime(pc, available=True, gpu=PcGpu() if card else None))
+                self.assertEqual(_figures(local.view()), figures)

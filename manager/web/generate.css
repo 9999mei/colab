@@ -281,6 +281,9 @@ input[type="number"].g-input { font-variant-numeric: tabular-nums; }
 .g-ibtn.g-power.is-on:hover { background: var(--c-danger-weak); color: var(--c-danger); }
 .g-conn-status .g-addr { font-size: var(--fs-12); color: var(--c-text-2); }
 .g-conn-status .g-queue { color: var(--c-muted); }
+/* the local GPU's memory in the connection pill; amber when the card is nearly full (generate_gpu.js HIGH_USE) */
+.g-conn-status .g-vram { height: 22px; padding: 0 9px; border-radius: var(--r-pill); background: var(--c-track); line-height: 22px; color: var(--c-text-2); }
+.g-conn-status .g-vram.is-high { background: var(--c-warn-weak); color: var(--c-warn-ink); }
 .g-vsep { width: 1px; height: 20px; background: var(--c-line-2); }
 .g-model-btn { display: inline-flex; align-items: center; gap: var(--s-2); max-width: 340px; height: 32px; padding: 0 8px 0 10px; border: 0; border-radius: var(--r-md); background: transparent; cursor: pointer; transition: background var(--t-fast); }
 .g-model-btn:hover, .g-model-btn[aria-expanded="true"] { background: var(--c-surface-2); }
@@ -633,6 +636,11 @@ input[type="number"].g-input { font-variant-numeric: tabular-nums; }
 .g-run-line { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); }
 .g-run-line .g-row-main { flex-direction: row; align-items: center; gap: var(--s-2); }
 .g-run-acts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--s-2); }
+/* 本机设置's 显存 row: used / total and a meter of the share in use, amber like the pill's chip when nearly full */
+.g-vram-val { font-size: var(--fs-13); color: var(--c-text-2); }
+.g-meter { height: 6px; overflow: hidden; border-radius: var(--r-pill); background: var(--c-surface-3); }
+.g-meter-fill { display: block; height: 100%; border-radius: inherit; background: var(--c-accent); }
+.g-meter.is-high .g-meter-fill { background: var(--c-warn); }
 .g-seg.is-full { display: flex; }
 .g-seg.is-full .g-seg-btn { flex: 1; justify-content: center; }
 .g-note-box { display: flex; gap: var(--s-2); padding: 10px 12px; border-radius: var(--r-lg); background: var(--c-surface-2); font-size: var(--fs-12); line-height: 1.55; color: var(--c-text-2); }

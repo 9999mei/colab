@@ -703,6 +703,9 @@
     "pending": null,
     "gpu": null,
     "vram_gib": null,
+    "vram_used_gib": null,
+    "comfy_vram_gib": null,
+    "vram_source": null,
     "models": [
       {
         "entry_id": "qwen-image-2.1-uc",

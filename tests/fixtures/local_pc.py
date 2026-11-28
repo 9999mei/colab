@@ -1,27 +1,31 @@
 """A local ComfyUI as a PC answers it: reachable or not, its device, its queue, and its node definitions with
 the files it lists; and the project's runtime on that PC (`PcRuntime`): set up or not, its process, what was started
-and ended. `connect` (settings saved) and `restarted` (settings stored, manager start) wire a real LocalComfy
-(manager/local_comfy.py) to them, so tests and the fixture builders show what the backend decides from such answers.
+and ended, and the PC's NVIDIA card (`PcGpu`) as its nvidia-smi answers. `connect` (settings saved) and `restarted`
+(settings stored, manager start) wire a real LocalComfy (manager/local_comfy.py) to them, so tests and the fixture
+builders show what the backend decides from such answers.
 """
 
 from __future__ import annotations
 
 import json
+import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from comfy_assets.custom_nodes.colab_routers import NODE_CLASS_MAPPINGS
+from manager import gpu_memory
 from manager.catalog import CatalogStore
 from manager.comfy_api import ComfyApiError, DeviceInfo, NodeMissing
 from manager.contract import LocalComfyRequest
+from manager.gpu_memory import GpuMemory
 from manager.local_comfy import DEFAULT_URL, LocalComfy
 from manager.local_runtime import RuntimeProcess
 from manager.procs import EndResult
 from manager.proxy import TcpUpstream
 from manager.store import JsonStore
 
-RTX_3090 = DeviceInfo("NVIDIA GeForce RTX 3090", 24 * 2**30)
+RTX_3090 = DeviceInfo("NVIDIA GeForce RTX 3090", 24 * 2**30, 13 * 2**30)
 
 # The loader classes of the bundled workflows: (input that holds the file, models folder ComfyUI lists it from).
 LOADERS: dict[str, tuple[str, str]] = {
@@ -101,13 +105,34 @@ class LocalPc:
         raise NodeMissing(f"实例上没有节点 {class_type}")
 
 
+class PcGpu:
+    """The PC's NVIDIA card as its nvidia-smi answers (MiB, the form manager/gpu_memory.py reads): the desktop's
+    programs hold `desktop_mib`, and the project's runtime holds `runtime_mib` while its process runs."""
+
+    DESKTOP_PID = 2817
+
+    def __init__(self, *, desktop_mib: int = 1024, runtime_mib: int = 10957, total_mib: int = 24576) -> None:
+        self.desktop_mib, self.runtime_mib, self.total_mib = desktop_mib, runtime_mib, total_mib
+
+    def read(self, process: RuntimeProcess | None) -> GpuMemory | None:
+        held = [(self.DESKTOP_PID, self.desktop_mib)] + ([(process.pid, self.runtime_mib)] if process is not None else [])
+        answers = {
+            gpu_memory.GPU_QUERY: f"{sum(mib for _pid, mib in held)}, {self.total_mib}, NVIDIA GeForce RTX 3090\n",
+            gpu_memory.APPS_QUERY: "".join(f"{pid}, {mib}\n" for pid, mib in held),
+        }
+        return gpu_memory.read(run_fn=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, answers[tuple(argv)], ""))
+
+
 class PcRuntime:
     """The project's runtime on the PC, as LocalComfy uses manager/local_runtime.LocalRuntime: starting it makes
     its process run (the PC's ComfyUI answers only once the test says so, as a real one loads first); ending it
-    makes the PC's ComfyUI stop answering."""
+    makes the PC's ComfyUI stop answering. The PC has no NVIDIA reading unless it is given `gpu`."""
 
-    def __init__(self, pc: LocalPc | None = None, *, available: bool = False, port: int | None = None, pid: int = 4242) -> None:
+    def __init__(
+        self, pc: LocalPc | None = None, *, available: bool = False, port: int | None = None, pid: int = 4242, gpu: PcGpu | None = None
+    ) -> None:
         self.pc = pc
+        self.gpu_card = gpu
         self.is_set_up = available
         self.process = RuntimeProcess(pid, port) if port is not None else None
         self.taken: set[int] = set()  # ports something else listens on
@@ -124,6 +149,9 @@ class PcRuntime:
         if self.ps_error is not None:
             raise RuntimeError(self.ps_error)
         return self.process
+
+    def gpu(self) -> GpuMemory | None:
+        return self.gpu_card.read(self.process) if self.gpu_card is not None else None
 
     def port_in_use(self, port: int) -> bool:
         return port in self.taken

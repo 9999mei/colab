@@ -12,6 +12,7 @@
   const UI = window.ColabUI;
   const { icon, iconButton } = UI.genIcons;
   const Paint = UI.genPainter;
+  const Gpu = window.ColabGenerateGpu;
 
   const LOCAL_STATUS = {
     disabled: { text: "未启用", tone: "muted" },
@@ -37,7 +38,7 @@
   let pop = null;
   let deps = null;
   let ACTIVE = null;
-  let q = null; // {shownJob, finished, detailOf, recordIgnored, maskAvailability, ignoredOf, deleteWhat, gpuText}
+  let q = null; // {shownJob, finished, detailOf, recordIgnored, maskAvailability, ignoredOf, deleteWhat}
   let act = null; // generate.js's actions
   let viewer = null; // ColabUI.genViewer (放大查看)
   // the stage's live objects; histHost / railHost are drawn into in place (their kept cards keep their pictures)
@@ -97,6 +98,7 @@
     return {
       conn: S.conn,
       status,
+      vram: S.conn === "local" ? Gpu.vramData(S.state.local_comfy) : null,
       model: t ? { name: t.name, served: t.served, tag: t.offered ? { text: "可用", tone: "ok" } : { text: "不可用", tone: "muted" } } : null,
       loading,
       comfy: comfyLink(t),
@@ -127,7 +129,7 @@
       const L = S.state.local_comfy;
       return {
         head: "本机 ComfyUI 上的模型",
-        headNote: L.gpu ? q.gpuText(L.gpu, L.vram_gib) : null,
+        headNote: L.gpu ? Gpu.gpuText(L.gpu, L.vram_gib) : null,
         empty: "管理器没有可在本机运行的图像 / 视频模型",
         rows: S.targets.local.map((t) => ({
           key: t.key, name: t.name, served: t.served, sub: `${kind(t.kind)} · 权重 ${weightCounts(t.model)}`, tag: t.offered ? { text: "可用", tone: "ok" } : { text: "不可用", tone: "muted" },

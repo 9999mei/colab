@@ -60,7 +60,7 @@ def comfy_handler(pc: LocalPc, instance: FakeInstance, seen: Seen) -> type[http.
                     "queue_pending": [row(i, q) for i, q in enumerate(state.pending)],
                 })
             elif path == "/system_stats":
-                self._json(200, {"devices": [{"name": pc.device.name, "type": "cuda", "vram_total": pc.device.vram_total}]})
+                self._json(200, {"devices": [{"name": pc.device.name, "type": "cuda", "vram_total": pc.device.vram_total, "vram_free": pc.device.vram_free}]})
             elif path.startswith("/object_info/"):
                 class_type = path.removeprefix("/object_info/")
                 try:

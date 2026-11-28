@@ -1,7 +1,7 @@
 /* Colab GPU Manager — 生成 本机 ComfyUI settings sheet (pure UI; classic script, namespace
  * window.ColabUI.genSettings). UI standard: design/ui-v5-b-composer.html (本机设置, right floating sheet).
  * Connection (enable switch with the caller's note on what it does, address, 测试连接 with its result line, the
- * project's local runtime with 启动 / 关闭 / 释放显存) and the weight mapping per model: required rows
+ * project's local runtime with 启动 / 关闭 / 释放显存, the GPU's 显存 with a meter) and the weight mapping per model: required rows
  * first, optional rows dashed and marked 可选 with what leaving them empty switches off. The address input is built
  * once so typing is never interrupted; the weight list is redrawn from the caller's draft.
  */
@@ -41,6 +41,24 @@
       b.addEventListener("click", onClick);
       return b;
     };
+    const vramNote = h("span");
+    const vramValue = h("span", { class: "g-vram-val g-num" });
+    const vramFill = h("span", { class: "g-meter-fill" });
+    const vramMeter = h("div", { class: "g-meter", role: "meter", "aria-label": "显存占用", "aria-valuemin": "0" }, vramFill);
+    const vramRow = h("div", { class: "g-row is-col g-vram-row", hidden: true },
+      h("div", { class: "g-run-line" }, h("div", { class: "g-row-main" }, h("b", { text: "显存" }), vramNote), vramValue),
+      vramMeter);
+    /** The 显存 row with `v` ({value, note, used, total, share, high}), or hidden (null); its nodes stay across polls. */
+    const paintVram = (v) => {
+      vramRow.hidden = !v;
+      if (!v) return;
+      vramNote.textContent = v.note || "";
+      vramValue.textContent = v.value;
+      vramMeter.setAttribute("aria-valuemax", String(v.total));
+      vramMeter.setAttribute("aria-valuenow", String(v.used));
+      vramMeter.classList.toggle("is-high", v.high);
+      vramFill.style.width = `${v.share * 100}%`;
+    };
     const weights = h("section", { class: "g-st-sec" });
     const error = h("p", { class: "g-err", role: "alert", hidden: true });
     const save = h("button", { type: "button", class: "g-btn is-primary", text: "保存" });
@@ -65,7 +83,8 @@
               h("div", { class: "g-row is-col" }, h("label", { class: "g-fld-label", for: "g-st-url", text: "地址" }), h("div", { class: "g-addr-line" }, url, test), testLine),
               h("div", { class: "g-row is-col" },
                 h("div", { class: "g-run-line" }, h("div", { class: "g-row-main" }, h("b", { text: "本机运行时" }), runState), runActs),
-                runNote)
+                runNote),
+              vramRow
             )
           ),
           weights,
@@ -129,6 +148,7 @@
       /**
        * d: {enabled, switchNote (what the switch does), url, test: {tone, text, word, busy} | null, current: {text, tone, live}, runtime: {state: {text, tone},
        * note (why the page cannot start / stop it), start, stop, free (which buttons), busy ("starting" | "stopping" | null)},
+       * vram: {value, note, used, total, share, high} | null (no row),
        * models: [{id, name,
        * missing, active}], modelsEmpty, model: {missing, note, required: [row], optional: [row], optionalNote},
        * saving, error}. row: {role, label, optional, status: {text, tone}, expected, folder, value, options, hint,
@@ -166,6 +186,7 @@
           runNote.textContent = r.note || "";
           runNote.hidden = !r.note;
         });
+        paintVram(d.vram);
         once(weights, { models: d.models, model: d.model, modelsEmpty: d.modelsEmpty }, () => drawWeights(d));
         error.hidden = !d.error;
         error.textContent = d.error || "";

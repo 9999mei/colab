@@ -18,6 +18,7 @@
   const { icon } = UI.genIcons;
   const Paint = UI.genPainter;
   const View = window.ColabGenerateView;
+  const { gpuText, vramData } = window.ColabGenerateGpu;
 
   const TERMINAL = new Set(["completed", "failed", "cancelled"]);
   const ACTIVE = new Set(["pending", "in_progress"]);
@@ -50,8 +51,6 @@
   const routeOf = (t) => `/api/generate/${encodeURIComponent(t.m)}/${encodeURIComponent(t.e)}`;
   const storeKey = (what, key) => `colab.generate.${what}.${key}`;
   const mb = (bytes) => `${(bytes / 2 ** 20).toFixed(1)} MB`;
-  const gib = (v) => (Number.isInteger(v) ? String(v) : v.toFixed(1));
-  const gpuText = (gpu, vram) => `${gpu}${vram != null ? ` ${gib(vram)} GB` : ""}`;
   const paramOf = (v, name) => v.schema.params.find((p) => p.name === name) || null;
 
   function clientId(key) {
@@ -1333,7 +1332,7 @@
       start: R.controls && !R.running, stop: R.controls && R.running, free: L.status === "connected", busy: S.power && S.power.busy,
     };
     sheet.render({
-      enabled: d.enabled, switchNote, url: d.url, test: d.test, current: View.localStatus(L), runtime,
+      enabled: d.enabled, switchNote, url: d.url, test: d.test, current: View.localStatus(L), runtime, vram: vramData(L),
       models: models.map((x) => ({ id: x.entry_id, name: x.name, missing: missingOf(x), active: m && x.entry_id === m.entry_id })),
       modelsEmpty: "管理器没有可在本机运行的图像 / 视频模型。",
       model, saving: d.saving, error: d.error,
@@ -1527,7 +1526,7 @@
     });
     View.mount({
       S, el, pop, deps, ACTIVE, viewer,
-      q: { shownJob, finished, detailOf, recordIgnored, maskAvailability, ignoredOf, deleteWhat, gpuText },
+      q: { shownJob, finished, detailOf, recordIgnored, maskAvailability, ignoredOf, deleteWhat },
       act: { setConn, pickTarget, retryLocal, startLocal, confirmStopLocal, openSettings, loadSchema, startPaint, clearMask, endPaint, syncPaint, onRecAction, cancelRec, confirmDelete, confirmClear },
     });
     wirePage();

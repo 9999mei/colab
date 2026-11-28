@@ -57,7 +57,7 @@ from manager.takeover import EXPIRED_MESSAGE, FORCED_CLOSE_MESSAGE, INSPECTION_T
 from manager.workflow_schema import build_schema, max_upload_bytes
 from scripts.gate.colab_new_outputs import OUT_DIR as CLI_RECORDINGS, split_recording
 from tests.fixtures.fake_instance import FakeInstance
-from tests.fixtures.local_pc import USER_PC_CHOICES, USER_PC_FILES, LocalPc, PcRuntime, connect, restarted
+from tests.fixtures.local_pc import USER_PC_CHOICES, USER_PC_FILES, LocalPc, PcGpu, PcRuntime, connect, restarted
 from tests.fixtures.web_machine import probe_inspection_output
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -372,13 +372,17 @@ def local_views(project_root: Path = PROJECT_ROOT) -> dict[str, LocalComfyView]:
     """The local connection in each state the page shows, as the real LocalComfy decides it from what a PC
     answers: not enabled (the project's runtime set up, not running), still connecting (the runtime just started),
     not reachable (an address on another machine, which the page cannot start or stop), the user's own PC (the
-    Qwen-Image model offered with its optional enhancer and 4K weights missing), a PC lacking a required file, a PC
-    with every file (these three on the project's runtime, running), and the project's runtime stopped."""
+    Qwen-Image model offered with its optional enhancer and 4K weights missing), the same while a generation fills
+    its card, a PC lacking a required file, a PC with every file (these four on the project's runtime, running), the
+    project's runtime stopped, and a ComfyUI on another machine that answers. The PC has an NVIDIA card (PcGpu)."""
     store = _catalog_store(project_root)
     views: dict[str, LocalComfyView] = {}
 
-    def running() -> PcRuntime:
-        return PcRuntime(available=True, port=LOCAL_PORT, pid=LOCAL_PID)
+    def running(gpu: PcGpu | None = None) -> PcRuntime:
+        return PcRuntime(available=True, port=LOCAL_PORT, pid=LOCAL_PID, gpu=gpu or PcGpu())
+
+    def idle() -> PcRuntime:
+        return PcRuntime(available=True, gpu=PcGpu())
 
     with tempfile.TemporaryDirectory() as td:
         base = Path(td)
@@ -387,14 +391,16 @@ def local_views(project_root: Path = PROJECT_ROOT) -> dict[str, LocalComfyView]:
             (base / name).mkdir()
             views[name] = build(base / name, pc, store, project_root, runtime=runtime, **settings).view()
 
-        look("off", LocalPc(USER_PC_FILES), PcRuntime(available=True), enabled=False)
-        look("connecting", LocalPc(USER_PC_FILES), running(), build=restarted, look=False)
-        look("unreachable", LocalPc(USER_PC_FILES, reachable=False), PcRuntime(available=True), weights=USER_PC_CHOICES, url=LAN_COMFY_URL)
+        look("off", LocalPc(USER_PC_FILES), idle(), enabled=False)
+        look("connecting", LocalPc(USER_PC_FILES), running(PcGpu(runtime_mib=310)), build=restarted, look=False)
+        look("unreachable", LocalPc(USER_PC_FILES, reachable=False), idle(), weights=USER_PC_CHOICES, url=LAN_COMFY_URL)
         look("ready", LocalPc(USER_PC_FILES, queue=(1, 2)), running(), weights=USER_PC_CHOICES)
+        look("busy", LocalPc(USER_PC_FILES, queue=(1, 2)), running(PcGpu(runtime_mib=21811)), weights=USER_PC_CHOICES)
         look("missing", LocalPc({**USER_PC_FILES, "vae": []}), running(), weights=USER_PC_CHOICES)
         look("full", LocalPc(_every_file(project_root)), running())
         # on, and the runtime not running: a save that switched it on would have started it (manager/local_comfy.py)
-        look("stopped", LocalPc(USER_PC_FILES, reachable=False), PcRuntime(available=True), build=restarted, weights=USER_PC_CHOICES)
+        look("stopped", LocalPc(USER_PC_FILES, reachable=False), idle(), build=restarted, weights=USER_PC_CHOICES)
+        look("lan", LocalPc(USER_PC_FILES), idle(), weights=USER_PC_CHOICES, url=LAN_COMFY_URL)
     return {("disabled" if name == "off" else name): view for name, view in views.items()}
 
 

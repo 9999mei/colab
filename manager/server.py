@@ -470,6 +470,7 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
     "/app.js": ("app.js", _JS),
     "/api.js": ("api.js", _JS),
     "/generate.js": ("generate.js", _JS),
+    "/generate_gpu.js": ("generate_gpu.js", _JS),
     "/generate_view.js": ("generate_view.js", _JS),
     "/catalog_edit.js": ("catalog_edit.js", _JS),
     "/ui/schema_form.js": ("ui/schema_form.js", _JS),

@@ -95,6 +95,7 @@ class DeviceInfo:
 
     name: str  # the GPU's own name (device_name)
     vram_total: int  # bytes
+    vram_free: int  # bytes ComfyUI counts as free on it (the driver's free memory and what torch holds unused)
 
 
 # ComfyUI names a device as comfy/model_management.py get_torch_device_name writes it: "<device> <GPU name> :
@@ -353,11 +354,14 @@ def queue_counts(upstream: Upstream, *, timeout: float = DEFAULT_TIMEOUT_S) -> t
 
 
 def system_stats(upstream: Upstream, *, timeout: float = DEFAULT_TIMEOUT_S) -> DeviceInfo:
-    """The device ComfyUI computes on (the first it lists): its name and total memory."""
+    """The device ComfyUI computes on (the first it lists): its name, total and free memory."""
     doc = _expect_ok(*_request(upstream, "GET", "/system_stats", timeout=timeout), "GET /system_stats")
     devices = doc.get("devices") if isinstance(doc, dict) else None
     first = devices[0] if isinstance(devices, list) and devices else None
-    total = first.get("vram_total") if isinstance(first, dict) else None
-    if not isinstance(first, dict) or not isinstance(first.get("name"), str) or isinstance(total, bool) or not isinstance(total, (int, float)):
+    figures = [first.get(key) for key in ("vram_total", "vram_free")] if isinstance(first, dict) else []
+    if not isinstance(first, dict) or not isinstance(first.get("name"), str) or not all(
+        isinstance(v, (int, float)) and not isinstance(v, bool) for v in figures
+    ):
         raise ComfyApiError(f"GET /system_stats 没有可用的设备信息：{json.dumps(devices, ensure_ascii=False)[:200]}")
-    return DeviceInfo(name=device_name(first["name"]), vram_total=int(total))
+    total, free = figures
+    return DeviceInfo(name=device_name(first["name"]), vram_total=int(total), vram_free=int(free))

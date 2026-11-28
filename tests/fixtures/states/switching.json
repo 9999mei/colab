@@ -709,8 +709,11 @@
     "reason": null,
     "running": null,
     "pending": null,
-    "gpu": null,
-    "vram_gib": null,
+    "gpu": "NVIDIA GeForce RTX 3090",
+    "vram_gib": 24.0,
+    "vram_used_gib": 1.0,
+    "comfy_vram_gib": null,
+    "vram_source": "nvidia-smi",
     "models": [],
     "runtime": {
       "available": true,

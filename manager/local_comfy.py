@@ -9,10 +9,10 @@ instance. This module owns that connection:
   that is loopback or private (10/8, 172.16/12, 192.168/16): the page may be open to the LAN without a
   password, so the manager never becomes a proxy to other hosts.
 - One immutable snapshot of what the ComfyUI there answers, refreshed by a background thread so that no request
-  waits for it: every 3 s whether it answers (`GET /queue`, with the counts); and when it becomes reachable, when
-  the settings are saved, and every 30 s, its device (`GET /system_stats`) and the definition of every entry
-  class and every loader class of the bundled workflows (`GET /object_info/{class}`), whose combo inputs list
-  the files it has. A snapshot names the address it was taken at: one of another address (the settings
+  waits for it: every 3 s whether it answers (`GET /queue`, with the counts) and its device with its memory
+  (`GET /system_stats`); and when it becomes reachable, when the settings are saved, and every 30 s, the definition
+  of every entry class and every loader class of the bundled workflows (`GET /object_info/{class}`), whose combo
+  inputs list the files it has. A snapshot names the address it was taken at: one of another address (the settings
   changed while the look ran) is never shown for the new one, which is "connecting" until its own look.
 - What it offers: the catalog models of kind image / video with a bundled workflow that marks an entry node.
   Per model one row per marked loader (`LocalWeightView`), and the workflow to run: the bundled one with the
@@ -27,6 +27,10 @@ instance. This module owns that connection:
   switch is the runtime's too: a save that turns it off stops the runtime, and one that turns it on starts it, where
   the page may; the settings are kept whether or not that succeeds. Its memory can be freed without stopping it
   (`POST /free`, any connected ComfyUI).
+- The GPU memory it shows: each look also reads this PC's GPU (manager/gpu_memory.py, nvidia-smi), whether or not the
+  connection is on, so that it is seen freed once the runtime is stopped. With an address of this PC the figures are
+  that reading, and what the runtime's process holds of it; otherwise, or without a reading, what the connected
+  ComfyUI reports of its device; with neither, none.
 
 Everything else of a generation (schema, submit, jobs, streams) is `manager/generate.py`, with this module
 as its target for the machine id "local".
@@ -68,6 +72,7 @@ from manager.contract import (
     LocalRuntimeView,
     LocalWeightView,
 )
+from manager.gpu_memory import GpuMemory
 from manager.local_runtime import RUN_LOG, LocalRuntime, RuntimeProcess
 from manager.page_access import StoredSettingError
 from manager.proxy import TcpUpstream
@@ -77,7 +82,7 @@ from manager.workflow_schema import WorkflowSchemaError, build_schema, missing_w
 LOCAL_ID = "local"  # the {m} of /api/generate/{m}/{e}/...; a machine id is a 16-digit hex token, so none equals it
 DEFAULT_URL = "http://127.0.0.1:8188"
 QUEUE_INTERVAL_S = 3.0  # how often the ComfyUI is asked whether it answers
-DETAIL_INTERVAL_S = 30.0  # how often its device and node definitions are read again
+DETAIL_INTERVAL_S = 30.0  # how often its node definitions are read again
 PROBE_TIMEOUT_S = 5.0
 CONNECTING = "正在连接本机 ComfyUI"
 NOT_ENABLED = "本机 ComfyUI 未启用"
@@ -152,11 +157,12 @@ def _config_from_doc(doc: Mapping[str, Any]) -> LocalConfig:
 
 @dataclass(frozen=True)
 class RuntimeLook:
-    """What a look saw of the project's own runtime."""
+    """What a look saw on this PC: the project's own runtime, and the memory of the GPU (None: no reading)."""
 
     available: bool = False
     process: RuntimeProcess | None = None
     error: str | None = None  # its processes could not be listed
+    gpu: GpuMemory | None = None
 
 
 @dataclass(frozen=True)
@@ -179,6 +185,11 @@ class Snapshot:
 NO_LOOK = Snapshot("disabled")
 
 
+def _on_this_pc(url: str) -> bool:
+    host = TcpUpstream.from_url(url).host
+    return host == "localhost" or local_access.is_loopback(host)
+
+
 def _runtime_view(url: str, seen: Snapshot) -> LocalRuntimeView:
     """Whether the page may start and stop the project's runtime for the address `url`, and why not."""
     look, address = seen.runtime, TcpUpstream.from_url(url)
@@ -188,7 +199,7 @@ def _runtime_view(url: str, seen: Snapshot) -> LocalRuntimeView:
         reason = look.error
     elif not look.available:
         reason = NOT_SET_UP
-    elif not (address.host == "localhost" or local_access.is_loopback(address.host)):
+    elif not _on_this_pc(url):
         reason = NOT_THIS_PC.format(url=url)
     elif process is not None and process.port != address.port:
         reason = OTHER_PORT.format(port=process.port, pid=process.pid, url=url)
@@ -198,6 +209,26 @@ def _runtime_view(url: str, seen: Snapshot) -> LocalRuntimeView:
         available=look.available, controls=reason is None, running=process is not None,
         pid=process.pid if process is not None else None, reason=reason,
     )
+
+
+def _memory_view(url: str, seen: Snapshot) -> dict[str, Any]:
+    """LocalComfyView's GPU fields for the address `url`: this PC's reading when the address is this PC's, with what
+    the runtime's process holds of it; otherwise, or without that reading, the connected ComfyUI's device (total −
+    free); none when neither is known."""
+    card, process = seen.runtime.gpu, seen.runtime.process
+    if card is not None and _on_this_pc(url):
+        held = card.by_pid.get(process.pid) if process is not None else None
+        return {
+            "gpu": card.name, "vram_gib": _gib(card.vram_total), "vram_used_gib": _gib(card.vram_used),
+            "comfy_vram_gib": None if held is None else _gib(held), "vram_source": "nvidia-smi",
+        }
+    device = seen.device
+    if device is None:
+        return {}
+    return {
+        "gpu": device.name, "vram_gib": _gib(device.vram_total), "vram_used_gib": _gib(device.vram_total - device.vram_free),
+        "vram_source": "comfyui",
+    }
 
 
 @dataclass(frozen=True)
@@ -292,7 +323,7 @@ class LocalComfy:
         self._lock = threading.Lock()  # settings: written under it
         self._probe_lock = threading.Lock()  # one look at the ComfyUI at a time
         self._control_lock = threading.Lock()  # one start or stop of the runtime at a time
-        self._detail_at: float | None = None  # when `_detail_config`'s device and node definitions were read
+        self._detail_at: float | None = None  # when `_detail_config`'s node definitions were read
         self._detail_config: LocalConfig | None = None
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -388,8 +419,8 @@ class LocalComfy:
             self._wake.clear()
 
     def probe(self) -> None:
-        """One look: the project's runtime; and, while on, does the address answer, and, when that is due, what device
-        and nodes it has. Replaces the snapshot."""
+        """One look: the project's runtime and this PC's GPU; and, while on, does the address answer, with its device,
+        and, when that is due, what nodes it has. Replaces the snapshot."""
         with self._probe_lock:
             look = self._look_at_runtime()
             config = self._config
@@ -400,6 +431,7 @@ class LocalComfy:
             previous = self._snapshot
             try:
                 running, pending = self._queue(upstream, timeout=PROBE_TIMEOUT_S)
+                device = self._stats(upstream, timeout=PROBE_TIMEOUT_S)  # each look: its memory changes as it runs
                 now = self._clock()
                 detail_due = (
                     previous.status != "connected"
@@ -408,11 +440,10 @@ class LocalComfy:
                     or now - self._detail_at >= DETAIL_INTERVAL_S
                 )
                 if detail_due:
-                    device = self._stats(upstream, timeout=PROBE_TIMEOUT_S)
                     infos = self._read_infos(upstream)
                     self._detail_at, self._detail_config = now, config
                 else:
-                    device, infos = previous.device, previous.infos
+                    infos = previous.infos
             except ComfyApiError as exc:
                 self._snapshot = Snapshot("unreachable", url=config.url, reason=_unreachable(upstream, exc), runtime=look)
                 return
@@ -421,12 +452,13 @@ class LocalComfy:
             )
 
     def _look_at_runtime(self) -> RuntimeLook:
+        gpu = self._runtime.gpu()
         if not self._runtime.available():
-            return RuntimeLook(available=False)
+            return RuntimeLook(available=False, gpu=gpu)
         try:
-            return RuntimeLook(available=True, process=self._runtime.find())
+            return RuntimeLook(available=True, process=self._runtime.find(), gpu=gpu)
         except RuntimeError as exc:
-            return RuntimeLook(available=True, error=f"无法读取本机进程列表：{exc}")
+            return RuntimeLook(available=True, error=f"无法读取本机进程列表：{exc}", gpu=gpu)
 
     # ---------------------------------------------------------------- the project's runtime
 
@@ -614,7 +646,6 @@ class LocalComfy:
     def view(self) -> LocalComfyView:
         """The connection as the state shows it; models only while the connection is on."""
         config, snapshot, runtime = self._now()
-        device = snapshot.device
         models = [self._resolve(b, config, snapshot).view() for b in self._bundles()] if config.enabled else []
         return LocalComfyView(
             enabled=config.enabled,
@@ -623,10 +654,9 @@ class LocalComfy:
             reason=snapshot.reason,
             running=snapshot.running,
             pending=snapshot.pending,
-            gpu=device.name if device else None,
-            vram_gib=_gib(device.vram_total) if device else None,
             models=models,
             runtime=runtime,
+            **_memory_view(config.url, snapshot),
         )
 
     def target(self, entry_id: str) -> LocalTarget:

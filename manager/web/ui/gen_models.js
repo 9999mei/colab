@@ -1,7 +1,7 @@
 /* Colab GPU Manager — 生成 top bar: connection pill and model menu (pure UI; classic script, namespace
  * window.ColabUI.genModels). UI standard: design/ui-v5-b-composer.html (顶部连接胶囊, 模型下拉).
  * The pill holds the 本机 | 云 GPU switch, the connection status (with its reason on hover, 重试 when the local
- * ComfyUI is unreachable, and the power switch of the project's local runtime), and the model button; on the right, 打开 ComfyUI (disabled with its reason when it
+ * ComfyUI is unreachable, the power switch of the project's local runtime, and the GPU's 显存 chip), and the model button; on the right, 打开 ComfyUI (disabled with its reason when it
  * cannot be opened) and 本机设置. Every text and state comes from the caller.
  */
 (() => {
@@ -18,16 +18,32 @@
   /**
    * Draws the top bar into `container` (skipped when nothing changed, so focus and the popover anchor survive polls).
    * data: {conn, status: {text, tone, live, tip, addr, mono (an address, not a name), queue, retry, power: {on (it runs: the
-   *        switch stops it), busy, tip} | null}, model: {name, served, tag: {text, tone}} | null, loading (model tag still
-   *        unknown), comfy: {href} | {reason}}
+   *        switch stops it), busy, tip} | null}, vram: {chip, tip, high} | null (no chip), model: {name, served, tag: {text,
+   *        tone}} | null, loading (model tag still unknown), comfy: {href} | {reason}}
    * cb: {onConn(conn), onModelMenu(anchorEl), onRetry(), onPower(), onSettings()}
    * Returns the model button (the model menu's anchor) or null.
    */
   function renderTop(container, data, cb) {
-    const key = JSON.stringify(data);
-    if (container._key === key) return container.querySelector(".g-model-btn");
-    container._key = key;
+    const { vram, ...drawn } = data; // the 显存 figures change with most polls: painted in place, never a redraw
+    const key = JSON.stringify(drawn);
+    if (container._key !== key) {
+      container._key = key;
+      draw(container, drawn, cb);
+    }
+    paintVram(container.querySelector(".g-vram"), vram);
+    return container.querySelector(".g-model-btn");
+  }
 
+  /** Shows the 显存 chip with `v`, or hides it (null). */
+  function paintVram(chip, v) {
+    chip.hidden = !v;
+    if (!v) return;
+    if (chip.textContent !== v.chip) chip.textContent = v.chip;
+    chip.dataset.tip = v.tip;
+    chip.classList.toggle("is-high", v.high);
+  }
+
+  function draw(container, data, cb) {
     const seg = h("div", { class: "g-seg", role: "tablist", "aria-label": "连接方式" }, CONNS.map(([k, ic, label, tip]) => {
       const b = h("button", { type: "button", class: data.conn === k ? "g-seg-btn is-active" : "g-seg-btn", role: "tab", "aria-selected": String(data.conn === k), "data-tip": tip, "data-tip-pos": "bottom" }, icon(ic), label);
       b.addEventListener("click", () => cb.onConn(k));
@@ -40,7 +56,8 @@
     const power = pw
       ? iconButton({ icon: pw.busy ? spinner() : icon("power"), tip: pw.tip, size: "sm", pos: "bottom", cls: pw.on ? "g-power is-on" : "g-power", disabled: pw.busy, attrs: { "data-power": pw.on ? "on" : "off" }, onClick: () => cb.onPower() })
       : null;
-    const status = h("span", { class: "g-conn-status" }, statusTag, power, st.addr ? h(st.mono ? "code" : "span", { class: "g-addr", text: st.addr }) : null, st.queue ? h("span", { class: "g-queue g-num", text: st.queue }) : null, retry);
+    const vramChip = h("span", { class: "g-vram g-num", tabindex: "0", "data-tip-pos": "bottom", hidden: true });
+    const status = h("span", { class: "g-conn-status" }, statusTag, power, st.addr ? h(st.mono ? "code" : "span", { class: "g-addr", text: st.addr }) : null, st.queue ? h("span", { class: "g-queue g-num", text: st.queue }) : null, vramChip, retry);
 
     let modelBtn = null;
     if (data.model) {
@@ -63,7 +80,6 @@
       h("div", { class: "g-top-c" }, pill),
       h("div", { class: "g-top-r" }, comfy, settings)
     );
-    return modelBtn;
   }
 
   /**

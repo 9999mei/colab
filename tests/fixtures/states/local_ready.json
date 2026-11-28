@@ -703,6 +703,9 @@
     "pending": 2,
     "gpu": "NVIDIA GeForce RTX 3090",
     "vram_gib": 24.0,
+    "vram_used_gib": 11.7,
+    "comfy_vram_gib": 10.7,
+    "vram_source": "nvidia-smi",
     "models": [
       {
         "entry_id": "qwen-image-2.1-uc",

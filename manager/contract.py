@@ -895,6 +895,9 @@ class TodoView(ContractModel):
 # stopped: the project's local runtime is set up for the address and its ComfyUI is not running (closed on purpose,
 # or never started); unreachable: what is at the address does not answer, and it is not that.
 LocalComfyStatus = Literal["disabled", "connecting", "connected", "unreachable", "stopped"]
+# Where LocalComfyView's GPU figures come from: this PC's nvidia-smi (the address is this PC's), or the connected
+# ComfyUI's own report of its device (GET /system_stats).
+VramSource = Literal["nvidia-smi", "comfyui"]
 
 
 class LocalRuntimeView(ContractModel):
@@ -940,8 +943,16 @@ class LocalComfyView(ContractModel):
     reason: str | None = None
     running: int | None = None
     pending: int | None = None
+    # The GPU at the address, every figure in GiB (one decimal) and from `vram_source`: "nvidia-smi" (the address is
+    # this PC's) is the whole card, every process, sampled while the connection is off or stopped too, with
+    # `comfy_vram_gib` what the project's runtime holds of it (None while it does not run, or nvidia-smi gives no figure
+    # for its process); "comfyui" is what the connected ComfyUI reports of its device (total − free). All None when
+    # neither is known.
     gpu: str | None = None
     vram_gib: float | None = None
+    vram_used_gib: float | None = None
+    comfy_vram_gib: float | None = None
+    vram_source: VramSource | None = None
     models: list[LocalModelView] = Field(default_factory=list)
     runtime: LocalRuntimeView
 

@@ -5,7 +5,8 @@ It lives in .pp/comfy-local/ of the project; scripts/local_comfy.py sets it up a
 from here. Its process is told apart from every other by its command line: the runtime's own Python running main.py
 with the runtime's user folder, which is what `scripts/local_comfy.py start` execs whoever started it (the page, the
 desktop launcher, a terminal). Only such a process is signalled, and only after its command line is read again
-(manager/procs.py: `ps`, on Linux and macOS alike).
+(manager/procs.py: `ps`, on Linux and macOS alike). What its process holds of this PC's GPU is read with the card's
+memory (manager/gpu_memory.py: nvidia-smi).
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from manager import procs
+from manager import gpu_memory, procs
 
 RUNTIME_DIR = Path(".pp") / "comfy-local"
 WORK_FOLDERS = ("user", "input", "output", "temp")
@@ -109,6 +110,10 @@ class LocalRuntime:
             if argv is not None:
                 return RuntimeProcess(pid, port_of(argv))
         return None
+
+    def gpu(self) -> gpu_memory.GpuMemory | None:
+        """This PC's GPU memory now, with what each process holds of it (the runtime's among them); None without a reading."""
+        return gpu_memory.read(run_fn=self._run)
 
     @staticmethod
     def port_in_use(port: int) -> bool:

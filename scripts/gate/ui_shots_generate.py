@@ -49,6 +49,9 @@ LOCAL = ("local", LOCAL_ENTRY)  # the local model's route ids (/api/generate/loc
 LOCAL_ONLY_HERE = "本机 ComfyUI 只能在这台电脑上打开"  # 打开 ComfyUI of the local connection, page not on this PC
 # The page's card while the local ComfyUI is not enabled (its view then has no models and no reason).
 LOCAL_OFF = ("本机 ComfyUI 未启用", "在本机设置里启用并填写这台电脑上 ComfyUI 的地址，就能用本机的显卡生成。")
+# The note under 本机设置's switch: where the page may start and stop the runtime at the address, and where not.
+SWITCH_RUNTIME = "关闭后同时关闭本机 ComfyUI，释放显存和内存；打开时自动启动"
+SWITCH_CONNECTION = "这个地址不是本项目的本机运行时，开关只影响连接"
 
 
 def tool(label: str) -> str:
@@ -1189,6 +1192,44 @@ class GenerateChecks:
         if note != state["local_comfy"]["runtime"]["reason"] or acts:
             raise AssertionError(f"[power] the sheet should give the manager's reason and no 启动 / 关闭: {note!r}, {acts}")
 
+    def switch(self, width: int) -> None:
+        """本机设置's switch is the runtime's too: its note says so where the page may start and stop the runtime, and that
+        it only changes the connection elsewhere. Saving it off while local jobs run or wait asks first with the 关闭
+        confirmation that names them, then the save stops the runtime and the toast says so; saving it on starts the
+        runtime (启动中 until it answers)."""
+        settings, note = f'{TOP} [aria-label="本机 ComfyUI 设置"]', f"{SHEET} .g-sw-note"
+        note_is = lambda text: f"!document.querySelector({json.dumps(SHEET)}).hidden && document.querySelector({json.dumps(note)}).textContent === {json.dumps(text)}"  # noqa: E731
+        tag_is = lambda text: f"document.querySelector('{TOP} .g-conn-status .g-tag').textContent === {json.dumps(text)}"  # noqa: E731
+        local = self.open("local_ready", width, conn="local")["local_comfy"]
+        self.click(settings)
+        self.wait(note_is(SWITCH_RUNTIME), "[switch] the note where the page starts and stops the runtime")
+        self.click(f"{SHEET} [role=switch]")
+        self.click(f"{SHEET} .g-sheet-foot .is-primary")
+        dialog = self.wait(f"(() => {{ const c = document.querySelector({json.dumps(CONFIRM)}); return c.hidden ? null : {{ title: c.querySelector('h2').textContent, jobs: c.querySelector('.g-modal-body p').textContent }}; }})()", "[switch] confirmation")
+        if dialog != {"title": "关闭本机 ComfyUI？", "jobs": f"正在执行的 {local['running']} 个、排队的 {local['pending']} 个本机任务会中断，不留结果。"} or self.srv.api.power():
+            raise AssertionError(f"[switch] saving it off should first name the local jobs it ends, and stop nothing yet: {dialog}, {self.srv.api.power()}")
+        self.wait(f"getComputedStyle(document.querySelector('{CONFIRM} .g-modal')).opacity === '1'", "[switch] confirmation shown")
+        self.shot("local-switch-off-confirm", width)
+        self.click(f"{CONFIRM} .g-btn.is-danger")
+        self.wait(f"[...document.querySelectorAll({json.dumps(TOASTS + ' .g-toast span')})].some((t) => t.textContent === '已停用，本机 ComfyUI 已关闭：显存和内存已释放')", "[switch] the toast says it was closed")
+        if self.srv.api.power() != ["stop"]:
+            raise AssertionError(f"[switch] the save should stop the runtime once: {self.srv.api.power()}")
+        self.wait(tag_is("未启用"), "[switch] the pill says 未启用")
+
+        self.open("local_disabled", width, conn="local")
+        self.click(settings)
+        self.wait(note_is(SWITCH_RUNTIME), "[switch] the note while off")
+        self.click(f"{SHEET} [role=switch]")
+        self.click(f"{SHEET} .g-sheet-foot .is-primary")
+        self.toast("已启用，正在启动本机 ComfyUI，连接上后就能生成", "switch")
+        if self.srv.api.power() != ["start"]:
+            raise AssertionError(f"[switch] saving it on should start the runtime once: {self.srv.api.power()}")
+        self.wait(tag_is("启动中"), "[switch] 启动中 while it starts")
+
+        self.open("local_unreachable", width, conn="local")
+        self.click(settings)
+        self.wait(note_is(SWITCH_CONNECTION), "[switch] the note where the page cannot start or stop the ComfyUI at the address")
+
     def settings(self, width: int) -> None:
         """本机设置: optional rows marked, 测试连接, a refused address, a saved one."""
         state = self.open("local_ready", width, conn="local")
@@ -1256,7 +1297,7 @@ def run(cdp: Any, srv: Any, chrome: Any, base: str, shot: Shot, widths: tuple[in
         desktop = widths[0]
         for step in (checks.cloud, checks.rejected, checks.stream, checks.steady, checks.cancel_own, checks.lost, checks.failed, checks.reasons, checks.not_ready,
                      checks.local_states, checks.local_ready, checks.uploads_mask, checks.offered_flip, checks.history, checks.deletes, checks.viewer, checks.records,
-                     checks.settings, checks.power, checks.local_full):
+                     checks.settings, checks.power, checks.switch, checks.local_full):
             step(desktop)
     finally:
         shutil.rmtree(files)

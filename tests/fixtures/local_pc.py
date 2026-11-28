@@ -1,7 +1,7 @@
 """A local ComfyUI as a PC answers it: reachable or not, its device, its queue, and its node definitions with
 the files it lists; and the project's runtime on that PC (`PcRuntime`): set up or not, its process, what was started
-and ended. `connect` wires a real LocalComfy (manager/local_comfy.py) to them, so tests and the fixture builders
-show what the backend decides from such answers.
+and ended. `connect` (settings saved) and `restarted` (settings stored, manager start) wire a real LocalComfy
+(manager/local_comfy.py) to them, so tests and the fixture builders show what the backend decides from such answers.
 """
 
 from __future__ import annotations
@@ -146,6 +146,19 @@ class PcRuntime:
         return EndResult(found=pids, signalled=pids, remaining=())
 
 
+def _local(directory: Path, pc: LocalPc, catalog_store: CatalogStore, project_root: Path, runtime: PcRuntime | None) -> LocalComfy:
+    return LocalComfy(
+        store=JsonStore(directory / "local_comfy.json"),
+        catalog_store=catalog_store,
+        project_root=project_root,
+        runtime=runtime or PcRuntime(pc),
+        queue_fn=pc.queue_counts,
+        stats_fn=pc.system_stats,
+        info_fn=pc.object_info,
+        free_fn=pc.free_memory,
+    )
+
+
 def connect(
     directory: Path,
     pc: LocalPc,
@@ -157,17 +170,29 @@ def connect(
     url: str = DEFAULT_URL,
     runtime: PcRuntime | None = None,
 ) -> LocalComfy:
-    """A LocalComfy that has been saved with these settings and has looked at `pc` once; the project's runtime is
-    `runtime`, or one that is not set up."""
-    local = LocalComfy(
-        store=JsonStore(directory / "local_comfy.json"),
-        catalog_store=catalog_store,
-        project_root=project_root,
-        runtime=runtime or PcRuntime(pc),
-        queue_fn=pc.queue_counts,
-        stats_fn=pc.system_stats,
-        info_fn=pc.object_info,
-        free_fn=pc.free_memory,
-    )
+    """A LocalComfy that has been saved with these settings from the default (off) and has looked at `pc` once; the
+    project's runtime is `runtime`, or one that is not set up. Saving them on starts a runtime the page may start."""
+    local = _local(directory, pc, catalog_store, project_root, runtime)
     local.save(LocalComfyRequest(enabled=enabled, url=url, weights={m: dict(r) for m, r in (weights or {}).items()}))
+    return local
+
+
+def restarted(
+    directory: Path,
+    pc: LocalPc,
+    catalog_store: CatalogStore,
+    project_root: Path,
+    *,
+    weights: Mapping[str, Mapping[str, str]] | None = None,
+    url: str = DEFAULT_URL,
+    runtime: PcRuntime | None = None,
+    look: bool = True,
+) -> LocalComfy:
+    """A LocalComfy as the manager starts with the connection on at `url` in its stored settings (no save: the
+    project's runtime is neither started nor stopped), after one look at `pc` unless `look` is False."""
+    JsonStore(directory / "local_comfy.json").write({"enabled": True, "url": url, "weights": {m: dict(r) for m, r in (weights or {}).items()}})
+    local = _local(directory, pc, catalog_store, project_root, runtime)
+    local.load()
+    if look:
+        local.probe()
     return local

@@ -1214,8 +1214,9 @@
     });
   }
 
-  /** Asks before stopping the local runtime, naming the local jobs it would end. */
-  function confirmStopLocal() {
+  /** Asks before the local runtime is stopped, naming the local jobs it would end; `again` says how to use it again,
+   *  `onOk` stops it. */
+  function confirmEndLocal(again, onOk) {
     const L = S.state.local_comfy;
     const jobs = L.running == null
       ? "读不到本机的任务状态：进行中和排队的本机任务会随它中断。"
@@ -1227,11 +1228,15 @@
       icon: "power",
       body: [
         h("p", { text: jobs }),
-        h("p", { class: "g-note-box" }, icon("info"), h("span", { text: "关闭后它不再占用显存和内存；要再用时点连接胶囊里的电源，或在本机设置里启动。" })),
+        h("p", { class: "g-note-box" }, icon("info"), h("span", { text: `关闭后它不再占用显存和内存；${again}` })),
       ],
       okText: "关闭",
-      onOk: () => stopLocal(),
+      onOk,
     });
+  }
+
+  function confirmStopLocal() {
+    confirmEndLocal("要再用时点连接胶囊里的电源，或在本机设置里启动。", () => stopLocal());
   }
 
   function stopLocal() {
@@ -1321,13 +1326,14 @@
       model = { missing: missingOf(m), note: m.generate.allowed ? null : m.generate.reason, required: rows.filter((r) => !r.optional), optional, optionalNote };
     }
     const R = L.runtime;
+    const switchNote = R.controls ? "关闭后同时关闭本机 ComfyUI，释放显存和内存；打开时自动启动" : "这个地址不是本项目的本机运行时，开关只影响连接";
     const runtime = {
       state: R.running ? { text: `运行中${R.pid != null ? ` · pid ${R.pid}` : ""}`, tone: "ok" } : R.available ? { text: "未运行", tone: "muted" } : { text: "未安装", tone: "muted" },
       note: R.controls ? null : R.reason,
       start: R.controls && !R.running, stop: R.controls && R.running, free: L.status === "connected", busy: S.power && S.power.busy,
     };
     sheet.render({
-      enabled: d.enabled, url: d.url, test: d.test, current: View.localStatus(L), runtime,
+      enabled: d.enabled, switchNote, url: d.url, test: d.test, current: View.localStatus(L), runtime,
       models: models.map((x) => ({ id: x.entry_id, name: x.name, missing: missingOf(x), active: m && x.entry_id === m.entry_id })),
       modelsEmpty: "管理器没有可在本机运行的图像 / 视频模型。",
       model, saving: d.saving, error: d.error,
@@ -1353,11 +1359,43 @@
     renderSettings();
   }
 
-  async function saveSettings() {
+  /** Saves the sheet. Switching the connection off stops the project's runtime with it (manager/local_comfy.py), so
+   *  that asks first while local jobs run or wait on it. */
+  function saveSettings() {
     const d = S.draft;
     if (!d || d.saving) return;
+    const L = S.state.local_comfy;
+    if (L.enabled && !d.enabled && L.runtime.controls && L.runtime.running && L.running + L.pending > 0) {
+      confirmEndLocal("要再用时在本机设置里打开「启用本机 ComfyUI」。", () => putSettings(d));
+      return;
+    }
+    putSettings(d);
+  }
+
+  /** What a save did, read from its answer `r` against the connection `before` it: {started (the runtime started with
+   *  the switch), toast: [text, kind, action]}. Where the save switched the connection and the manager could not stop or
+   *  start the runtime, the answer's reason says why. */
+  function savedOutcome(before, r) {
+    const was = before.runtime;
+    const now = r.runtime;
+    if (before.enabled === r.enabled) return { toast: [r.enabled ? "已保存，正在重新连接本机 ComfyUI" : "已保存：本机 ComfyUI 已停用", "info"] };
+    if (!r.enabled) {
+      if (r.reason) return { toast: [`已停用本机连接；${r.reason}`, "warn"] };
+      if (was.controls && was.running && !now.running) {
+        return { toast: ["已停用，本机 ComfyUI 已关闭：显存和内存已释放", "ok", S.conn === "local" ? { text: "切到云 GPU", onClick: () => setConn("cloud") } : null] };
+      }
+      return { toast: ["已保存：本机 ComfyUI 已停用", "info"] };
+    }
+    if (now.controls && now.running && !was.running) return { started: true, toast: ["已启用，正在启动本机 ComfyUI，连接上后就能生成", "info"] };
+    if (now.controls && !now.running) return { toast: [`已启用本机连接；${r.reason}`, "warn"] };
+    return { toast: ["已保存，正在重新连接本机 ComfyUI", "info"] };
+  }
+
+  async function putSettings(d) {
+    if (S.draft !== d || d.saving) return;
+    const before = S.state.local_comfy;
     const weights = {};
-    for (const m of S.state.local_comfy.models) {
+    for (const m of before.models) {
       weights[m.entry_id] = {};
       for (const w of m.weights) weights[m.entry_id][w.role] = draftSel(m.entry_id, w);
     }
@@ -1365,10 +1403,12 @@
     d.error = null;
     renderSettings();
     try {
-      await apiFetch("PUT", "/api/local-comfy", { enabled: d.enabled, url: d.url.trim(), weights });
+      const r = await apiFetch("PUT", "/api/local-comfy", { enabled: d.enabled, url: d.url.trim(), weights });
       if (S.draft !== d) return;
       closeSettings();
-      toast(d.enabled ? "已保存，正在重新连接本机 ComfyUI" : "已保存：本机 ComfyUI 已停用", "info");
+      const done = savedOutcome(before, r);
+      if (done.started) S.power = { busy: null, started: true }; // 启动中 until it answers, as after 启动
+      toast(...done.toast);
       deps.refresh();
     } catch (err) {
       if (S.draft !== d) return;

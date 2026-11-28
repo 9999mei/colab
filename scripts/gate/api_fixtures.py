@@ -17,7 +17,7 @@ import functools
 import json
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlencode
 
 from comfy_assets.custom_nodes.colab_routers import NODE_CLASS_MAPPINGS
@@ -57,7 +57,7 @@ from manager.takeover import EXPIRED_MESSAGE, FORCED_CLOSE_MESSAGE, INSPECTION_T
 from manager.workflow_schema import build_schema, max_upload_bytes
 from scripts.gate.colab_new_outputs import OUT_DIR as CLI_RECORDINGS, split_recording
 from tests.fixtures.fake_instance import FakeInstance
-from tests.fixtures.local_pc import USER_PC_CHOICES, USER_PC_FILES, LocalPc, PcRuntime, connect
+from tests.fixtures.local_pc import USER_PC_CHOICES, USER_PC_FILES, LocalPc, PcRuntime, connect, restarted
 from tests.fixtures.web_machine import probe_inspection_output
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -383,21 +383,18 @@ def local_views(project_root: Path = PROJECT_ROOT) -> dict[str, LocalComfyView]:
     with tempfile.TemporaryDirectory() as td:
         base = Path(td)
 
-        def look(name: str, pc: LocalPc, runtime: PcRuntime, **settings: Any) -> None:
+        def look(name: str, pc: LocalPc, runtime: PcRuntime, *, build: Callable[..., LocalComfy] = connect, **settings: Any) -> None:
             (base / name).mkdir()
-            views[name] = connect(base / name, pc, store, project_root, runtime=runtime, **settings).view()
+            views[name] = build(base / name, pc, store, project_root, runtime=runtime, **settings).view()
 
         look("off", LocalPc(USER_PC_FILES), PcRuntime(available=True), enabled=False)
-        (base / "connecting").mkdir()
-        JsonStore(base / "connecting" / "local_comfy.json").write({"enabled": True, "url": DEFAULT_URL, "weights": {}})
-        starting = LocalComfy(store=JsonStore(base / "connecting" / "local_comfy.json"), catalog_store=store, project_root=project_root, runtime=running())
-        starting.load()
-        views["connecting"] = starting.view()
+        look("connecting", LocalPc(USER_PC_FILES), running(), build=restarted, look=False)
         look("unreachable", LocalPc(USER_PC_FILES, reachable=False), PcRuntime(available=True), weights=USER_PC_CHOICES, url=LAN_COMFY_URL)
         look("ready", LocalPc(USER_PC_FILES, queue=(1, 2)), running(), weights=USER_PC_CHOICES)
         look("missing", LocalPc({**USER_PC_FILES, "vae": []}), running(), weights=USER_PC_CHOICES)
         look("full", LocalPc(_every_file(project_root)), running())
-        look("stopped", LocalPc(USER_PC_FILES, reachable=False), PcRuntime(available=True), weights=USER_PC_CHOICES)
+        # on, and the runtime not running: a save that switched it on would have started it (manager/local_comfy.py)
+        look("stopped", LocalPc(USER_PC_FILES, reachable=False), PcRuntime(available=True), build=restarted, weights=USER_PC_CHOICES)
     return {("disabled" if name == "off" else name): view for name, view in views.items()}
 
 

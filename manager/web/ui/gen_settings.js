@@ -1,7 +1,7 @@
 /* Colab GPU Manager — 生成 本机 ComfyUI settings sheet (pure UI; classic script, namespace
  * window.ColabUI.genSettings). UI standard: design/ui-v5-b-composer.html (本机设置, right floating sheet).
- * Connection (enable switch, address, 测试连接 with its result line, the project's local runtime with 启动 / 关闭 /
- * 释放显存) and the weight mapping per model: required rows
+ * Connection (enable switch with the caller's note on what it does, address, 测试连接 with its result line, the
+ * project's local runtime with 启动 / 关闭 / 释放显存) and the weight mapping per model: required rows
  * first, optional rows dashed and marked 可选 with what leaving them empty switches off. The address input is built
  * once so typing is never interrupted; the weight list is redrawn from the caller's draft.
  */
@@ -20,6 +20,7 @@
     const close = iconButton({ icon: "x", tip: "关闭", pos: "left", onClick: () => cb.onClose() });
     const enabled = h("input", { type: "checkbox", role: "switch", "aria-label": "启用本机 ComfyUI" });
     enabled.addEventListener("change", () => cb.onEnabled(enabled.checked));
+    const switchNote = h("span", { class: "g-sw-note" });
     const url = h("input", { class: "g-input g-mono", id: "g-st-url", spellcheck: "false", autocomplete: "off" });
     url.addEventListener("input", () => cb.onUrl(url.value));
     const TEST_TIP = "测试连接 · 读取本机 ComfyUI 的 GPU 和显存；不保存";
@@ -60,7 +61,7 @@
           h("section", { class: "g-st-sec" },
             h("div", { class: "g-st-title" }, h("h3", { text: "连接" })),
             h("div", { class: "g-group" },
-              h("div", { class: "g-row" }, h("div", { class: "g-row-main" }, h("b", { text: "启用本机 ComfyUI" }), h("span", { text: "管理器在这台电脑上直接连，不经过网关" })), h("label", { class: "g-switch" }, enabled, h("span", { class: "g-switch-ui" }))),
+              h("div", { class: "g-row" }, h("div", { class: "g-row-main" }, h("b", { text: "启用本机 ComfyUI" }), h("span", { text: "管理器在这台电脑上直接连，不经过网关" }), switchNote), h("label", { class: "g-switch" }, enabled, h("span", { class: "g-switch-ui" }))),
               h("div", { class: "g-row is-col" }, h("label", { class: "g-fld-label", for: "g-st-url", text: "地址" }), h("div", { class: "g-addr-line" }, url, test), testLine),
               h("div", { class: "g-row is-col" },
                 h("div", { class: "g-run-line" }, h("div", { class: "g-row-main" }, h("b", { text: "本机运行时" }), runState), runActs),
@@ -126,7 +127,7 @@
       close: () => hideLayer(layer),
       isOpen: () => !layer.hidden,
       /**
-       * d: {enabled, url, test: {tone, text, word, busy} | null, current: {text, tone, live}, runtime: {state: {text, tone},
+       * d: {enabled, switchNote (what the switch does), url, test: {tone, text, word, busy} | null, current: {text, tone, live}, runtime: {state: {text, tone},
        * note (why the page cannot start / stop it), start, stop, free (which buttons), busy ("starting" | "stopping" | null)},
        * models: [{id, name,
        * missing, active}], modelsEmpty, model: {missing, note, required: [row], optional: [row], optionalNote},
@@ -135,6 +136,7 @@
        */
       render(d) {
         enabled.checked = d.enabled;
+        switchNote.textContent = d.switchNote;
         if (document.activeElement !== url) url.value = d.url;
         url.disabled = !d.enabled;
         const busy = Boolean(d.test && d.test.busy);

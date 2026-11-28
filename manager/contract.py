@@ -935,6 +935,8 @@ class LocalComfyView(ContractModel):
     enabled: bool
     url: str
     status: LocalComfyStatus
+    # why it is not connected; in the answer to a save that switched the connection, what failed when the project's
+    # runtime was started or stopped with it (the settings are saved all the same)
     reason: str | None = None
     running: int | None = None
     pending: int | None = None

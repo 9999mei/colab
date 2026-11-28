@@ -14,7 +14,11 @@ from the real backend code) and from the current state fixture, with the manager
   DELETE /api/catalog/models/{id}              the same with delete
   GET    /api/local-comfy                      the state's local_comfy
   PUT    /api/local-comfy                      400 error_local_url for an address that is not this PC or a
-                                               private one, else the state's local_comfy (nothing is stored)
+                                               private one; a save that switches the connection off while the
+                                               state's runtime can be controlled and runs stops it (the page moves
+                                               to local_disabled), one that switches it on while it can be and
+                                               does not run starts it (local_connecting), and the page gets that
+                                               state's local_comfy; else the state's local_comfy (nothing is stored)
   POST   /api/local-comfy/test                 the same 400, else local_test when the state's connection is
                                                up, else local_test_failed
   POST   /api/local-comfy/start                409 not_offered when the state's runtime cannot be controlled
@@ -92,8 +96,9 @@ _GENERATE = re.compile(r"^/api/generate/(?P<m>[^/]+)/(?P<e>[^/]+)/(?P<what>schem
 _JOB_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _LAN_NETWORKS = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 _IN_FLIGHT = ("pending", "in_progress")
-# The states the manager shows right after the page started / stopped the local runtime.
-_STARTED, _STOPPED = "local_connecting", "local_stopped"
+# The states the manager shows right after the page started / stopped the local runtime, and after a save switched
+# the connection off with it.
+_STARTED, _STOPPED, _SWITCHED_OFF = "local_connecting", "local_stopped", "local_disabled"
 _MODEL = re.compile(r"^/api/catalog/models/(?P<id>[^/]+)$")
 # The one request rule's refusal for a page request without Origin, as the manager's page renders it
 # ("禁止访问：" + manager.local_access.ORIGIN_MISSING); stdlib only here, so the text is repeated.
@@ -268,6 +273,12 @@ class FixtureApi:
         if path == "/api/local-comfy" and method == "PUT":
             if not self._local_url_ok(body.get("url", "")):
                 return self._json(handler, 400, self._generate["error_local_url"])
+            on, runtime = body.get("enabled") is True, local["runtime"]
+            if on != local["enabled"] and runtime["controls"] and runtime["running"] != on:  # the runtime follows the switch
+                with self._lock:
+                    self._power.append("start" if on else "stop")
+                self._select_state(_STARTED if on else _SWITCHED_OFF)
+                return self._json(handler, 200, self._state()["local_comfy"])
             return self._json(handler, 200, local)
         if path == "/api/local-comfy/test" and method == "POST":
             if not self._local_url_ok(body.get("url", "")):

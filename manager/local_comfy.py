@@ -23,8 +23,10 @@ instance. This module owns that connection:
 - The project's own runtime (manager/local_runtime.py): each look also sees whether it is set up and whether its
   process runs, whether or not the connection is on. The page may start and stop it (`runtime.controls`) when it is
   set up and the address is this PC's on the port it runs or would run on, and nothing else answers there. With such
-  an address, no answer is "stopped" while its process does not run and "connecting" while it starts. Its memory can
-  be freed without stopping it (`POST /free`, any connected ComfyUI).
+  an address, no answer is "stopped" while its process does not run and "connecting" while it starts. The connection's
+  switch is the runtime's too: a save that turns it off stops the runtime, and one that turns it on starts it, where
+  the page may; the settings are kept whether or not that succeeds. Its memory can be freed without stopping it
+  (`POST /free`, any connected ComfyUI).
 
 Everything else of a generation (schema, submit, jobs, streams) is `manager/generate.py`, with this module
 as its target for the machine id "local".
@@ -310,10 +312,13 @@ class LocalComfy:
             self._snapshot = replace(NO_LOOK, runtime=look)
 
     def save(self, req: LocalComfyRequest) -> LocalComfyView:
-        """Store the settings and look at the ComfyUI again before answering."""
+        """Store the settings and look at the ComfyUI again before answering. When the save switches the connection
+        off or on, the project's runtime follows it where the page may start and stop it (`_follow_switch`); the
+        settings stay saved when that fails, and the answer's reason says what failed."""
         upstream = parse_url(req.url)
         bundles = {b.entry.id: b for b in self._bundles()}
         with self._lock:
+            was_enabled = self._config.enabled
             files = {m: dict(roles) for m, roles in self._config.weights.items()}
             for model_id, chosen in req.weights.items():
                 bundle = bundles.get(model_id)
@@ -337,8 +342,12 @@ class LocalComfy:
                 raise ApiError(ErrorCode.internal, f"本机设置未能保存：{exc}") from exc
             self._config = config
             self._snapshot = replace(NO_LOOK, runtime=self._snapshot.runtime)
-        self.probe()
-        return self.view()
+        if config.enabled == was_enabled:
+            self.probe()
+            return self.view()
+        failed = self._follow_switch(config.enabled)
+        view = self.view()
+        return view if failed is None else view.model_copy(update={"reason": failed})
 
     def test(self, url: str) -> LocalComfyTestView:
         """Whether a ComfyUI answers at `url`, and on what device; nothing is stored."""
@@ -425,19 +434,12 @@ class LocalComfy:
         """Start the project's runtime on the address's port; the look then follows it from connecting to connected."""
         with self._control_lock:
             self.probe()
-            config, _seen, runtime = self._now()
-            port = TcpUpstream.from_url(config.url).port
+            _config, _seen, runtime = self._now()
             if not runtime.controls:
                 raise ApiError(ErrorCode.not_offered, runtime.reason or NOT_SET_UP)
             if runtime.running:
                 raise ApiError(ErrorCode.not_offered, f"本机 ComfyUI 已在运行（pid {runtime.pid}）")
-            if self._runtime.port_in_use(port):
-                raise ApiError(ErrorCode.not_offered, f"127.0.0.1:{port} 已被另一个程序占用：本机 ComfyUI 不能在这个端口启动")
-            try:
-                self._runtime.spawn(port)
-            except RuntimeError as exc:
-                raise ApiError(ErrorCode.internal, f"本机 ComfyUI 没有启动：{exc}") from exc
-            self.probe()
+            self._spawn()
         return self.view()
 
     def stop_runtime(self) -> LocalComfyView:
@@ -449,15 +451,47 @@ class LocalComfy:
                 raise ApiError(ErrorCode.not_offered, runtime.reason or NOT_SET_UP)
             if not runtime.running:
                 raise ApiError(ErrorCode.not_offered, "本机 ComfyUI 没有在运行")
-            try:
-                ended = self._runtime.end()
-            except RuntimeError as exc:
-                raise ApiError(ErrorCode.internal, f"没能关闭本机 ComfyUI：{exc}") from exc
-            if ended.remaining:
-                pids = "、".join(str(pid) for pid in ended.remaining)
-                raise ApiError(ErrorCode.internal, f"本机 ComfyUI（pid {pids}）在 SIGTERM 与 SIGKILL 之后仍在运行")
-            self.probe()
+            self._end()
         return self.view()
+
+    def _follow_switch(self, enabled: bool) -> str | None:
+        """After a save switched the connection: stop the project's runtime (off) or start it (on) where the page may
+        and it is not so already; anything else is left as it is. What failed, or None."""
+        with self._control_lock:
+            self.probe()
+            _config, _seen, runtime = self._now()
+            if not runtime.controls or runtime.running == enabled:
+                return None
+            try:
+                if enabled:
+                    self._spawn()
+                else:
+                    self._end()
+            except ApiError as exc:
+                return exc.message
+        return None
+
+    def _spawn(self) -> None:
+        """Start the runtime on the address's port and look again (the control lock held; it may and does not run)."""
+        port = TcpUpstream.from_url(self._config.url).port
+        if self._runtime.port_in_use(port):
+            raise ApiError(ErrorCode.not_offered, f"127.0.0.1:{port} 已被另一个程序占用：本机 ComfyUI 不能在这个端口启动")
+        try:
+            self._runtime.spawn(port)
+        except RuntimeError as exc:
+            raise ApiError(ErrorCode.internal, f"本机 ComfyUI 没有启动：{exc}") from exc
+        self.probe()
+
+    def _end(self) -> None:
+        """End the runtime and look again (the control lock held; it may and does run)."""
+        try:
+            ended = self._runtime.end()
+        except RuntimeError as exc:
+            raise ApiError(ErrorCode.internal, f"没能关闭本机 ComfyUI：{exc}") from exc
+        if ended.remaining:
+            pids = "、".join(str(pid) for pid in ended.remaining)
+            raise ApiError(ErrorCode.internal, f"本机 ComfyUI（pid {pids}）在 SIGTERM 与 SIGKILL 之后仍在运行")
+        self.probe()
 
     def free(self) -> None:
         """Ask the ComfyUI at the address to unload its models and free their memory, without stopping it."""

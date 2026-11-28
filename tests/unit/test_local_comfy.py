@@ -1,6 +1,7 @@
 """Unit tests for manager/local_comfy.py: the address rule, the settings file, what a local ComfyUI offers
 (weights, reasons, the workflow to run), the background look at it, and the project's runtime: when the page may
-start and stop it, what the connection says while it starts or is stopped, and freeing its memory."""
+start and stop it, what the connection says while it starts or is stopped, the connection's switch starting and
+stopping it, and freeing its memory."""
 
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ from manager.contract import ApiError, ErrorCode, LocalComfyRequest
 from manager.local_comfy import LocalComfy, LocalConfigError, parse_url
 from manager.store import JsonStore
 from tests.fixtures.catalog import PROJECT_ROOT, REAL_CATALOG_PATH
-from tests.fixtures.local_pc import RTX_3090, USER_PC_CHOICES, USER_PC_FILES, LocalPc, PcRuntime, connect
+from tests.fixtures.local_pc import RTX_3090, USER_PC_CHOICES, USER_PC_FILES, LocalPc, PcRuntime, connect, restarted
 
 QWEN = "qwen-image-2.1-uc"
 URL = "http://127.0.0.1:8188"
@@ -491,7 +492,15 @@ if __name__ == "__main__":
 
 class TestTheProjectsRuntime(unittest.TestCase):
     def _local(self, td: str, pc: LocalPc, runtime: PcRuntime, url: str = URL, *, enabled: bool = True) -> LocalComfy:
+        """Saved with these settings from the default (off): saving them on starts a runtime the page may start."""
         return connect(Path(td), pc, _store(), PROJECT_ROOT, weights=USER_PC_CHOICES, url=url, enabled=enabled, runtime=runtime)
+
+    def _on(self, td: str, pc: LocalPc, runtime: PcRuntime, url: str = URL) -> LocalComfy:
+        """On since the manager started (nothing saved): the runtime is as `runtime` has it."""
+        return restarted(Path(td), pc, _store(), PROJECT_ROOT, weights=USER_PC_CHOICES, url=url, runtime=runtime)
+
+    def _stored_enabled(self, td: str) -> bool:
+        return json.loads((Path(td) / "local_comfy.json").read_text(encoding="utf-8"))["enabled"]
 
     def test_what_the_connection_and_the_runtime_say_in_each_case(self) -> None:
         stopped = local_comfy.STOPPED
@@ -508,7 +517,7 @@ class TestTheProjectsRuntime(unittest.TestCase):
         for answers, (available, port), url, status, controls, reason in cases:
             with self.subTest(status=status, reason=reason), tempfile.TemporaryDirectory() as td:
                 pc = LocalPc(USER_PC_FILES, reachable=answers)
-                local = self._local(td, pc, PcRuntime(pc, available=available, port=port), url)
+                local = self._on(td, pc, PcRuntime(pc, available=available, port=port), url)
                 view = local.view()
                 self.assertEqual((view.status, view.runtime.controls, view.runtime.reason), (status, controls, reason))
                 self.assertEqual((view.runtime.running, view.runtime.pid), (port is not None, 4242 if port is not None else None))
@@ -521,7 +530,7 @@ class TestTheProjectsRuntime(unittest.TestCase):
             self.assertEqual((view.status, view.runtime.controls, view.runtime.running), ("disabled", True, True))
             runtime = PcRuntime(available=True)
             runtime.ps_error = "无法运行 ps 列出进程：[Errno 2] No such file or directory: 'ps'"
-            view = self._local(td, LocalPc(USER_PC_FILES, reachable=False), runtime).view()
+            view = self._on(td, LocalPc(USER_PC_FILES, reachable=False), runtime).view()
             self.assertEqual((view.status, view.runtime.controls), ("unreachable", False))
             self.assertIn("无法读取本机进程列表", view.runtime.reason)
 
@@ -529,7 +538,7 @@ class TestTheProjectsRuntime(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             pc = LocalPc(USER_PC_FILES, reachable=False)
             runtime = PcRuntime(pc, available=True)
-            local = self._local(td, pc, runtime, "http://localhost:8189")
+            local = self._on(td, pc, runtime, "http://localhost:8189")
             runtime.taken.add(8189)  # something else listens there
             with self.assertRaisesRegex(ApiError, "127.0.0.1:8189 已被另一个程序占用") as ctx:
                 local.start_runtime()
@@ -567,6 +576,49 @@ class TestTheProjectsRuntime(unittest.TestCase):
             with self.assertRaises(ApiError) as ctx:
                 other.stop_runtime()
             self.assertEqual((ctx.exception.code, ctx.exception.message), (ErrorCode.not_offered, local_comfy.NOT_THIS_PC.format(url="http://192.168.1.20:8188")))
+
+    def test_switching_the_connection_off_stops_the_runtime_and_on_starts_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pc = LocalPc(USER_PC_FILES, queue=(1, 2))
+            runtime = PcRuntime(pc, available=True, port=8188)
+            local = self._local(td, pc, runtime)  # switched on while it runs: nothing to start
+            off = local.save(LocalComfyRequest(enabled=False, url=URL))
+            self.assertEqual((runtime.ended, off.enabled, off.status, off.reason, off.runtime.running), (1, False, "disabled", None, False))
+            on = local.save(LocalComfyRequest(enabled=True, url=URL))
+            self.assertEqual((runtime.spawned, on.status, on.reason, on.runtime.pid), ([8188], "connecting", local_comfy.STARTING.format(pid=5151), 5151))
+            local.stop_runtime()
+            again = local.save(LocalComfyRequest(enabled=True, url=URL))  # a save that leaves it on starts nothing
+            self.assertEqual((runtime.spawned, runtime.ended, again.status), ([8188], 2, "stopped"))
+
+    def test_a_comfyui_the_page_does_not_control_is_never_started_or_stopped_by_the_switch(self) -> None:
+        for answers, url, port, reason in (
+            (False, "http://192.168.1.20:8188", None, local_comfy.NOT_THIS_PC.format(url="http://192.168.1.20:8188")),
+            (True, URL, None, local_comfy.OTHER_COMFY.format(url=URL)),  # the user's own ComfyUI answers there
+            (True, URL, 8190, local_comfy.OTHER_PORT.format(port=8190, pid=4242, url=URL)),
+        ):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as td:
+                pc = LocalPc(USER_PC_FILES, reachable=answers)
+                runtime = PcRuntime(pc, available=True, port=port)
+                local = self._local(td, pc, runtime, url)  # switched on
+                on = local.view()
+                self.assertEqual((on.enabled, on.runtime.controls, on.runtime.reason), (True, False, reason))
+                off = local.save(LocalComfyRequest(enabled=False, url=url))
+                self.assertEqual((runtime.spawned, runtime.ended, off.enabled, off.reason, off.runtime.running), ([], 0, False, None, port is not None))
+
+    def test_a_start_or_stop_that_fails_keeps_the_switch_and_says_why(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pc = LocalPc(USER_PC_FILES)
+            runtime = PcRuntime(pc, available=True, port=8188)
+            local = self._local(td, pc, runtime)
+            runtime.stuck = True
+            off = local.save(LocalComfyRequest(enabled=False, url=URL))
+            self.assertEqual((off.enabled, off.status, off.runtime.running, self._stored_enabled(td)), (False, "disabled", True, False))
+            self.assertEqual(off.reason, "本机 ComfyUI（pid 4242）在 SIGTERM 与 SIGKILL 之后仍在运行")
+            runtime.process, pc.reachable = None, False  # it ended later
+            runtime.spawn_error = "启动脚本已退出（退出码 1）"
+            on = local.save(LocalComfyRequest(enabled=True, url=URL))
+            self.assertEqual((on.enabled, on.status, on.runtime.running, self._stored_enabled(td)), (True, "stopped", False, True))
+            self.assertEqual(on.reason, "本机 ComfyUI 没有启动：启动脚本已退出（退出码 1）")
 
     def test_its_memory_is_freed_while_it_answers(self) -> None:
         with tempfile.TemporaryDirectory() as td:

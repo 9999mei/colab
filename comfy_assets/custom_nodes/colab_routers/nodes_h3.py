@@ -2,7 +2,7 @@
 
 Its inputs are every user parameter of that workflow, and their definition is the single source of
 the parameter list: name, type, default, range, options, plus what a form needs (Chinese
-`display_name` / `tooltip` / `colab_option_labels`, `advanced`, and `colab_media` {kind, max} on media
+`display_name` / `tooltip` / `colab_option_labels`, `advanced`, and `colab_media` {kind, max, tag} on media
 inputs). ComfyUI returns classic INPUT_TYPES verbatim from /object_info. The node reads the request,
 picks t2v / i2v / flf2v / r2v (+ optional control video), loads the media, and outputs everything the
 graph needs; lazy ComfySwitchNode gates make only the chosen branch run.
@@ -28,6 +28,10 @@ from .h3 import (
 from .media import RouterError, comfy_resolver, split_specs
 
 log = logging.getLogger("colab_routers")
+
+# How the prompt names image n: the MiniMax H3 text encoder labels each image condition "<Picture n>" in request
+# order (comfy/text_encoders/minimax.py at the pinned commit). The form inserts it ("{n}" = the position).
+PICTURE_TAG = "<Picture {n}>"
 
 # (name, type, key in route() output). Index order is the link index used by the API workflow.
 OUTPUTS = [
@@ -73,7 +77,8 @@ def _pick(result, key):
     return result[key]
 
 
-def _media(kind: str, limit: int, label: str, tooltip: str, *, advanced: bool = False):
+def _media(kind: str, limit: int, label: str, tooltip: str, *, advanced: bool = False, tag: str | None = None):
+    media = {"kind": kind, "max": limit, **({"tag": tag} if tag is not None else {})}
     return (
         "STRING",
         {
@@ -82,7 +87,7 @@ def _media(kind: str, limit: int, label: str, tooltip: str, *, advanced: bool = 
             "display_name": label,
             "tooltip": tooltip,
             "advanced": advanced,
-            "colab_media": {"kind": kind, "max": limit},
+            "colab_media": media,
         },
     )
 
@@ -107,7 +112,7 @@ class H3AutoRouter:
                         "multiline": True,
                         "default": "",
                         "display_name": "提示词",
-                        "tooltip": "可以用 <Picture 1> 指代第 1 张图",
+                        "tooltip": f"可以用 {PICTURE_TAG.format(n=1)} 指代第 1 张图",
                         "advanced": False,
                     },
                 ),
@@ -132,6 +137,7 @@ class H3AutoRouter:
                     MAX_IMAGES,
                     "图片",
                     f"图生视频：首帧；首尾帧：首帧 + 尾帧；参考生视频：最多 {MAX_IMAGES} 张参考图",
+                    tag=PICTURE_TAG,
                 ),
                 "ref_videos": _media(
                     "video",

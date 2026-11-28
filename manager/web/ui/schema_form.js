@@ -55,8 +55,10 @@
   /**
    * container: the .g-composer box. init: {schema, pop (ColabUI.genFloat popover)}.
    * cb: {onChange(), onAddFiles(param, File[]), onRemoveMedia(param, key), onMoveMedia(param, key, to), onMaskStart(),
-   *      onMaskClear(), onSubmit(), onSeedMode("keep" | "random"), onBasisClose(), onUsePrev(), onFlashClose(),
-   *      onOpenSettings()}
+   *      onMaskClear(), onMaskBack() (the 遮罩 popover's 「回到图1」), onSubmit(), onSeedMode("keep" | "random"),
+   *      onBasisClose(), onUsePrev(), onFlashClose(), onOpenSettings(), onShowMedia(param, key) (a click or Enter on a
+   *      thumbnail of image 1's tray: show that item on the stage)}
+   * A thumbnail's corner key inserts its tag at the prompt's caret here; the caller only hands the tags to setMedia.
    */
   function create(container, init, cb) {
     const fid = `gf-${++formSeq}`;
@@ -98,7 +100,23 @@
       textInput.style.height = "auto";
       textInput.style.height = `${Math.min(textInput.scrollHeight, parseFloat(getComputedStyle(textInput).maxHeight) || 168)}px`;
     }
+    // where a tag goes: the caret (or selection) once the box has had the focus, else its end
+    let caretKnown = false;
+    /** Inserts `text` at the caret through the box's own editing, so its input event follows and Ctrl+Z undoes it;
+     *  the focus comes back with the caret after the text. */
+    function insertAtCaret(text) {
+      if (!textInput) throw new Error(`no prompt box to insert ${text} into`);
+      const end = textInput.value.length;
+      const from = caretKnown ? textInput.selectionStart : end;
+      const to = caretKnown ? textInput.selectionEnd : end;
+      textInput.focus({ preventScroll: true });
+      textInput.setSelectionRange(from, to);
+      if (!document.execCommand("insertText", false, text)) throw new Error(`this browser cannot insert ${text} into the prompt box`);
+    }
     if (textInput) {
+      textInput.addEventListener("focus", () => {
+        caretKnown = true;
+      });
       textInput.addEventListener("input", () => {
         values.set(L.text.name, textInput.value);
         growText();
@@ -181,6 +199,16 @@
         });
         return b;
       };
+      // the stage shows another image than image 1: the way back to it, next to the reason
+      const back = () => {
+        if (!maskState.back) return null;
+        const b = h("button", { type: "button", class: "g-btn is-sm is-soft" }, icon("chevronLeft"), "回到图1");
+        b.addEventListener("click", () => {
+          pop.close();
+          cb.onMaskBack();
+        });
+        return b;
+      };
       if (m) {
         const edit = iconButton({ icon: "brush", tip: "修改遮罩", size: "sm", disabled: !maskState.available, onClick: () => { pop.close(); cb.onMaskStart(); } });
         const clear = iconButton({ icon: "trash", tip: "清除遮罩", size: "sm", tone: "danger", onClick: () => { pop.close(); cb.onMaskClear(); } });
@@ -196,10 +224,11 @@
               h("div", { class: "g-mask-acts" }, edit, clear)
             )
           ),
+          back(),
           h("p", { class: "g-pop-note", text: "换掉或移除图1 会清除遮罩。" })
         );
       }
-      if (!maskState.available) return h("div", null, head, h("p", { class: "g-pop-text", text: maskState.reason }));
+      if (!maskState.available) return h("div", null, head, h("p", { class: "g-pop-text", text: maskState.reason }), back());
       return h("div", null, head, p.tooltip ? h("p", { class: "g-pop-text", text: p.tooltip }) : null, start("在图1 上绘制"));
     }
 
@@ -211,7 +240,7 @@
       if (p.type === "media") {
         const tray = createTray({ name: p.name, label: p.label, kind: p.media.kind, max: p.media.max }, mediaCb(p.name));
         trays.set(p.name, tray);
-        tray.setItems([]);
+        tray.setItems([], { base: false, shown: null });
         return wrapField(p, h("div", { class: "g-fld is-wide" }, h("span", { class: "g-fld-label", text: p.label }), tray.el, p.tooltip ? h("span", { class: "g-fld-note", text: p.tooltip }) : null));
       }
       if (p.type === "bool") {
@@ -345,12 +374,15 @@
         onAddFiles: (files) => cb.onAddFiles(name, files),
         onRemove: (key) => cb.onRemoveMedia(name, key),
         onMove: (key, to) => cb.onMoveMedia(name, key, to),
+        onInsert: insertAtCaret,
+        // only image 1's tray switches the stage (the stage shows that tray's items)
+        onShow: L.primary && name === L.primary.name ? (key) => cb.onShowMedia(name, key) : null,
       };
     }
     const trayEls = L.trays.map((p) => {
-      const tray = createTray({ name: p.name, label: p.label, kind: p.media.kind, max: p.media.max, hint: `${p.label}（可选）${p.tooltip ? ` · ${p.tooltip}` : ""}`, firstMark: Boolean(L.mask && L.mask.media.base === p.name), paste: p === L.primary }, mediaCb(p.name));
+      const tray = createTray({ name: p.name, label: p.label, kind: p.media.kind, max: p.media.max, hint: `${p.label}（可选）${p.tooltip ? ` · ${p.tooltip}` : ""}`, paste: p === L.primary }, mediaCb(p.name));
       trays.set(p.name, tray);
-      tray.setItems([]);
+      tray.setItems([], { base: false, shown: null });
       return tray.el;
     });
 
@@ -394,14 +426,14 @@
         drawPrev();
         refreshTools();
       },
-      /** items for one media parameter's tray (see ColabUI.genAttach). */
-      setMedia(name, items) {
-        trays.get(name).setItems(items);
+      /** items for one media parameter's tray, and mark {base, shown} (see ColabUI.genAttach). */
+      setMedia(name, items, mark) {
+        trays.get(name).setItems(items, mark);
       },
       openPicker(name) {
         trays.get(name).openPicker();
       },
-      /** state: {available, reason, mask: {thumb, cover, state, error} | null} */
+      /** state: {available, reason, back (the stage shows another image: offer 「回到图1」), mask: {thumb, cover, state, error} | null} */
       setMask(state) {
         maskState = state;
         refreshTools();

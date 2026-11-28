@@ -6,5 +6,6 @@
   "summary": "编辑 · 画面 2368×1760 跟随图1",
   "ignored": [
     "aspect_ratio"
-  ]
+  ],
+  "base": "images"
 }

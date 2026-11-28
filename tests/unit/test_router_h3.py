@@ -302,7 +302,7 @@ class TestH3Router(unittest.TestCase):
         self.assertEqual(
             {n: o["colab_media"] for n, (_, o) in inputs.items() if "colab_media" in o},
             {
-                "images": {"kind": "image", "max": 9},
+                "images": {"kind": "image", "max": 9, "tag": "<Picture {n}>"},
                 "ref_videos": {"kind": "video", "max": 3},
                 "ref_audios": {"kind": "audio", "max": 3},
                 "control_video": {"kind": "video", "max": 1},

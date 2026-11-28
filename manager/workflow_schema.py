@@ -65,7 +65,13 @@ def _media_view(name: str, media: Any) -> ParamMediaView:
             raise WorkflowSchemaError(f"入口参数 {name} 的遮罩 colab_media 必须是 max 1，并用 base 指明所画的图片参数：{media!r}")
     elif base is not None:
         raise WorkflowSchemaError(f"入口参数 {name} 的 colab_media 只有遮罩可以带 base：{media!r}")
-    return ParamMediaView(kind=media["kind"], max=maximum, base=base)
+    tag = media.get("tag")
+    if tag is not None and media["kind"] == "mask":
+        raise WorkflowSchemaError(f"入口参数 {name} 的遮罩 colab_media 不能带 tag：{media!r}")
+    # the page puts the item's position where "{n}" is, so the text must hold exactly one
+    if tag is not None and (not isinstance(tag, str) or tag.count("{n}") != 1):
+        raise WorkflowSchemaError(f"入口参数 {name} 的 colab_media.tag 必须是正好含一个 {{n}} 的文字：{media!r}")
+    return ParamMediaView(kind=media["kind"], max=maximum, base=base, tag=tag)
 
 
 def _requires(name: str, raw: Any, unavailable: Mapping[str, str]) -> list[ParamRequireView]:

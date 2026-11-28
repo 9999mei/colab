@@ -9,10 +9,11 @@ No mode parameter for the kind of job: the images and the reference mode decide 
 
 Some params have no effect in a mode (IGNORED); they are treated as absent, never as an error: a mask without
 images, or beside the reference mode, is dropped (it is not even read, nor counted), and the aspect does not
-matter while a picture follows image 1. `describe` is the one function that decides all this; `route` runs it and
-the manager's preview calls it with the same values. Its size is that of the saved picture: the sampled one, or,
-with 4K on, that size times UPSCALE_FACTOR. Sizes follow the official Qwen-Image 2.1 templates of the pinned
-comfyui-workflow-templates-json 0.1.143 (native 2K, multiples of 32, 25 euler steps).
+matter while a picture follows image 1. `describe` is the one function that decides all this, and whether image 1 is
+the base (CANVAS_MODES); `route` runs it and the manager's preview calls it with the same values. Its size is that
+of the saved picture: the sampled one, or, with 4K on, that size times UPSCALE_FACTOR. Sizes follow the official
+Qwen-Image 2.1 templates of the pinned comfyui-workflow-templates-json 0.1.143 (native 2K, multiples of 32, 25 euler
+steps).
 Pure Python standard library at top level; the pixel work (media.py) runs only inside ComfyUI.
 """
 
@@ -35,6 +36,8 @@ DEFAULT_ASPECT = "16:9"
 REF_MODES = ("edit", "reference")
 DEFAULT_REF_MODE = "edit"
 MODE_LABELS = {"t2i": "文生图", "edit": "编辑", "inpaint": "局部重绘", "reference": "参考生成"}
+# The modes in which image 1 is the canvas: the picture follows it and what is not edited stays (the base image).
+CANVAS_MODES = ("edit", "inpaint")
 # The params of the entry node that have no effect in each mode.
 IGNORED = {
     "t2i": ["ref_mode", "mask"],
@@ -121,7 +124,7 @@ def plan(req: Mapping[str, Any]) -> Plan:
 def _sampled_size(p: Plan, media_sizes: Mapping[str, Sequence[tuple[int, int]]] | None) -> tuple[int | None, int | None]:
     """The size the sampler makes: image 1's edit size while it is edited (None while that is not known), else the
     aspect at native 2K."""
-    if p.mode in ("edit", "inpaint"):
+    if p.mode in CANVAS_MODES:
         sizes = (media_sizes or {}).get("images") or []
         return edit_size(*sizes[0]) if sizes else (None, None)
     return size_for_pixels(*parse_aspect(p.aspect), NATIVE_PIXELS, GRID)
@@ -131,7 +134,7 @@ def _summary(p: Plan, width: int | None, height: int | None) -> str:
     """「局部重绘 · 画面 1664×1248 跟随图1 · 图2–图3 作参考」"""
     size = f"{width}×{height}" if width is not None else "—"
     parts = [MODE_LABELS[p.mode]]
-    if p.mode in ("edit", "inpaint"):
+    if p.mode in CANVAS_MODES:
         parts.append(f"画面 {size} 跟随图1")
         refs = len(p.images) - 1
         if refs:
@@ -152,7 +155,8 @@ def describe(
     `media_sizes` maps a media input to the (width, height) of each of its items. The picture follows
     image 1 in edit and inpaint (width and height are None while its size is not known); in t2i and
     reference it is the aspect at native 2K; with 4K on, that size times UPSCALE_FACTOR. `ignored` names the
-    params that have no effect in the mode.
+    params that have no effect in the mode; `base` names the image param whose first item is the canvas (the base
+    image), None in a mode without one.
     """
     p = plan(req)
     width, height = _sampled_size(p, media_sizes)
@@ -165,6 +169,7 @@ def describe(
         "height": height,
         "summary": _summary(p, width, height),
         "ignored": list(IGNORED[p.mode]),
+        "base": "images" if p.mode in CANVAS_MODES else None,
     }
 
 
@@ -233,7 +238,7 @@ def route(
         "steps": steps,
         "seed": seed,
         "filename_prefix": f"QwenImage/{p.mode}{'_4k' if use_upscale else ''}",
-        "use_canvas": p.mode in ("edit", "inpaint"),
+        "use_canvas": p.mode in CANVAS_MODES,
         "use_mask": use_mask,
         "canvas": canvas,
         "mask": canvas_mask,

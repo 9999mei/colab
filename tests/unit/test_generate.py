@@ -243,7 +243,7 @@ class TestCloudTarget(_Case):
         h3 = _plan_entry("minimax-h3")
         service = self.cloud(_Deploy(_record(hashes={"h3_auto_api.json": H3_SHA}, plan_entry=h3)))
         view = service.preview("m1", "minimax-h3", GeneratePreviewRequest(params={"prompt": "x"}))
-        self.assertEqual(view.model_dump(), {"mode": None, "mode_label": None, "width": None, "height": None, "summary": None, "ignored": []})
+        self.assertEqual(view.model_dump(), {"mode": None, "mode_label": None, "width": None, "height": None, "summary": None, "ignored": [], "base": None})
         schema = service.schema("m1", "minimax-h3")
         self.assertEqual((schema.entry_class, schema.max_upload_bytes), ("H3AutoRouter", 512 * 1024 * 1024))
 
@@ -625,7 +625,8 @@ class TestLocalTarget(_Case):
         edit = service.preview(LOCAL_ID, QWEN, GeneratePreviewRequest(params={"images": ["a.png", "b.png"], "ref_mode": "edit", "mask": ["m.png"], "aspect_ratio": "16:9"}, media_sizes={"images": [(1664, 1248), (1024, 1024)]}))
         self.assertEqual(
             edit.model_dump(),
-            {"mode": "inpaint", "mode_label": "局部重绘", "width": 2368, "height": 1760, "summary": "局部重绘 · 画面 2368×1760 跟随图1 · 图2 作参考", "ignored": ["aspect_ratio"]},
+            {"mode": "inpaint", "mode_label": "局部重绘", "width": 2368, "height": 1760, "summary": "局部重绘 · 画面 2368×1760 跟随图1 · 图2 作参考", "ignored": ["aspect_ratio"],
+             "base": "images"},
         )
         t2i = service.preview(LOCAL_ID, QWEN, GeneratePreviewRequest(params={"images": [], "aspect_ratio": "1:1"}))
         self.assertEqual((t2i.mode, t2i.width, t2i.height, t2i.ignored), ("t2i", 2048, 2048, ["ref_mode", "mask"]))  # missing inputs take the entry node's defaults

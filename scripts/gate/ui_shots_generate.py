@@ -88,6 +88,32 @@ _RESULT_JS = f"""(() => {{
   return null;
 }})()"""
 
+# The end-of-job recorder (shared with the real chain's scenario): from the moment END_CARD_START_JS runs, every state
+# the stage layer passes through, in order — "progress" (a queued or running card), "end" (a card without the picture,
+# as a failed or cancelled job shows), "picture" (the result image or video) or "other" (an empty state). Read it with
+# END_CARD_SEEN_JS; a job that ends on the page goes straight_to_picture.
+END_CARD_START_JS = f"""(() => {{
+  const layer = document.querySelector({json.dumps(LAYER)});
+  const kind = () => {{
+    const prog = layer.querySelector(".g-prog");
+    if (prog) return prog.dataset.status ? "progress" : "end";
+    return layer.querySelector("img.g-res-img, video") ? "picture" : "other";
+  }};
+  const seen = (window.__genLayerSeen = []);
+  const note = () => {{ const k = kind(); if (seen[seen.length - 1] !== k) seen.push(k); }};
+  if (window.__genLayerWatch) window.__genLayerWatch.disconnect();
+  window.__genLayerWatch = new MutationObserver(note);
+  window.__genLayerWatch.observe(layer, {{ childList: true, subtree: true, attributes: true }});
+  note();
+  return true;
+}})()"""
+END_CARD_SEEN_JS = "window.__genLayerSeen"
+
+
+def straight_to_picture(seen: list[str]) -> bool:
+    """From its progress card the layer went to the picture with nothing in between, and stays on it."""
+    return "progress" in seen and seen[seen.index("progress"):] == ["progress", "picture"]
+
 
 def _no(job_id: str) -> str:
     """A record as the page numbers it (generate_view.js idText): # + the last 6 characters of a long id."""
@@ -487,9 +513,13 @@ class GenerateChecks:
         self.wait_result(lambda v: v["stage"] == stages[1] and f"阶段 2/{len(stages)}" in v["meta"], "stage 2 after reload")
         self.shot("gen-stream-resumed", width)
 
+        self.js(END_CARD_START_JS)
         self.release(client, None)
         own = next(j for j in self.fx("jobs_image_completed")["jobs"] if j["id"] == self.fx("submit")["prompt_id"])
         done = self.wait_result(lambda v: v["tag"] == "完成" and v["img"] is not None, "完成 with the image")
+        seen = self.js(END_CARD_SEEN_JS)
+        if not straight_to_picture(seen):
+            raise AssertionError(f"[stream] the job ending on the page should go from its progress card straight to the picture: {seen}")
         if done["img"] != own["media"]["url"] or not done["img"].startswith(f"/api/generate/{IMAGE_INSTANCE[0]}/{IMAGE_INSTANCE[1]}/media?"):
             raise AssertionError(f"[stream] the image should load from the manager media address {own['media']['url']}, got {done['img']}")
         recent = len(_shown_media(self.fx("jobs_image_completed")))
@@ -783,6 +813,10 @@ class GenerateChecks:
         preview = self.fx("preview_mask_ignored")
         self.summary(preview, "reference")
         self.ignored(schema, preview, "reference")
+        # the 底图 mark follows the preview's base: none in a mode that makes a new picture
+        marks = self.js(f"[...document.querySelectorAll('{PARAMS} .g-att-tray[data-media=\"images\"] .g-att')].map((c) => [Boolean(c.querySelector('.g-att-base')), c.classList.contains('is-first')])")
+        if preview["base"] is not None or marks != [[False, False]] * 2:
+            raise AssertionError(f"[reference] no image is the base here (preview base {preview['base']!r}): marks {marks}")
         mask = self.tool_state("遮罩")
         # kept: still clickable (to clear it), with a warning dot and the reason it is unused
         if mask["disabled"] or not mask["dot"] or f"当前模式「{preview['mode_label']}」不使用遮罩；已保留" not in mask["tip"]:
@@ -801,6 +835,13 @@ class GenerateChecks:
         self.set_value(PROMPT, "切换前写好的提示词")
         self.upload(f'{PARAMS} .g-att-tray[data-media="images"] input[type=file]', [_png(self.files / "flip.png", 640, 480, 90)])
         self.wait(f"document.querySelectorAll('{PARAMS} .g-att').length === 1 && !document.querySelector('{PARAMS} .g-att.is-uploading')", "[flip] image uploaded")
+        # one image: no tag to write (the model's own rule) and no base to tell apart, though the preview names one
+        preview = self.fx("preview_edit")
+        self.summary(preview, "flip")
+        one = self.js(f"""(() => {{ const t = document.querySelector('{PARAMS} .g-att-tray[data-media="images"]'); const c = t.querySelector('.g-att');
+          return {{ key: Boolean(c.querySelector('.g-att-ins')), usage: !t.querySelector('.g-att-tip').hidden, base: Boolean(c.querySelector('.g-att-base')), ring: c.classList.contains('is-first') }}; }})()""")
+        if preview["base"] != "images" or one != {"key": False, "usage": False, "base": False, "ring": False}:
+            raise AssertionError(f"[flip] one image should have no insert key, usage line, 底图 or ring: {one}")
         self.js(f"window.__genFlip = document.querySelector({json.dumps(PROMPT)})")
         self.srv.current_name = "local_connecting"
         self.wait(f"document.querySelector({json.dumps(PARAMS)}).hidden", "[flip] composer hidden while not offered")
@@ -842,6 +883,9 @@ class GenerateChecks:
         )
         if shown["prompt"] != detail["params"]["prompt"] or "源自" not in shown["kv"] or shown["thumbs"] != len(detail["params"]["images"]) or not shown["mask"]:
             raise AssertionError(f"[history] the detail should show the record's prompt, 源自, images and mask: {shown}")
+        # the ring on 图1: the record's own preview says its picture was made on it (inpaint), not for a new picture
+        self.wait(f"(() => {{ const t = [...document.querySelectorAll('{SIDE} .g-dt-thumb')]; return t.length === {len(detail['params']['images'])} && t.map((x) => x.classList.contains('is-first')).join() === 'true,{','.join(['false'] * (len(detail['params']['images']) - 1))}'; }})()",
+                  f"[history] the ring on 图1 of {_no(detail['job']['id'])} (preview base {self.fx('preview_inpaint')['base']!r})")
         self.shot("local-history-detail", width)
         # a record lists only the parameters its mode used (the manager's preview for its parameters)
         params = self.fx("schema_image_local")["params"]
@@ -878,6 +922,12 @@ class GenerateChecks:
         gone = self.fx("job_reference")
         self.click(f'{LAYER} .g-hc[data-id="{gone["job"]["id"]}"]')
         self.wait(f"document.querySelector('{SIDE} .g-dt-kv') && document.querySelector('{SIDE} .g-dt-kv').textContent.includes('{_no(GONE_SOURCE)}（已不在历史里）')", "[history] a deleted source")
+        # no ring where the run made a new picture (its preview has no base); the old fixed rule rang 图1 of every record
+        rings = self.wait(f"""(() => {{ const d = document.querySelector('{SIDE} .g-dt'); const t = [...d.querySelectorAll('.g-dt-thumb')];
+          return d.querySelector('.g-dt-head b').textContent === '{_no(gone['job']['id'])}' && t.length === {len(gone['params']['images'])} ? t.map((x) => x.classList.contains('is-first')) : null; }})()""",
+                          f"[history] the images of {_no(gone['job']['id'])}")
+        if any(rings):
+            raise AssertionError(f"[history] a record that made a new picture has no base, so no ring (preview base {self.fx('preview_reference')['base']!r}): {rings}")
 
         done = [j["id"] for j in jobs if j["status"] in ("completed", "failed")][:2]
         for job_id in done:
@@ -1046,7 +1096,7 @@ class GenerateChecks:
 
     def records(self, width: int) -> None:
         """复用参数 / 再来一次 / 以此图继续编辑 / 加入参考图 — what the page shows and what each submit sends — then a
-        finished result and comparing it with image 1."""
+        finished result, with no 对比 view of its own: its action bar's 对比 opens the viewer comparing it with image 1."""
         seed = next(p for p in self.fx("schema_image_local")["params"] if p["seed"])
         media = [p["name"] for p in self.fx("schema_image_local")["params"] if p["type"] == "media"]
         specs = lambda params: {k: [r["spec"] for r in params[k]] for k in media}  # noqa: E731
@@ -1125,12 +1175,22 @@ class GenerateChecks:
         if f"{_no(edited['job']['id'])} · {edited['width']}×{edited['height']} · {edited['job']['mode_label']} · 种子 {edited['seed']}" not in foot:
             raise AssertionError(f"[result] the line under the result should give size, mode and seed: {foot!r}")
         self.shot("local-result", width)
-        self.wait(f"document.querySelector({json.dumps(tab('compare'))}).getAttribute('aria-disabled') === null", "[compare] offered for an edit")
-        self.click(tab("compare"))
-        imgs = self.wait(f"(() => {{ const v = document.querySelector('{LAYER} .g-vs'); return v ? [...v.querySelectorAll('img')].map((i) => i.getAttribute('src')) : null; }})()", "[compare] slider")
-        if imgs != [edited["params"]["images"][0]["url"], edited["job"]["media"]["url"]]:
-            raise AssertionError(f"[compare] the slider should show image 1 and the result: {imgs}")
+        tabs = self.js(f"[...document.querySelectorAll({json.dumps(HEAD + ' .g-vtab')})].map((t) => t.dataset.view)")
+        if tabs != ["image", "result", "history"]:
+            raise AssertionError(f"[compare] the stage should have no 对比 view of its own: {tabs}")
+        self.wait(f"""(() => {{ const v = document.querySelector('{HEAD} [data-act="view"]'); const c = v && v.nextElementSibling;
+          return c && c.dataset.act === "compare" && c.getAttribute("aria-disabled") !== "true" ? true : null; }})()""", "[compare] 对比 right after 放大查看, offered")
+        self.click(f'{HEAD} [data-act="compare"]')
+        got = self.wait(f"""(() => {{ const v = document.querySelector({json.dumps(VIEWER)}); const i = v.querySelector('.g-vw-in:not([hidden]) img');
+          return !v.hidden && i ? {{ input: i.getAttribute("src"), result: v.querySelector('.g-vw-img').getAttribute("src"),
+            on: v.querySelector('button[aria-label="对比"]').getAttribute("aria-pressed"), label: v.querySelectorAll('.g-vw-stage > .g-vs-tag')[0].textContent }} : null; }})()""",
+            "[compare] the viewer opened comparing")
+        if got != {"input": edited["params"]["images"][0]["url"], "result": edited["job"]["media"]["url"], "on": "true", "label": "图1"}:
+            raise AssertionError(f"[compare] 对比 should open the viewer comparing the result with 图1: {got}")
+        self.wait(f"getComputedStyle(document.querySelector('{VIEWER} .g-vw')).opacity === '1'", "[compare] the viewer faded in")
         self.shot("local-compare", width)
+        self.view_key("Escape")
+        self.wait(f"document.querySelector({json.dumps(VIEWER)}).hidden", "[compare] Esc closes the viewer")
 
     def power(self, width: int) -> None:
         """本机 ComfyUI on and off. The pill's power switch stops it after a confirmation that counts the local jobs it
@@ -1299,8 +1359,10 @@ def run(cdp: Any, srv: Any, chrome: Any, base: str, shot: Shot, widths: tuple[in
                      checks.local_states, checks.local_ready, checks.uploads_mask, checks.offered_flip, checks.history, checks.deletes, checks.viewer, checks.records,
                      checks.settings, checks.power, checks.switch, checks.local_full):
             step(desktop)
-        from scripts.gate import ui_shots_vram  # it builds on this module's checks
+        from scripts.gate import ui_shots_compare, ui_shots_tags, ui_shots_vram  # they build on this module's checks
 
         ui_shots_vram.run(checks, desktop)
+        ui_shots_tags.run(checks, desktop)
+        ui_shots_compare.run(checks, desktop)
     finally:
         shutil.rmtree(files)

@@ -137,6 +137,7 @@
     return c.toDataURL("image/png");
   }
 
+  const BADGE_TONES = new Set(["accent", "neutral"]);
   const defaultBrush = (w, ht) => Math.max(8, Math.round((Math.max(w, ht) * 0.05) / 4) * 4);
   const maxBrush = (w, ht) => Math.round(Math.max(w, ht) * 0.25);
 
@@ -148,7 +149,8 @@
 
   /**
    * host: the .g-stage-paint box (its padding is the margin around the image).
-   * opt: {source (loaded image), w, h, base (stored mask image or null), ops, size, enabled, badge, onChange()}
+   * opt: {source (loaded image), w, h, base (stored mask image or null), ops, size, enabled, badge: {text, tone} | null,
+   *       onChange()}. badge tone: "accent" (image 1) | "neutral" (any other image); setBadge(b) changes it in place.
    */
   function createPainter(host, opt) {
     const W = opt.w;
@@ -160,7 +162,8 @@
     mask.className = "g-mp-mask";
     const mctx = mask.getContext("2d");
     const ring = h("div", { class: "g-mp-ring", hidden: true });
-    const wrap = h("div", { class: "g-mp-wrap" }, baseCanvas, mask, ring, opt.badge ? h("span", { class: "g-img-badge", text: opt.badge }) : null);
+    const badge = h("span", { class: "g-img-badge" });
+    const wrap = h("div", { class: "g-mp-wrap" }, baseCanvas, mask, ring, badge);
     host.replaceChildren(wrap);
     const start = opt.base ? layerFromMask(opt.base, W, H, tint) : null;
     let ops = (opt.ops || []).slice();
@@ -170,6 +173,15 @@
     let stroke = null;
     let scale = 1;
     const changed = () => opt.onChange && opt.onChange();
+
+    function setBadge(b) {
+      badge.hidden = !b;
+      if (!b) return;
+      if (!BADGE_TONES.has(b.tone)) throw new Error(`painter badge tone ${b.tone}: expected ${[...BADGE_TONES].join(" | ")}`);
+      badge.textContent = b.text;
+      badge.classList.toggle("is-neutral", b.tone === "neutral");
+    }
+    setBadge(opt.badge || null);
 
     function ringSize() {
       const d = Math.max(4, size * scale);
@@ -277,6 +289,7 @@
         wrap.classList.toggle("is-painting", v);
         if (!v) ring.hidden = true;
       },
+      setBadge,
       setMaskVisible(v) {
         wrap.classList.toggle("is-hide-mask", !v);
       },

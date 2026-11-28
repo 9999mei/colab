@@ -1,10 +1,13 @@
 /* Colab GPU Manager — 生成 result viewer (pure UI; classic script, namespace window.ColabUI.genViewer).
  * UI standard: design/ui-v5-b-composer.html (icon buttons, styled tooltips, floating layers) — the viewer is the
- * full-window look at a record's output the user asked for ("生成的结果需要支持放大").
+ * full-window look at a record's output the user asked for ("生成的结果需要支持放大"); compare per
+ * design/ui-v7-c-chip-key.html.
  * An image opens fitted to the window: the wheel (or a trackpad pinch) and a two-finger pinch zoom around the pointer,
  * a drag pans, and 适合 / 1:1 (one image pixel per screen pixel) / 放大 / 缩小 buttons and the keys + − 0 1 do the
- * same; the zoom and the image's real size are shown. ← / → (and the side arrows) step through the records the caller
- * gave; Esc closes. A video opens at full size with its own controls. Download and new tab are there too.
+ * same; the zoom and the image's real size are shown. What moves is one frame holding the image, so compare
+ * (ColabUI.genCompare: an input image under the result, a divider) moves with it. ← / → (and the side arrows) step
+ * through the records the caller gave; Esc closes. A video opens at full size with its own controls. Download and new
+ * tab are there too.
  */
 (() => {
   "use strict";
@@ -12,19 +15,25 @@
   const { h } = window.ColabDom;
   const { icon, iconButton, spinner } = window.ColabUI.genIcons;
   const { showLayer, hideLayer } = window.ColabUI.genNotify;
+  const { createCompare } = window.ColabUI.genCompare;
 
   const STEP = 1.25; // one zoom step: a button, a key, or one wheel notch (deltaY 100)
   const MAX = 8; // at most 8 screen pixels per image pixel
   const PAD = 24; // room kept around a fitted image
 
   /**
-   * layer: an empty .g-layer box. Returns {open({items, index}), close(), isOpen()}.
-   * item: {id, url, kind ("image" | "video"), title (e.g. "#a7c2b1 · 文生图 · 18:10")}.
+   * layer: an empty .g-layer box. Returns {open({items, index, compare, onShow}), refresh(states), close(), isOpen()}.
+   * item: {id, url, kind ("image" | "video"), title (e.g. "#a7c2b1 · 文生图 · 18:10"), and for compare: inputs (null
+   * while being read, or [{label, url, name}]), inputsError, why (compare is off for this record, and why)}.
+   * open: compare (start with compare on), onShow(id) (called with each record shown, on open and on each step).
+   * The viewer keeps its own copy of the list; refresh({[id]: {inputs, inputsError, why}}) updates those records in
+   * place (unknown ids are ignored): the list and the position are kept.
    */
   function createViewer(layer) {
     let items = [];
     let index = 0;
     let opener = null;
+    let onShow = null;
     // the image's natural size, the zoom (screen px per image px), its offset in the stage, and the fitted zoom
     const v = { w: 0, h: 0, s: 1, x: 0, y: 0, fit: 1, ready: false };
     const pointers = new Map();
@@ -41,17 +50,25 @@
     const close = iconButton({ icon: "x", tip: "关闭 · Esc", pos: "bottom", onClick: () => api.close() });
     const sep = () => h("span", { class: "g-tsep", "aria-hidden": "true" });
     const zoomTools = h("span", { class: "g-vw-tools", role: "toolbar", "aria-label": "缩放" }, zoomOut, zoomText, zoomIn, sep(), fitBtn, realBtn);
-    const stage = h("div", { class: "g-vw-stage" });
+    const frame = h("div", { class: "g-vw-frame", hidden: true }); // moved and scaled: the image (and compare's input)
+    let img = null;
+    let extra = null; // the video, or the loading line, next to the frame
+    const stage = h("div", { class: "g-vw-stage" }, frame);
     const prev = iconButton({ icon: "chevronLeft", tip: "上一条 · ←", pos: "right", cls: "g-vw-nav is-prev", onClick: () => step(-1) });
     const next = iconButton({ icon: "chevronRight", tip: "下一条 · →", pos: "left", cls: "g-vw-nav is-next", onClick: () => step(1) });
     const size = h("span", { class: "g-num" });
-    const keys = h("span", { class: "g-vw-keys" }, "滚轮 / 双指缩放 · 拖动平移 · ", h("kbd", { text: "0" }), " 适合 ", h("kbd", { text: "1" }), " 1:1 ", h("kbd", { text: "←" }), h("kbd", { text: "→" }), " 切换 ", h("kbd", { text: "Esc" }), " 关闭");
+    const keys = h("span", { class: "g-vw-keys" });
+    const kbd = (t) => h("kbd", { text: t });
+    const viewKeys = ["滚轮 / 双指缩放 · 拖动平移 · ", kbd("0"), " 适合 ", kbd("1"), " 1:1 ", kbd("C"), " 对比 ", kbd("←"), kbd("→"), " 切换 ", kbd("Esc"), " 关闭"];
+    const compareTools = h("span", { class: "g-vw-tools", role: "toolbar", "aria-label": "对比" });
     const box = h("div", { class: "g-vw", role: "dialog", "aria-modal": "true", "aria-label": "查看结果", tabindex: "-1" },
-      h("div", { class: "g-vw-top" }, h("div", { class: "g-vw-head" }, title, count), zoomTools, h("span", { class: "g-vw-tools" }, links, sep(), close)),
+      h("div", { class: "g-vw-top" }, h("div", { class: "g-vw-head" }, title, count), zoomTools, compareTools, h("span", { class: "g-vw-tools" }, links, sep(), close)),
       h("div", { class: "g-vw-body" }, stage, prev, next),
       h("div", { class: "g-vw-foot" }, size, keys)
     );
     layer.replaceChildren(box);
+    const cmp = createCompare({ stage, frame, box, onChange: () => redraw() });
+    compareTools.append(cmp.toggle);
 
     const stageSize = () => [stage.clientWidth, stage.clientHeight];
 
@@ -65,15 +82,27 @@
     }
 
     function apply() {
-      const img = stage.querySelector(".g-vw-img");
-      if (!img || !v.ready) return;
+      if (!v.ready) return;
       clamp();
-      img.style.transform = `translate(${v.x}px, ${v.y}px) scale(${v.s})`;
+      frame.style.transform = `translate(${v.x}px, ${v.y}px) scale(${v.s})`;
       zoomText.textContent = `${Math.round(v.s * 100)}%`;
       const atFit = Math.abs(v.s - v.fit) < 1e-3;
       fitBtn.setAttribute("aria-pressed", String(atFit));
       realBtn.setAttribute("aria-pressed", String(Math.abs(v.s - 1) < 1e-3));
-      stage.classList.toggle("is-movable", v.w * v.s > stage.clientWidth + 0.5 || v.h * v.s > stage.clientHeight + 0.5);
+      const [W, H] = stageSize();
+      stage.classList.toggle("is-movable", v.w * v.s > W + 0.5 || v.h * v.s > H + 0.5);
+      cmp.layout({ x: v.x, y: v.y, s: v.s, w: v.w, h: v.h, W, H });
+    }
+
+    /** The foot: the size line and the key line, compare's while it compares. */
+    function drawFoot() {
+      size.textContent = v.ready ? cmp.size(v.w, v.h) || `原图 ${v.w}×${v.h}` : "";
+      keys.replaceChildren(...(cmp.keys() || viewKeys));
+    }
+    /** Compare changed (turned on or off, another input, the divider moved): lay out and say it in the foot. */
+    function redraw() {
+      apply();
+      drawFoot();
     }
 
     const minScale = () => Math.min(v.fit, 1) / 2;
@@ -105,6 +134,9 @@
       v.ready = false;
       pointers.clear();
       gesture = null;
+      if (extra) extra.remove(); // a video stops playing
+      extra = null;
+      frame.hidden = true;
       title.textContent = it.title;
       count.textContent = items.length > 1 ? `${index + 1} / ${items.length}` : "";
       prev.hidden = index <= 0;
@@ -119,29 +151,38 @@
         else b.setAttribute("aria-disabled", "true");
       }
       zoomText.textContent = image ? "" : "—";
-      size.textContent = "";
       stage.classList.remove("is-movable");
+      cmp.setItem(it, true); // its onChange redraws the foot
+      onShow(it.id);
       if (!image) {
-        stage.replaceChildren(h("video", { class: "g-vw-video", src: it.url, controls: true, preload: "metadata", playsinline: true }));
+        extra = h("video", { class: "g-vw-video", src: it.url, controls: true, preload: "metadata", playsinline: true });
+        stage.append(extra);
         return;
       }
       const loading = h("span", { class: "g-vw-wait" }, spinner(), "正在载入原图…");
-      const img = h("img", { class: "g-vw-img", alt: it.title, draggable: "false" });
-      img.addEventListener("load", () => {
+      const pic = h("img", { class: "g-vw-img", alt: it.title, draggable: "false" });
+      pic.addEventListener("load", () => {
         if (items[index] !== it) return;
         loading.remove();
-        v.w = img.naturalWidth;
-        v.h = img.naturalHeight;
+        v.w = pic.naturalWidth;
+        v.h = pic.naturalHeight;
+        frame.style.width = `${v.w}px`;
+        frame.style.height = `${v.h}px`;
+        frame.hidden = false;
         v.ready = true;
-        size.textContent = `原图 ${v.w}×${v.h}`;
         fit();
+        cmp.setSized();
       });
-      img.addEventListener("error", () => {
+      pic.addEventListener("error", () => {
         if (items[index] !== it) return;
         loading.replaceChildren(icon("alert"), "读取原图失败：记录或它的输出文件可能已删除");
       });
-      img.src = it.url;
-      stage.replaceChildren(img, loading);
+      pic.src = it.url;
+      if (img) img.replaceWith(pic);
+      else frame.append(pic);
+      img = pic;
+      extra = loading;
+      stage.append(loading);
     }
 
     function step(d) {
@@ -163,9 +204,16 @@
     }, { passive: false });
 
     stage.addEventListener("pointerdown", (e) => {
-      if (!v.ready) return;
+      if (!v.ready || e.target.closest("[data-no-pan]")) return;
       stage.setPointerCapture(e.pointerId);
-      pointers.set(e.pointerId, local(e));
+      const [px, py] = local(e);
+      if (!pointers.size && cmp.grab(px, py)) {
+        pointers.set(e.pointerId, [px, py]);
+        gesture = { kind: "cut" };
+        stage.classList.add("is-cutting");
+        return;
+      }
+      pointers.set(e.pointerId, [px, py]);
       const pts = [...pointers.values()];
       if (pts.length === 1) gesture = { kind: "pan", x: pts[0][0], y: pts[0][1], vx: v.x, vy: v.y };
       else if (pts.length === 2) {
@@ -175,10 +223,16 @@
       stage.classList.toggle("is-panning", gesture && gesture.kind === "pan");
     });
     stage.addEventListener("pointermove", (e) => {
-      if (!pointers.has(e.pointerId) || !gesture) return;
-      pointers.set(e.pointerId, local(e));
+      const [px, py] = local(e);
+      if (!gesture) {
+        stage.classList.toggle("is-near-cut", cmp.near(px, py));
+        return;
+      }
+      if (!pointers.has(e.pointerId)) return;
+      pointers.set(e.pointerId, [px, py]);
       const pts = [...pointers.values()];
-      if (gesture.kind === "pan") {
+      if (gesture.kind === "cut") cmp.drag(px);
+      else if (gesture.kind === "pan") {
         v.x = gesture.vx + pts[0][0] - gesture.x;
         v.y = gesture.vy + pts[0][1] - gesture.y;
         apply();
@@ -194,13 +248,18 @@
     const lift = (e) => {
       pointers.delete(e.pointerId);
       gesture = null;
-      stage.classList.remove("is-panning");
+      stage.classList.remove("is-panning", "is-cutting");
     };
     stage.addEventListener("pointerup", lift);
     stage.addEventListener("pointercancel", lift);
 
     box.addEventListener("keydown", (e) => {
       const k = e.key;
+      if (cmp.key(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (k === "Escape") api.close();
       else if (k === "ArrowLeft" || k === "ArrowRight") step(k === "ArrowLeft" ? -1 : 1);
       else if (k === "+" || k === "=") zoomBy(STEP);
@@ -225,17 +284,28 @@
 
     const api = {
       open(d) {
-        items = d.items;
+        items = d.items.map((it) => ({ ...it }));
         index = d.index;
+        onShow = d.onShow;
         opener = document.activeElement;
+        cmp.setWant(Boolean(d.compare));
         showLayer(layer);
         show();
         box.focus({ preventScroll: true });
       },
+      refresh(states) {
+        for (const it of items) {
+          const st = states[it.id];
+          if (st) Object.assign(it, { inputs: st.inputs, inputsError: st.inputsError, why: st.why });
+        }
+        if (!layer.hidden) cmp.setItem(items[index], false);
+      },
       close() {
         if (layer.hidden) return;
         hideLayer(layer);
-        stage.replaceChildren(); // a video stops playing
+        cmp.close();
+        if (extra) extra.remove(); // a video stops playing
+        extra = null;
         v.ready = false;
         if (opener && opener.isConnected) opener.focus({ preventScroll: true });
       },

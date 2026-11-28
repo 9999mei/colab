@@ -1016,6 +1016,9 @@ class ParamMediaView(ContractModel):
     kind: MediaKind
     max: int
     base: str | None = None  # kind "mask": the image media param whose first item it is drawn on
+    # how the prompt names item n (1-based) of this param: the text with "{n}" replaced by n, e.g. "<image{n}>" ->
+    # "<image2>"; null = not declared (the form offers no insert key for it)
+    tag: str | None = None
 
 
 class ParamRequireView(ContractModel):
@@ -1146,3 +1149,6 @@ class GeneratePreviewView(ContractModel):
     height: int | None
     summary: str | None
     ignored: list[str] = Field(default_factory=list)  # params of the entry node that have no effect in this mode
+    # the image media param whose first item is the canvas the picture is made on in this mode (edit, inpaint: the
+    # base image); null when no item is (t2i, reference, an entry node without modes)
+    base: str | None = None

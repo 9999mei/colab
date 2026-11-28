@@ -14,8 +14,8 @@ from .nodes_qwen_image import QwenImageRouter
 from .qwen_image import describe as describe_qwen_image
 
 NODE_CLASS_MAPPINGS = {"H3AutoRouter": H3AutoRouter, "QwenImageRouter": QwenImageRouter}
-# What the manager shows of a request before it is submitted (mode and picture size), per entry class that
-# has modes: describe(values, media_sizes) -> {"mode", "mode_label", "width", "height", "summary"}.
+# What the manager shows of a request before it is submitted (mode, picture size, the base image), per entry class
+# that has modes: describe(values, media_sizes) -> {"mode", "mode_label", "width", "height", "summary", "ignored", "base"}.
 DESCRIBERS = {"QwenImageRouter": describe_qwen_image}
 NODE_DISPLAY_NAME_MAPPINGS = {
     "H3AutoRouter": "H3 自动路由（视频入口）",

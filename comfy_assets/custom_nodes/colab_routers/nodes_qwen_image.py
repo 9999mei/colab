@@ -17,6 +17,10 @@ from .qwen_image import ASPECT_NAMES, DEFAULT_ASPECT, DEFAULT_REF_MODE, MAX_IMAG
 
 log = logging.getLogger("colab_routers")
 
+# How the prompt names reference image n: Qwen-Image 2.1's text encoder labels its inputs <image1>, <image2>, … in
+# order (comfy/text_encoders/qwen_image21.py at the pinned commit). The form inserts it ("{n}" = the position).
+IMAGE_TAG = "<image{n}>"
+
 # (name, type, key in route() output). Index order is the link index used by the API workflow.
 OUTPUTS = [
     ("use_edit", "BOOLEAN", "use_edit"),
@@ -66,7 +70,7 @@ class QwenImageRouter:
                         "multiline": True,
                         "default": "",
                         "display_name": "提示词",
-                        "tooltip": "参考图编辑时可以用 <image1> … <image10> 指代第几张图",
+                        "tooltip": f"参考图编辑时可以用 {IMAGE_TAG.format(n=1)} … {IMAGE_TAG.format(n=MAX_IMAGES)} 指代第几张图",
                         "advanced": False,
                     },
                 ),
@@ -78,7 +82,7 @@ class QwenImageRouter:
                         "display_name": "参考图",
                         "tooltip": f"不放图 = 文生图；放图后按「参考方式」使用，第 1 张是要编辑的图，最多 {MAX_IMAGES} 张",
                         "advanced": False,
-                        "colab_media": {"kind": "image", "max": MAX_IMAGES},
+                        "colab_media": {"kind": "image", "max": MAX_IMAGES, "tag": IMAGE_TAG},
                     },
                 ),
                 "ref_mode": (

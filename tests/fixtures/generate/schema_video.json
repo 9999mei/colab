@@ -73,7 +73,8 @@
       "media": {
         "kind": "image",
         "max": 9,
-        "base": null
+        "base": null,
+        "tag": "<Picture {n}>"
       },
       "requires": [],
       "seed": false,
@@ -94,7 +95,8 @@
       "media": {
         "kind": "video",
         "max": 3,
-        "base": null
+        "base": null,
+        "tag": null
       },
       "requires": [],
       "seed": false,
@@ -115,7 +117,8 @@
       "media": {
         "kind": "audio",
         "max": 3,
-        "base": null
+        "base": null,
+        "tag": null
       },
       "requires": [],
       "seed": false,
@@ -136,7 +139,8 @@
       "media": {
         "kind": "video",
         "max": 1,
-        "base": null
+        "base": null,
+        "tag": null
       },
       "requires": [],
       "seed": false,

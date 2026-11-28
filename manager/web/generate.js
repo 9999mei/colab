@@ -149,6 +149,7 @@
       key: t.key, t, base: routeOf(t), offered: t.offered, counts: countsOf(t), weights: weightsKey(t),
       schema: null, schemaError: null, roles: null, form: null, pushed: {},
       media: new Map(), mask: null, flash: null, basis: null, prevPrompt: null, errors: [], submitting: false,
+      imageKey: null, // the item of image 1's tray the stage's image view shows (null: item 1)
       preview: { seq: 0, timer: 0, data: null, error: null },
       jobs: [], jobsLoaded: false, jobsError: null, jobsInFlight: false, jobsAgain: false, jobsReq: 0, details: new Map(), deleteReport: null,
       own: null, progress: new Map(), ws: null, jobId: null,
@@ -261,6 +262,8 @@
       onMoveMedia: (param, key, to) => moveMedia(v, param, key, to),
       onMaskStart: () => startPaint(),
       onMaskClear: () => clearMask(v),
+      onMaskBack: () => View.showImage(v, null),
+      onShowMedia: (param, key) => View.showImage(v, key),
       onSubmit: () => submit(v),
       onSeedMode: (mode) => setSeedMode(v, mode),
       onBasisClose: () => {
@@ -320,6 +323,9 @@
       const mode = v.preview.data.mode_label ? `「${v.preview.data.mode_label}」` : "";
       return { ok: false, why: `当前模式${mode}不使用${v.roles.mask.label}${v.mask ? "；已保留，换回能用它的模式后生效" : ""}` };
     }
+    // the mask is drawn on image 1: while the stage shows another image, the way back is offered with the reason
+    const on = S.view === "image" ? stageImage(v) : null;
+    if (on && on.index > 0) return { ok: false, why: `${v.roles.mask.label}只能画在图1 上，舞台现在显示的是图${on.index + 1}`, back: true };
     if (i1.state === "uploading") return { ok: false, why: "等图1 上传完成" };
     if (i1.state === "failed") return { ok: false, why: "图1 上传失败，移除后重新添加" };
     if (!i1.img) return { ok: false, why: "正在读取图1" };
@@ -353,8 +359,26 @@
     return { kind: "reuse", no: View.idText(b.id), seed: v.roles.seed ? b.seed : null, seedMode: v.roles.seed ? seedModeOf(v) : null, lost };
   }
 
-  function trayItems(items) {
-    return items.map((it) => ({ key: it.key, fileName: it.fileName, thumb: it.kind === "image" ? it.url : null, state: it.state, pct: it.pct, error: it.error, w: it.w, h: it.h, stored: it.stored, note: it.note }));
+  /** A tray's items for the composer. With 2+ items (uploading and failed ones count) and a tag format the schema
+   *  declares for the param, each item carries the text that names it in the prompt. */
+  function trayItems(p, items) {
+    const tagged = Boolean(p.media.tag) && items.length >= 2;
+    return items.map((it, i) => ({ key: it.key, fileName: it.fileName, thumb: it.kind === "image" ? it.url : null, state: it.state, pct: it.pct, error: it.error, w: it.w, h: it.h, stored: it.stored, note: it.note, tag: tagged ? p.media.tag.replace("{n}", String(i + 1)) : null }));
+  }
+
+  /** Whether item 1 of media param `p` is the base: the preview says this run makes the picture on it, and the tray
+   *  holds 2+ items (one rule for the 底图 mark, its ring and the stage's badge). */
+  function baseMarked(v, p) {
+    return Boolean(v.preview.data && v.preview.data.base === p.name) && v.media.get(p.name).length >= 2;
+  }
+
+  /** The item of image 1's tray the stage's image view shows: the one asked for (v.imageKey), or item 1 — also once
+   *  that one has left the tray. {item, index} | null (an empty tray). */
+  function stageImage(v) {
+    const items = v.media.get(v.roles.primary.name);
+    const at = items.findIndex((it) => it.key === v.imageKey);
+    const index = at < 0 ? 0 : at;
+    return items[index] ? { item: items[index], index } : null;
   }
 
   /** Pushes a piece of state into the composer only when it changed (a redraw never interrupts a drag or a focus). */
@@ -367,11 +391,16 @@
 
   function pushForm(v) {
     if (!v.form || S.cur !== v) return;
-    for (const p of v.roles.media) pushOnce(v, `media:${p.name}`, trayItems(v.media.get(p.name)), (d) => v.form.setMedia(p.name, d));
+    for (const p of v.roles.media) {
+      // the item the stage shows: only image 1's tray, and only while the stage is on its image view
+      const on = p === v.roles.primary && S.view === "image" ? stageImage(v) : null;
+      const mark = { base: baseMarked(v, p), shown: on ? on.item.key : null };
+      pushOnce(v, `media:${p.name}`, { items: trayItems(p, v.media.get(p.name)), mark }, (d) => v.form.setMedia(p.name, d.items, d.mark));
+    }
     if (v.roles.mask) {
       const st = maskAvailability(v);
       const m = v.mask;
-      pushOnce(v, "mask", { available: st.ok, reason: st.why, mask: m ? { thumb: m.thumb, cover: m.cover, state: m.state, error: m.error } : null }, (d) => v.form.setMask(d));
+      pushOnce(v, "mask", { available: st.ok, reason: st.why, back: Boolean(st.back), mask: m ? { thumb: m.thumb, cover: m.cover, state: m.state, error: m.error } : null }, (d) => v.form.setMask(d));
     }
     pushOnce(v, "blocked", blockedMap(v), (d) => v.form.setBlocked(d));
     pushOnce(v, "flash", v.flash, (d) => v.form.setFlash(d));
@@ -603,6 +632,7 @@
   function startPaint() {
     const v = S.cur;
     if (!v || !v.form || S.paint || !v.roles.mask || !maskAvailability(v).ok) return;
+    v.imageKey = null; // the mask is painted on image 1
     S.view = "image";
     pop.close();
     View.renderStage();
@@ -782,14 +812,15 @@
   }
 
   /** The params a record's run did not use, as the manager's preview says for the record's own parameters (one
-   *  rule with the composer's greyed tools). {set: Set | null (null until read), error: the preview's refusal | null},
-   *  or null while the record's params or the schema are not known or the model is not offered. */
+   *  rule with the composer's greyed tools), and the param whose item 1 the run made the picture on. {set: Set | null
+   *  (null until read), base: the preview's base | null, error: the preview's refusal | null}, or null while the
+   *  record's params or the schema are not known or the model is not offered. */
   function recordIgnored(v, id) {
     const entry = v.details.get(id);
     const d = entry && entry.data;
     if (!d || !d.params || !v.schema || !v.offered) return null;
     if (!entry.ignored) {
-      entry.ignored = { set: null, error: null };
+      entry.ignored = { set: null, base: null, error: null };
       const params = {};
       for (const p of v.schema.params) {
         if (own.call(d.params, p.name)) params[p.name] = p.type === "media" ? d.params[p.name].map((r) => r.spec) : d.params[p.name];
@@ -797,6 +828,7 @@
       apiFetch("POST", `${v.base}/preview`, { params }).then(
         (res) => {
           entry.ignored.set = new Set(res.ignored);
+          entry.ignored.base = res.base;
           if (S.cur === v) render();
         },
         (err) => {
@@ -876,7 +908,7 @@
         break;
       }
       case "execution_success":
-        if (mine) mine.status = "completed";
+        // the job stays in progress here until the list has it completed with its output (no card in between)
         refreshJobs(v);
         break;
       case "execution_error":
@@ -1162,15 +1194,15 @@
     else if (act === "addref") addRefRec(v, id);
     else if (act === "cancel") cancelRec(v, id);
     else if (act === "delete") confirmDelete(v, [id]);
-    else if (act === "view") View.openViewer(v, id);
+    else if (act === "view") View.openViewer(v, id, { compare: false });
+    else if (act === "compare") View.openViewer(v, id, { compare: true });
   }
 
   /* ==================== screen ==================== */
 
   function render() {
     if (!S.state) return;
-    View.render();
-    if (S.cur && S.cur.form) pushForm(S.cur);
+    View.render(); // its composer step pushes the form
   }
 
   /* ==================== 本机 ComfyUI ==================== */
@@ -1526,8 +1558,8 @@
     });
     View.mount({
       S, el, pop, deps, ACTIVE, viewer,
-      q: { shownJob, finished, detailOf, recordIgnored, maskAvailability, ignoredOf, deleteWhat },
-      act: { setConn, pickTarget, retryLocal, startLocal, confirmStopLocal, openSettings, loadSchema, startPaint, clearMask, endPaint, syncPaint, onRecAction, cancelRec, confirmDelete, confirmClear },
+      q: { shownJob, finished, detailOf, recordIgnored, maskAvailability, ignoredOf, deleteWhat, stageImage, baseMarked },
+      act: { setConn, pickTarget, retryLocal, startLocal, confirmStopLocal, openSettings, loadSchema, startPaint, clearMask, endPaint, syncPaint, onRecAction, cancelRec, confirmDelete, confirmClear, pushForm },
     });
     wirePage();
   }

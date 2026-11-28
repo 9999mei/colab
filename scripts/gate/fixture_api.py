@@ -345,7 +345,7 @@ class FixtureApi:
 
     def _preview(self, kind: str, body: dict[str, Any]) -> tuple[int, Any]:
         if kind != "image":
-            return 200, {"mode": None, "mode_label": None, "width": None, "height": None, "summary": None, "ignored": []}
+            return 200, {"mode": None, "mode_label": None, "width": None, "height": None, "summary": None, "ignored": [], "base": None}
         params = body.get("params") if isinstance(body.get("params"), dict) else {}
         images, masks = params.get("images") or [], params.get("mask") or []
         if len(masks) > 1:

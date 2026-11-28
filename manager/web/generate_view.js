@@ -1,9 +1,10 @@
 /* Colab GPU Manager — 生成 page: the screen (business; classic script, namespace window.ColabGenerateView).
- * UI standard: design/ui-v5-b-composer.html. Turns the page state of generate.js into calls of the ColabUI.gen*
- * pieces — top bar, stage (图1 · 遮罩 / 结果 / 对比 / 历史), side panel (最近 / 记录详情) and the composer's reason
- * bar — and wires their callbacks to generate.js's actions. Calls no endpoint: what needs the manager goes through
- * ctx.act (actions) and ctx.q (queries, e.g. a record's detail). Owns the stage's live objects (mask painter,
- * progress card, compare slider) and the view state it switches (S.view, S.maskShown, a target's history picks).
+ * UI standard: design/ui-v5-b-composer.html, with design/ui-v7-c-chip-key.html (the image view of any thumbnail,
+ * compare in the viewer). Turns the page state of generate.js into calls of the ColabUI.gen* pieces — top bar, stage
+ * (图N / 结果 / 历史), side panel (最近 / 记录详情), the viewer and the composer's reason bar — and wires their
+ * callbacks to generate.js's actions. Calls no endpoint: what needs the manager goes through ctx.act (actions) and
+ * ctx.q (queries, e.g. a record's detail). Owns the stage's live objects (mask painter, progress card) and the view
+ * state it switches (S.view, S.maskShown, the image view's item, a target's history picks).
  */
 (() => {
   "use strict";
@@ -38,11 +39,12 @@
   let pop = null;
   let deps = null;
   let ACTIVE = null;
-  let q = null; // {shownJob, finished, detailOf, recordIgnored, maskAvailability, ignoredOf, deleteWhat}
+  let q = null; // {shownJob, finished, detailOf, recordIgnored, maskAvailability, ignoredOf, deleteWhat, stageImage, baseMarked}
   let act = null; // generate.js's actions
   let viewer = null; // ColabUI.genViewer (放大查看)
+  let viewerOf = null; // {v, ids}: the target and the records the viewer was opened with (refreshed in place)
   // the stage's live objects; histHost / railHost are drawn into in place (their kept cards keep their pictures)
-  const stage = { painter: null, painterKey: null, progressCard: null, upload: null, compare: null, histHost: null, railHost: null };
+  const stage = { painter: null, painterKey: null, progressCard: null, upload: null, histHost: null, railHost: null };
 
   const now = () => Date.now() / 1000;
   const own = Object.prototype.hasOwnProperty;
@@ -181,53 +183,37 @@
     return { tone: "warn", title: `${t.name}（${t.machine.label}）暂不可用`, text: t.reason || "", acts: [{ text: "去运行中查看", icon: "server", onClick: () => deps.gotoTab("running") }] };
   }
 
-  /** Whether the shown job can be compared with its image 1: finished, image 1 known, and the same aspect. */
-  function compareOf(v, job) {
-    if (!job || job.status !== "completed" || !job.media || job.media.kind !== "image") return { ok: false, why: "完成后可对比原图和结果" };
-    if (!v.roles || !v.roles.primary) return { ok: false, why: "这个模型没有原图可对比" };
-    const entry = q.detailOf(v, job.id);
-    if (!entry || !entry.data) return { ok: false, why: entry && entry.error ? entry.error : "正在读取这条记录" };
-    const d = entry.data;
-    const refs = d.params && d.params[v.roles.primary.name];
-    if (!Array.isArray(refs) || !refs.length) return { ok: false, why: "这条记录没有图1，没有原图可对比" };
-    const before = imageSize(refs[0].url);
-    if (!before) return { ok: false, why: "正在读取图1" };
-    if (before.error) return { ok: false, why: "图1 读取失败，不能对比" };
-    if (!d.width || Math.abs(before.w / before.h - d.width / d.height) > 0.02 * (d.width / d.height)) return { ok: false, why: "输出画幅与图1 不同，没有原图可对比" };
-    return { ok: true, before: refs[0].url, after: job.media.url, w: d.width, h: d.height };
-  }
-
-  const sizes = new Map(); // url → {w, h} | {error: true} | null (loading)
-  function imageSize(url) {
-    if (sizes.has(url)) return sizes.get(url);
-    sizes.set(url, null);
-    const img = new Image();
-    img.onload = () => {
-      sizes.set(url, { w: img.naturalWidth, h: img.naturalHeight });
-      render();
-    };
-    img.onerror = () => {
-      sizes.set(url, { error: true });
-      render();
-    };
-    img.src = url;
-    return null;
+  /** Whether a record can be compared with its input images, from what has been read (it never starts a read):
+   *  {inputs: null (its detail is being read) | [{label, url, name}], inputsError, why (compare is off, and why)}. */
+  function compareState(v, job) {
+    const off = (why) => ({ inputs: [], inputsError: null, why });
+    if (!job || job.status !== "completed" || !job.media) return off("只有完成的记录可以对比");
+    if (job.media.kind === "video") return off("视频结果不能对比");
+    if (job.media.kind !== "image") return off("这条记录的结果不是图片");
+    const entry = v.details.get(job.id);
+    if (!entry || !entry.data) {
+      if (entry && entry.error) return { inputs: [], inputsError: entry.error, why: null };
+      return { inputs: null, inputsError: null, why: null };
+    }
+    const p = v.roles && v.roles.primary;
+    const refs = p && entry.data.params ? entry.data.params[p.name] : null;
+    if (!Array.isArray(refs) || !refs.length) return off("这条记录没有输入图");
+    return { inputs: refs.map((r, i) => ({ label: `图${i + 1}`, url: r.url, name: r.spec })), inputsError: null, why: null };
   }
 
   function fixView(v) {
     if (!v || !v.schema) return;
     if (S.view === "image" && !v.roles.primary) S.view = "result";
-    if (S.view === "compare" && !S.paint && !compareOf(v, q.shownJob(v)).ok) S.view = "result";
   }
 
   function viewTabs(v) {
     const job = q.shownJob(v);
     const active = Boolean(v.offered && job && ACTIVE.has(job.status)); // not offered: what runs there is not known
-    const cmp = v.schema ? compareOf(v, job) : { ok: false, why: "完成后可对比原图和结果" };
+    const on = v.schema && v.roles.primary ? q.stageImage(v) : null;
     const tabs = [];
-    if (!v.schema || v.roles.primary) tabs.push({ key: "image", icon: "image", label: v.mask ? "图1 · 遮罩" : "图1", tip: "图1 与遮罩" });
+    if (on && on.index > 0) tabs.push({ key: "image", icon: "image", label: `图${on.index + 1}`, tip: "点创作栏的缩略图换一张看；遮罩只画在图1 上" });
+    else if (!v.schema || v.roles.primary) tabs.push({ key: "image", icon: "image", label: v.mask ? "图1 · 遮罩" : "图1", tip: "图1 与遮罩" });
     tabs.push({ key: "result", icon: "sparkles", label: "结果", tip: active ? "生成中" : "", live: active });
-    tabs.push({ key: "compare", icon: "columns", label: "对比", tip: cmp.ok ? "拖动中线对比原图和结果" : cmp.why, disabled: !cmp.ok });
     tabs.push({ key: "history", icon: "history", label: "历史", tip: v.offered ? `${v.jobs.length} 条记录` : "暂不可用，记录读不到", count: v.offered ? v.jobs.length : null });
     return tabs;
   }
@@ -240,23 +226,55 @@
       url: job.media ? job.media.url : null, size: d && d.width ? `${d.width}×${d.height}` : null, reuse: d ? d.reusable : null,
       output: Boolean(job.status === "completed" && job.media && job.media.kind === "image" && v.roles && v.roles.primary && (!d || d.output)),
       viewable: Boolean(job.status === "completed" && job.media && (job.media.kind === "image" || job.media.kind === "video")),
+      compare: compareOn(v, job),
       delTip: q.deleteWhat(v).short,
     };
   }
 
-  /** 放大查看 on record `id`, stepping (← →) through this connection's finished records, newest first. */
-  function openViewer(v, id) {
+  /** 对比 on a record's action bar: the viewer's own reading of compareState (one wording for both). */
+  function compareOn(v, job) {
+    const st = UI.genCompare.stateOf({ id: job.id, ...compareState(v, job) });
+    return { ok: st.ok, why: st.ok ? null : st.why };
+  }
+
+  /** 放大查看 on record `id`, stepping (← →) through this connection's finished records, newest first. o: {compare
+   *  (open comparing)}. The viewer keeps that list; the record it shows has its detail read (its input images), and
+   *  each render hands the open viewer the records' compare state (refreshViewer). */
+  function openViewer(v, id, o) {
     const list = q.finished(v);
     const index = list.findIndex((j) => j.id === id);
     if (index < 0) return; // gone from the list since the click was drawn
     const title = (j) => [idText(j.id), j.mode_label, j.end_time != null ? deps.fmt.clock(j.end_time) : null].filter(Boolean).join(" · ");
-    viewer.open({ items: list.map((j) => ({ id: j.id, url: j.media.url, kind: j.media.kind, title: title(j) })), index });
+    viewerOf = { v, ids: list.map((j) => j.id) };
+    viewer.open({
+      items: list.map((j) => ({ id: j.id, url: j.media.url, kind: j.media.kind, title: title(j), ...compareState(v, j) })),
+      index,
+      compare: o.compare,
+      onShow: (shownId) => q.detailOf(v, shownId),
+    });
+  }
+
+  function refreshViewer() {
+    if (!viewerOf || !viewer.isOpen() || S.cur !== viewerOf.v) return;
+    const v = viewerOf.v;
+    const states = {};
+    for (const id of viewerOf.ids) {
+      const job = v.jobs.find((j) => j.id === id);
+      if (job) states[id] = compareState(v, job);
+    }
+    viewer.refresh(states);
   }
 
   function headTools(v) {
     if (!v.offered || !v.schema) return [];
-    if (S.view === "image" && stage.painter && v.roles.mask) {
-      const st = q.maskAvailability(v);
+    const st = S.view === "image" && v.roles.mask ? q.maskAvailability(v) : null;
+    if (st && st.back) {
+      // the stage shows another image than image 1: no mask tools there, and the way back
+      const back = h("button", { type: "button", class: "g-btn is-sm is-soft" }, icon("chevronLeft"), "回到图1");
+      back.addEventListener("click", () => showImage(v, null));
+      return [h("span", { class: "g-head-note" }, icon("info"), `${v.roles.mask.label}只能画在图1 上`), back];
+    }
+    if (st && stage.painter) {
       if (!st.ok) return [h("span", { class: "g-head-note" }, icon("info"), `遮罩：${st.why}`)];
       return [
         v.mask ? iconButton({ icon: S.maskShown ? "eye" : "eyeOff", tip: S.maskShown ? "隐藏遮罩叠加" : "显示遮罩叠加", pos: "bottom", pressed: !S.maskShown, onClick: () => { S.maskShown = !S.maskShown; stage.painter.setMaskVisible(S.maskShown); renderStage(); } }) : null,
@@ -265,7 +283,7 @@
       ];
     }
     const job = q.shownJob(v);
-    if ((S.view === "result" || S.view === "compare") && job) return [UI.genResult.recordActions(recView(v, job), { pos: "bottom" }, { onAction: act.onRecAction })];
+    if (S.view === "result" && job) return [UI.genResult.recordActions(recView(v, job), { pos: "bottom" }, { onAction: act.onRecAction })];
     if (S.view === "history") {
       const n = v.hist.pick.size;
       if (n) {
@@ -312,6 +330,15 @@
     render();
   }
 
+  /** The stage's image view on item `key` of image 1's tray (null: item 1); a painting in progress ends unsaved. */
+  function showImage(v, key) {
+    leavePaint();
+    v.imageKey = key;
+    S.view = "image";
+    pop.close();
+    render();
+  }
+
   /** The next steps a local reason card offers: start a stopped runtime (then the cloud as the other way), test an
    *  unreachable address, and the settings. */
   function localActs(L) {
@@ -352,19 +379,23 @@
       if (S.view === "image") return { key: "loading", build: () => UI.genResult.emptyState({ icon: "sliders", title: "正在读取参数…", text: "读取这个模型的入口参数。" }) };
     }
     if (S.view === "image") return imageLayer(v);
-    if (S.view === "compare") return compareLayer(v);
     return resultLayer(v);
   }
 
+  /** The image view: the item of image 1's tray the stage shows (q.stageImage), drawn by the painter (whose mask is
+   *  image 1's only); an empty tray is the drop zone. */
   function imageLayer(v) {
     const p = v.roles.primary;
-    const i1 = v.media.get(p.name)[0];
-    if (!i1) return { key: `drop|${p.name}`, build: () => UI.genResult.dropZone({ title: p.tooltip || `把${p.label}拖到这里`, onPick: () => v.form.openPicker(p.name) }) };
-    if (i1.state === "failed") return { key: `fail|${i1.key}|${i1.error}`, build: () => UI.genResult.emptyState({ icon: "alert", title: "图1 上传失败", text: `${i1.error}；在创作栏移除后重新添加`, tone: "danger" }) };
-    if (i1.state === "uploading" || !i1.img) {
-      const data = () => ({ thumb: i1.url, w: i1.w, h: i1.h, pct: i1.state === "uploading" ? i1.pct : 100 });
+    const on = q.stageImage(v);
+    if (!on) return { key: `drop|${p.name}`, build: () => UI.genResult.dropZone({ title: p.tooltip || `把${p.label}拖到这里`, onPick: () => v.form.openPicker(p.name) }) };
+    const { item, index } = on;
+    const no = `图${index + 1}`;
+    if (item.state === "failed") return { key: `fail|${item.key}|${no}|${item.error}`, build: () => UI.genResult.emptyState({ icon: "alert", title: `${no} 上传失败`, text: `${item.error}；在创作栏移除后重新添加`, tone: "danger" }) };
+    if (item.state === "uploading" || !item.img) {
+      const note = index === 0 && v.roles.mask ? "上传完成后在这里显示，可以直接在图上画遮罩" : "上传完成后在这里显示";
+      const data = () => ({ thumb: item.url, w: item.w, h: item.h, pct: item.state === "uploading" ? item.pct : 100, no, note });
       return {
-        key: `up|${i1.key}`,
+        key: `up|${item.key}`,
         build: () => {
           stage.upload = UI.genResult.uploading(data());
           return stage.upload.el;
@@ -372,19 +403,13 @@
         patch: () => stage.upload.patch(data()),
       };
     }
-    return { key: "paint", painter: i1, build: () => [] };
+    return { key: "paint", painter: on, build: () => [] };
   }
 
-  function compareLayer(v) {
-    const cmp = compareOf(v, q.shownJob(v));
-    return {
-      key: `cmp|${cmp.before}|${cmp.after}`,
-      build: () => {
-        stage.compare = UI.genResult.compare(cmp);
-        return stage.compare.el;
-      },
-      after: () => stage.compare && stage.compare.fit(el.layer),
-    };
+  /** The image view's badge: 「图1」 (「图1 · 底图」 when item 1 is the base) in the accent, any other image neutral. */
+  function imageBadge(v, index) {
+    if (index > 0) return { text: `图${index + 1}`, tone: "neutral" };
+    return { text: q.baseMarked(v, v.roles.primary) ? "图1 · 底图" : "图1", tone: "accent" };
   }
 
   /** A job's progress with its stage: the one recorded, or the stage of its last node once the schema is read. */
@@ -444,7 +469,7 @@
         patch: () => stage.progressCard.patch(progressData(v, job)),
       };
     }
-    if (job.status === "completed" && job.media) return { key: `done|${job.id}|${job.media.url}`, build: () => UI.genResult.media({ url: job.media.url, kind: job.media.kind, alt: `生成结果 ${idText(job.id)}`, onOpen: () => openViewer(v, job.id) }) };
+    if (job.status === "completed" && job.media) return { key: `done|${job.id}|${job.media.url}`, build: () => UI.genResult.media({ url: job.media.url, kind: job.media.kind, alt: `生成结果 ${idText(job.id)}`, onOpen: () => openViewer(v, job.id, { compare: false }) }) };
     const title = deps.labels.jobStatus[job.status] ? deps.labels.jobStatus[job.status].text : job.status;
     const p = v.progress.get(job.id);
     const failedAt = job.status === "failed" ? (p && p.value != null && p.max ? `失败 · 第 ${p.value}/${p.max} 步` : "失败") : "已取消";
@@ -471,18 +496,22 @@
     el.layer.classList.toggle("is-overlay", painting);
     el.layer.classList.toggle("is-history", historyOn(v));
     if (painting) {
-      const i1 = L.painter;
-      const pkey = `${v.key}|${i1.key}|${v.mask && v.mask.baseUrl ? v.mask.baseUrl : ""}`;
+      const { item, index } = L.painter;
+      const mask = index === 0 ? v.mask : null; // the mask is image 1's
+      const pkey = `${v.key}|${item.key}|${mask && mask.baseUrl ? mask.baseUrl : ""}`;
       // a record's mask is the painter's first layer once read; if it cannot be read, image 1 shows without it
-      const baseReady = !(v.mask && v.mask.baseUrl) || v.mask.baseImg || v.mask.state === "failed";
+      const baseReady = !(mask && mask.baseUrl) || mask.baseImg || mask.state === "failed";
       if (stage.painterKey !== pkey && baseReady) {
         dropPainter();
-        stage.painter = Paint.createPainter(el.paintHost, { source: i1.img, w: i1.w, h: i1.h, base: v.mask ? v.mask.baseImg : null, ops: v.mask ? v.mask.ops : [], enabled: false, badge: "图1", onChange: act.syncPaint });
+        stage.painter = Paint.createPainter(el.paintHost, { source: item.img, w: item.w, h: item.h, base: mask ? mask.baseImg : null, ops: mask ? mask.ops : [], enabled: false, badge: imageBadge(v, index), onChange: act.syncPaint });
         stage.painterKey = pkey;
       }
-      // a mask the current mode does not use stays kept but is not shown over image 1
-      const maskUsed = !(v.roles.mask && q.ignoredOf(v).has(v.roles.mask.name)) || Boolean(S.paint);
-      if (stage.painter) stage.painter.setMaskVisible(S.maskShown && maskUsed);
+      if (stage.painterKey === pkey) {
+        stage.painter.setBadge(imageBadge(v, index)); // the base follows the preview without a new painter
+        // a mask the current mode does not use stays kept but is not shown over image 1
+        const maskUsed = !(v.roles.mask && q.ignoredOf(v).has(v.roles.mask.name)) || Boolean(S.paint);
+        stage.painter.setMaskVisible(index === 0 && S.maskShown && maskUsed);
+      }
     }
     const changed = setSlot(el.layer, L.key, L.build);
     if (!changed && L.patch) L.patch();
@@ -508,21 +537,22 @@
     }
     if (!v.offered || !v.schema) return { key: keys("empty"), left: [], right: [] };
     if (S.view === "image" && v.roles.primary) {
-      const i1 = v.media.get(v.roles.primary.name)[0];
-      if (!i1) {
+      const on = q.stageImage(v);
+      if (!on) {
         const text = `${v.roles.primary.label}可选；放入后图1 显示在这里`;
         return { key: keys("img-none", text), left: [text], right: [] };
       }
-      if (!i1.w) return { key: keys("img-wait"), left: [], right: [] };
-      const cover = v.mask && v.mask.cover != null ? ` · 遮罩覆盖约 ${Math.max(1, Math.round(v.mask.cover * 100))}%` : v.mask ? " · 已有遮罩" : "";
-      const left = `图1 · ${i1.note || i1.fileName} · ${i1.w}×${i1.h}${cover}`;
-      const maskIgnored = Boolean(v.mask && v.roles.mask && q.ignoredOf(v).has(v.roles.mask.name));
-      const right = v.mask && v.mask.state === "failed" ? v.mask.error : maskIgnored ? `当前模式不使用${v.roles.mask.label}，已保留` : v.mask ? "换掉或移除图1 会清除遮罩" : "";
+      const { item, index } = on;
+      if (!item.w) return { key: keys("img-wait"), left: [], right: [] };
+      const mask = index === 0 ? v.mask : null; // the mask is image 1's
+      const cover = mask && mask.cover != null ? ` · 遮罩覆盖约 ${Math.max(1, Math.round(mask.cover * 100))}%` : mask ? " · 已有遮罩" : "";
+      const left = `图${index + 1} · ${item.note || item.fileName} · ${item.w}×${item.h}${cover}`;
+      const maskIgnored = Boolean(mask && v.roles.mask && q.ignoredOf(v).has(v.roles.mask.name));
+      const right = index > 0 ? (v.roles.mask ? `${v.roles.mask.label}只画在图1 上` : "") : mask && mask.state === "failed" ? mask.error : maskIgnored ? `当前模式不使用${v.roles.mask.label}，已保留` : mask ? "换掉或移除图1 会清除遮罩" : "";
       return { key: keys("img", left, right), left: [h("span", { class: "g-num", text: left })], right: right ? [right] : [] };
     }
     const job = q.shownJob(v);
     if (S.view === "result" && job) return jobFoot(v, job);
-    if (S.view === "compare") return { key: keys("cmp"), left: ["左：原图（图1） · 右：结果"], right: ["拖动中线对比，或聚焦后用 ← → 键"] };
     if (S.view === "history") {
       const shown = filtered(v).length;
       const left = `${connLabel(v.t)} · ${v.jobs.length} 条记录${shown !== v.jobs.length ? `（筛选后 ${shown} 条）` : ""}`;
@@ -663,7 +693,7 @@
     const meta = deps.labels.jobStatus[job.status] || { text: job.status };
     const active = ACTIVE.has(job.status);
     const preview = job.media && (job.media.kind === "image" || job.media.kind === "video")
-      ? { url: job.media.url, video: job.media.kind === "video", dim: null, over: null, onOpen: () => openViewer(v, job.id) }
+      ? { url: job.media.url, video: job.media.kind === "video", dim: null, over: null, onOpen: () => openViewer(v, job.id, { compare: false }) }
       : { url: null, dim: d && v.roles && v.roles.primary && d.params && Array.isArray(d.params[v.roles.primary.name]) && d.params[v.roles.primary.name][0] ? d.params[v.roles.primary.name][0].url : null,
           // a running job's percentage is written in by renderSide, not drawn with the detail
           over: active ? { text: job.status === "pending" ? "排队中" : "生成中", spin: true } : job.status === "completed" ? { text: "输出不是图片，可下载或新标签打开" } : { text: job.status === "failed" ? "失败，没有结果" : "已取消，没有结果", tone: "danger" } };
@@ -704,7 +734,8 @@
         const refs = d.params[p.name];
         if (!Array.isArray(refs) || !refs.length || unused(p.name)) continue;
         const noun = { image: "图", video: "视频", audio: "音频" }[p.media.kind] || "";
-        media.push({ label: p.label, items: refs.map((r, i) => ({ url: p.media.kind === "image" ? r.url : null, label: `${noun}${i + 1}`, tip: `${noun}${i + 1} · ${r.spec}`, first: i === 0 && p === v.roles.primary && Boolean(v.roles.mask) })) });
+        // the ring: item 1 when the record's own preview says the run made its picture on it
+        media.push({ label: p.label, items: refs.map((r, i) => ({ url: p.media.kind === "image" ? r.url : null, label: `${noun}${i + 1}`, tip: `${noun}${i + 1} · ${r.spec}`, first: i === 0 && Boolean(ig && ig.base === p.name) })) });
       }
     }
     const maskRefs = d && d.params && v.roles && v.roles.mask && !unused(v.roles.mask.name) ? d.params[v.roles.mask.name] : null;
@@ -771,12 +802,14 @@
     el.composerBar.hidden = !bar || (S.view === "image" && !v.offered);
     el.composer.hidden = el.composerForm.hidden && el.composerBar.hidden;
     if (bar) setSlot(el.composerBar, `bar|${JSON.stringify(bar, (k, x) => (typeof x === "function" ? undefined : x))}`, () => UI.genResult.unavailable(bar, true));
+    if (v) act.pushForm(v); // what the form shows follows the view too (the item shown, the mask's reason)
   }
 
   function render() {
     renderTop();
     renderStage();
     renderComposer(S.cur);
+    refreshViewer();
   }
 
 
@@ -791,13 +824,10 @@
   /** ctx: {S, el, pop, deps, ACTIVE, q, act} from generate.js. */
   function mount(ctx) {
     ({ S, el, pop, deps, ACTIVE, q, act, viewer } = ctx);
-    new ResizeObserver(() => {
-      if (S.view === "compare" && stage.compare) stage.compare.fit(el.layer);
-    }).observe(el.stage);
   }
 
   window.ColabGenerateView = Object.freeze({
-    mount, render, renderStage, renderFoot, tick, dropPainter, leavePaint, setView, openViewer, idText, localStatus,
+    mount, render, renderStage, renderFoot, tick, dropPainter, leavePaint, setView, showImage, openViewer, idText, localStatus,
     painter: () => stage.painter,
   });
 })();

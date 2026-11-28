@@ -49,6 +49,8 @@ class TestWorkflowSchema(unittest.TestCase):
         self.assertEqual((aspect["auto"], aspect["16:9"]), ("自动", "16:9"))  # a ratio is its own label
         images = by_name["images"]
         self.assertEqual((images.type, images.media.kind, images.media.max, images.default), ("media", "image", 9, ""))
+        # how the prompt names image n; the reference videos declare no such name
+        self.assertEqual((images.media.tag, by_name["ref_videos"].media.tag), ("<Picture {n}>", None))
         strength = by_name["control_strength"]
         self.assertEqual((strength.type, strength.min, strength.max, strength.step, strength.advanced), ("float", 0.0, 10.0, 0.01, True))
         seed = by_name["seed"]
@@ -68,7 +70,7 @@ class TestWorkflowSchema(unittest.TestCase):
             [p.name for p in schema.params],
             ["prompt", "images", "ref_mode", "mask", "aspect_ratio", "upscale_4k", "enhance", "steps", "seed"],
         )
-        self.assertEqual(schema.params[1].media.model_dump(), {"kind": "image", "max": 10, "base": None})
+        self.assertEqual(schema.params[1].media.model_dump(), {"kind": "image", "max": 10, "base": None, "tag": "<image{n}>"})
         self.assertIsNone(schema.max_upload_bytes)
         self.assertIsNone(max_upload_bytes({"engine_args": {}}))
         self.assertEqual(max_upload_bytes({"engine_args": {"max_upload_mb": 1}}), 1048576)
@@ -84,7 +86,7 @@ class TestWorkflowSchema(unittest.TestCase):
     def test_mask_kind_and_weight_requirements_come_from_the_entry_node(self) -> None:
         schema = _image_schema(self.image_plan)
         by_name = {p.name: p for p in schema.params}
-        self.assertEqual(by_name["mask"].media.model_dump(), {"kind": "mask", "max": 1, "base": "images"})
+        self.assertEqual(by_name["mask"].media.model_dump(), {"kind": "mask", "max": 1, "base": "images", "tag": None})
         self.assertEqual((by_name["ref_mode"].type, [(o.value, o.label) for o in by_name["ref_mode"].options]), ("enum", [("edit", "编辑第 1 张图"), ("reference", "参考生成新图")]))
         self.assertEqual((by_name["enhance"].default, by_name["upscale_4k"].default), (False, False))
         self.assertEqual(
@@ -191,6 +193,10 @@ class TestWorkflowSchema(unittest.TestCase):
         self.assertIn("不是图片参数", broken("mask", lambda o: o["colab_media"].update(base="mask")))  # a mask is not drawn on a mask
         self.assertIn("只有遮罩可以带 base", broken("images", lambda o: o["colab_media"].update(base="images")))
         self.assertIn("colab_media.max", broken("images", lambda o: o["colab_media"].update(max=0)))
+        self.assertIn("正好含一个 {n}", broken("images", lambda o: o["colab_media"].update(tag="<image>")))
+        self.assertIn("正好含一个 {n}", broken("images", lambda o: o["colab_media"].update(tag="<image{n}{n}>")))
+        self.assertIn("正好含一个 {n}", broken("images", lambda o: o["colab_media"].update(tag=1)))
+        self.assertIn("不能带 tag", broken("mask", lambda o: o["colab_media"].update(tag="<mask{n}>")))
         self.assertIn("colab_requires 项无效", broken("enhance", lambda o: o["colab_requires"].append({"roles": []})))
         self.assertIn("colab_requires 项无效", broken("enhance", lambda o: o["colab_requires"].append({"roles": ["x"], "media_param": "images"})))  # a condition needs both fields
         self.assertIn("colab_requires 项无效", broken("enhance", lambda o: o["colab_requires"].append({"roles": ["x"], "other": 1})))

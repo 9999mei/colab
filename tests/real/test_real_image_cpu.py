@@ -10,6 +10,10 @@ that use it switch it on). Then, with the enhancer and SeedVR2 files gone, the s
 connection (`/api/generate/local/...`): the graph the manager sends has no loader of the missing files, ComfyUI
 accepts it, and a repaint runs on it. Each record's width and height are those of the PNG it saved. ComfyUI's
 own validation and its lazy switches decide which nodes run; the stand-ins record what they received.
+Between the two, the v7 scenario runs through the 生成 page itself in headless Chrome (tests/real/generate_page.py):
+the corner keys insert the tags the real ComfyUI's /object_info declares, the 底图 mark follows the manager's
+preview, the job goes from its progress card straight to the picture, and the full-screen compare shows the inputs
+the manager's records name, fitted whole when their shape differs from the result's.
 
 Run: PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 -m unittest -v tests.real.test_real_image_cpu
 """
@@ -29,8 +33,11 @@ from comfy_assets.workflows.workflow_format import weights
 from manager.catalog import load_catalog
 from manager.server import ManagerServer
 from scripts.gate import comfy_cpu
+from scripts.gate.ui_shots import _HeadlessChrome
+from scripts.gate.ui_shots_generate import straight_to_picture
 from tests.real import PROJECT_ROOT, build_real_app, isolated_real_dir, make_isolated_config, persist_running_machine, say
 from tests.real.generate_jobs import submit_job, wait_job
+from tests.real.generate_page import run_base_and_compare
 from tests.real.test_real_comfy_cpu import (
     _decode_first_png_pixel,
     _http_call,
@@ -227,6 +234,7 @@ class TestRealImageCpu(unittest.TestCase):
                 st, jobs = call("GET", base + "/jobs")
                 self.assertEqual([j["status"] for j in jobs["jobs"]][:5], ["completed"] * 5)
                 self.assertEqual(NATIVE_PIXELS, 2048 * 2048)
+                self._page_scenario(work, port, base, inst["served_name"], call, reference=job["id"])
 
                 # 6. The same ComfyUI as the local connection, on a PC without the enhancer and SeedVR2 files.
                 rows = {row["role"]: row for row in _entry()["engine_args"]["files"]}
@@ -263,7 +271,7 @@ class TestRealImageCpu(unittest.TestCase):
                 self.assertEqual(call("GET", f"{local}/jobs/{prompt_id}")[0], 404)
                 left = sorted(stand_in.output_dir.rglob("*.png"))
                 st, done = call("POST", base + "/jobs/clear", {})
-                self.assertEqual((st, done["deleted"], done["files_deleted"], done["reason"]), (200, 5, len(left), None), (done, left))
+                self.assertEqual((st, done["deleted"], done["files_deleted"], done["reason"]), (200, 6, len(left), None), (done, left))
                 self.assertEqual((list(stand_in.output_dir.rglob("*.png")), call("GET", base + "/jobs")[1]["jobs"]), ([], []))
                 self.assertTrue((stand_in.output_dir.parent / "input" / uploaded).is_file())
                 st, raw = _http_call(comfy_port, "POST", "/colab/history/delete", headers={"Content-Type": "application/json"}, body=b'{"ids": "x"}')
@@ -279,6 +287,53 @@ class TestRealImageCpu(unittest.TestCase):
                 if bridge is not None:
                     bridge.close()
                 _stop_proc(stand_in.proc if stand_in is not None else None)
+
+    def _page_scenario(self, work: Path, port: int, base: str, served_name: str, call: Any, *, reference: str) -> None:
+        """5b. Scenario 9 of the v7 plan through the page: a sharp but incomplete screenshot and a complete but blurry
+        photo go in; the 底图 mark shows the screenshot is the base; Alt + ← puts the photo first; its corner key and
+        the screenshot's write 「以<image1>为底图，参考<image2>的细节」; 生成; full screen, 对比 against 图1, the divider
+        dragged, 图2 (another shape: fitted whole, with the note); → to the reference record of case 5, still compared."""
+        screenshot = work / "sharp-screenshot.png"  # landscape
+        photo = work / "complete-blurry.png"  # portrait: the picture follows it once it is image 1
+        screenshot.write_bytes(_make_solid_rgb_png(320, 180, (40, 120, 200)))
+        photo.write_bytes(_make_solid_rgb_png(180, 320, (60, 160, 90)))
+        with _HeadlessChrome(work / "chrome") as cdp:
+            shown = run_base_and_compare(cdp, page_url=f"http://127.0.0.1:{port}", served_name=served_name, first=screenshot, second=photo)
+            self.assertEqual((cdp.console_errors, cdp.page_errors), ([], []))
+        tips = lambda chips: [next(f.name for f in (screenshot, photo) if f.name in c["tip"]) for c in chips]  # noqa: E731
+        # the tags are the ones the real ComfyUI declares; the mark is the manager's preview of the edit mode
+        self.assertEqual([(c["insert"], c["base"], c["ring"]) for c in shown["chips"]], [("插入 <image1>", True, True), ("插入 <image2>", False, False)], shown)
+        self.assertEqual(tips(shown["chips"]), [screenshot.name, photo.name])
+        self.assertIn("<image1> 是底图", shown["usage"] or "", shown)
+        self.assertEqual(tips(shown["chips_moved"]), [photo.name, screenshot.name], shown)  # Alt + ←: the photo is image 1
+        self.assertEqual([(c["insert"], c["base"]) for c in shown["chips_moved"]], [("插入 <image1>", True), ("插入 <image2>", False)], shown)
+        self.assertEqual(shown["prompt"], "以<image1>为底图，参考<image2>的细节")
+        self.assertTrue(straight_to_picture(shown["seen"]), shown["seen"])  # no end card between the progress and the picture
+
+        st, jobs = call("GET", base + "/jobs")
+        made = next(j for j in jobs["jobs"] if j["media"] and j["media"]["url"] == shown["result"])
+        st, detail = call("GET", f"{base}/jobs/{made['id']}")
+        self.assertEqual(st, 200, detail)
+        images = detail["params"]["images"]
+        self.assertEqual((detail["job"]["mode"], detail["params"]["prompt"]), ("edit", shown["prompt"]))
+        self.assertEqual([r["spec"].endswith(f.name) for r, f in zip(images, (photo, screenshot))], [True, True], images)  # the order as moved
+        size = [detail["width"], detail["height"]]
+        one, two, nxt = shown["view_1"], shown["view_2"], shown["view_next"]
+        # 图1 is the photo the picture follows: same shape, scaled to the result
+        self.assertEqual((one["result"], one["left"]["src"], one["left"]["size"], one["pick"]), (size, images[0]["url"], [180, 320], "图1"), one)
+        self.assertTrue(one["frameCmp"] and one["left"]["fit"] == "contain", one)
+        self.assertNotIn("画幅与结果不同", one["foot"], one)
+        self.assertLess(shown["line_moved"][1], shown["line_moved"][0] - 50, shown["line_moved"])  # the divider was dragged
+        # 图2, the screenshot: another shape, fitted whole into the result's frame, and the foot says so
+        self.assertEqual((two["left"]["src"], two["left"]["size"], two["pick"]), (images[1]["url"], [320, 180], "图2"), two)
+        self.assertEqual(two["foot"], f"结果 {size[0]}×{size[1]} · 图2 320×180 · 画幅与结果不同：完整放进结果画面，格纹处没有图", two)
+        # the reference record of case 5 (two 320×180 inputs, a 3:4 picture): compare stays on, its 图1 fitted whole
+        st, ref = call("GET", f"{base}/jobs/{reference}")
+        self.assertEqual(st, 200, ref)
+        self.assertTrue(nxt["title"].startswith(f"#{reference[-6:]}"), nxt)
+        self.assertEqual((nxt["left"]["src"], nxt["result"]), (ref["params"]["images"][0]["url"], [ref["width"], ref["height"]]), nxt)
+        self.assertEqual(nxt["foot"], f"结果 {ref['width']}×{ref['height']} · 图1 320×180 · 画幅与结果不同：完整放进结果画面，格纹处没有图", nxt)
+        say(f"[v7 page] tags, 底图, reorder, prompt {shown['prompt']!r}, straight to the picture, compare 图1 / 图2 / the reference record")
 
     def _repaint(self, run: Any, saved: Any, target: str, image: str, mask: str, *, seed: int) -> str:
         """A repaint of `image` under `mask` on `target`, checked; its prompt id."""

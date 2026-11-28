@@ -35,7 +35,8 @@
       "media": {
         "kind": "image",
         "max": 10,
-        "base": null
+        "base": null,
+        "tag": "<image{n}>"
       },
       "requires": [],
       "seed": false,
@@ -82,7 +83,8 @@
       "media": {
         "kind": "mask",
         "max": 1,
-        "base": "images"
+        "base": "images",
+        "tag": null
       },
       "requires": [],
       "seed": false,

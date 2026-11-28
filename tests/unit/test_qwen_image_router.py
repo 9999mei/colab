@@ -79,7 +79,8 @@ def _resolver(td: str, names: list[str]) -> media.MediaResolver:
 class TestModes(unittest.TestCase):
     def test_describe_decides_the_mode_the_picture_and_its_summary(self) -> None:
         cases = [
-            # (values, media sizes, mode, size, summary, params without effect in that mode)
+            # (values, media sizes, mode, size, summary, params without effect in that mode); the base image (image 1
+            # as the canvas) follows from the mode: BASE_OF
             (dict(), {}, "t2i", (2720, 1536), "文生图 · 画面 2720×1536（16:9）", ["ref_mode", "mask"]),
             (dict(aspect_ratio="1:1"), {}, "t2i", (2048, 2048), "文生图 · 画面 2048×2048（1:1）", ["ref_mode", "mask"]),
             (dict(images="a.png"), {"images": [(1664, 1248)]}, "edit", (2368, 1760), "编辑 · 画面 2368×1760 跟随图1", ["aspect_ratio"]),
@@ -133,12 +134,16 @@ class TestModes(unittest.TestCase):
             (dict(images="a.png", upscale_4k=True), {"images": [(1664, 1248)]}, "edit", (4736, 3520), "编辑 · 画面 4736×3520 跟随图1", ["aspect_ratio"]),
             (dict(images="a.png", upscale_4k=True), {}, "edit", (None, None), "编辑 · 画面 — 跟随图1", ["aspect_ratio"]),
         ]
+        # image 1 is the base exactly while it is edited or repainted; a new picture has none
+        BASE_OF = {"t2i": None, "edit": "images", "inpaint": "images", "reference": None}
+        self.assertEqual({c[2] for c in cases}, set(BASE_OF))  # every mode is covered
         for values, sizes, mode, size, summary, ignored in cases:
             with self.subTest(summary=summary, values=values):
                 got = q.describe(_req(**values), sizes)
                 self.assertEqual(
                     got,
-                    {"mode": mode, "mode_label": q.MODE_LABELS[mode], "width": size[0], "height": size[1], "summary": summary, "ignored": ignored},
+                    {"mode": mode, "mode_label": q.MODE_LABELS[mode], "width": size[0], "height": size[1], "summary": summary,
+                     "ignored": ignored, "base": BASE_OF[mode]},
                 )
         # An image of a named aspect's shape gets that aspect's native size: the picture and the canvas agree.
         for name in q.ASPECT_NAMES:
@@ -348,7 +353,7 @@ class TestEntryNodeAndWorkflow(unittest.TestCase):
         self.assertEqual(
             list(inputs), ["prompt", "images", "ref_mode", "mask", "aspect_ratio", "upscale_4k", "enhance", "steps", "seed"]
         )
-        self.assertEqual(inputs["images"][1]["colab_media"], {"kind": "image", "max": 10})
+        self.assertEqual(inputs["images"][1]["colab_media"], {"kind": "image", "max": 10, "tag": "<image{n}>"})
         self.assertEqual(inputs["mask"][1]["colab_media"], {"kind": "mask", "max": 1, "base": "images"})
         self.assertEqual((inputs["ref_mode"][0], inputs["ref_mode"][1]["default"]), (["edit", "reference"], "edit"))
         self.assertEqual(inputs["ref_mode"][1]["colab_option_labels"], {"edit": "编辑第 1 张图", "reference": "参考生成新图"})

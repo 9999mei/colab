@@ -1,9 +1,9 @@
 /* Colab GPU Manager — 生成 stage pieces (pure UI; classic script, namespace window.ColabUI.genResult).
- * UI standard: design/ui-v5-b-composer.html (舞台：图1 · 遮罩 / 结果 / 对比 / 历史, 进度卡, 不可用卡片).
+ * UI standard: design/ui-v5-b-composer.html (舞台：图N / 结果 / 历史, 进度卡, 不可用卡片; 图N per design/ui-v7-c-chip-key.html).
  * Builders that return nodes for the caller to place: the view tabs, a record's action bar (the same icons in the
  * result head, the history detail and the recent rail), the mask paint bar, the progress card (patched in place so
- * its spinner keeps turning), the failure card, the result media, the before / after slider, empty and unavailable
- * states, and the line under the stage. Every text, number and state comes from the caller.
+ * its spinner keeps turning), the failure card, the result media, empty and unavailable states, and the line under
+ * the stage. Every text, number and state comes from the caller.
  */
 (() => {
   "use strict";
@@ -12,20 +12,18 @@
   const { icon, iconButton, spinner } = window.ColabUI.genIcons;
 
   /**
-   * View tabs. tabs: [{key, icon, label, tip, disabled, live, count}], current: key. cb: {onView(key)}
+   * View tabs. tabs: [{key, icon, label, tip, live, count}], current: key. cb: {onView(key)}
    */
   function viewTabs(tabs, current, cb) {
     return h("div", { class: "g-vtabs", role: "tablist", "aria-label": "画布" }, tabs.map((t) => {
       const on = t.key === current;
-      const b = h("button", { type: "button", class: on ? "g-vtab is-active" : "g-vtab", role: "tab", "aria-selected": String(on), "aria-label": t.label, "data-tip": t.tip ? `${t.label} · ${t.tip}` : t.label, "data-tip-pos": "bottom", "aria-disabled": t.disabled ? "true" : null, dataset: { view: t.key } },
+      const b = h("button", { type: "button", class: on ? "g-vtab is-active" : "g-vtab", role: "tab", "aria-selected": String(on), "aria-label": t.label, "data-tip": t.tip ? `${t.label} · ${t.tip}` : t.label, "data-tip-pos": "bottom", dataset: { view: t.key } },
         icon(t.icon),
         h("span", { class: "g-vtab-label", text: t.label }),
         t.live ? h("i", { class: "g-vtab-live", "aria-hidden": "true" }) : null,
         t.count != null ? h("span", { class: "g-vtab-count g-num", text: String(t.count) }) : null
       );
-      b.addEventListener("click", () => {
-        if (!t.disabled) cb.onView(t.key);
-      });
+      b.addEventListener("click", () => cb.onView(t.key));
       return b;
     }));
   }
@@ -47,7 +45,8 @@
   /**
    * A record's actions. r: {id, no (the shown number), ready (the composer exists to take a record), active, queued, done, url (output), size ("W×H"), reuse: {allowed, reason} | null,
    * output: bool (an output usable as an image exists), viewable (放大查看 can show it), delTip (what 删除 removes)}. o: {pos, size ("xs" for the recent rail), compact (the rail's three)}.
-   * cb: {onAction(act, id)} with act in rerun | continue | reuse | addref | view | cancel | delete.
+   * r.compare: {ok, why} | null — 对比 (the viewer opened in compare) on the full bar after 放大查看; null: no 对比.
+   * cb: {onAction(act, id)} with act in rerun | continue | reuse | addref | view | compare | cancel | delete.
    */
   function recordActions(r, o, cb) {
     const pos = o.pos || "bottom";
@@ -70,9 +69,10 @@
           iconButton({ icon: "ext", tip: "新标签打开", pos, href: r.url }),
         ]
       : [iconButton({ icon: "download", tip: "下载 · 没有结果", pos, disabled: true }), iconButton({ icon: "ext", tip: "新标签打开 · 没有结果", pos, disabled: true })];
+    const compare = r.compare ? a("compare", "columns", r.compare.ok ? "对比 · 全屏打开，拖动分界线对比输入图和结果" : `对比 · ${r.compare.why}`, { disabled: !r.compare.ok }) : null;
     const sep = () => h("span", { class: "g-tsep", "aria-hidden": "true" });
     return h("div", { class: "g-actbar", role: "toolbar", "aria-label": `${r.no} 的操作` },
-      rerun, cont, reuse, addref, sep(), viewButton(r, { pos, size: o.size }, (id) => cb.onAction("view", id)), links, sep(),
+      rerun, cont, reuse, addref, sep(), viewButton(r, { pos, size: o.size }, (id) => cb.onAction("view", id)), compare, links, sep(),
       deleteButton(r, { pos, size: o.size }, (id) => cb.onAction("delete", id)));
   }
 
@@ -142,15 +142,16 @@
     );
   }
 
-  /** Image 1 still uploading, patched in place as it goes (its picture is not loaded again). o: {thumb, w, h, pct};
-   *  returns {el, patch(o)} (the thumb stays the one it was built with). */
+  /** An image of the stage still uploading, patched in place as it goes (its picture is not loaded again).
+   *  o: {thumb, w, h, pct, no (e.g. "图2"), note (the line under it)}; returns {el, patch(o)} (the thumb and the note
+   *  stay the ones it was built with). */
   function uploading(o) {
     const box = h("div", { class: o.thumb ? "g-upl-box" : "g-upl-box g-skel" }, o.thumb ? h("img", { src: o.thumb, alt: "" }) : null);
     const pct = h("b", { class: "g-num" });
-    const el = h("div", { class: "g-upl" }, box, h("div", { class: "g-upl-cap" }, pct, h("span", { text: "上传完成后在这里显示，可以直接在图上画遮罩" })));
+    const el = h("div", { class: "g-upl" }, box, h("div", { class: "g-upl-cap" }, pct, h("span", { text: o.note })));
     function patch(x) {
       box.style.aspectRatio = `${x.w || 4} / ${x.h || 3}`;
-      pct.textContent = `图1 上传中 ${x.pct || 0}%`;
+      pct.textContent = `${x.no} 上传中 ${x.pct || 0}%`;
     }
     patch(o);
     return { el, patch };
@@ -248,53 +249,6 @@
   }
 
   /**
-   * Before / after slider. d: {before, after, w, h}; returns {el, fit(hostEl)}. Drag the line, or ← / → when focused.
-   */
-  function compare(d) {
-    let pos = 50;
-    const el = h("div", { class: "g-vs", style: `--pos:${pos}%`, role: "slider", tabindex: "0", "aria-label": "对比原图和结果", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(pos) },
-      h("img", { src: d.before, alt: "原图（图1）" }),
-      h("img", { class: "g-vs-after", src: d.after, alt: "结果" }),
-      h("span", { class: "g-vs-line" }),
-      h("span", { class: "g-vs-knob", "aria-hidden": "true" }, icon("lr")),
-      h("span", { class: "g-vs-tag is-l", text: "原图 · 图1" }),
-      h("span", { class: "g-vs-tag is-r", text: "结果" })
-    );
-    const set = (v) => {
-      pos = Math.max(0, Math.min(100, v));
-      el.style.setProperty("--pos", `${pos}%`);
-      el.setAttribute("aria-valuenow", String(Math.round(pos)));
-    };
-    const fromEvent = (ev) => {
-      const r = el.getBoundingClientRect();
-      set(((ev.clientX - r.left) / r.width) * 100);
-    };
-    el.addEventListener("pointerdown", (ev) => {
-      el.setPointerCapture(ev.pointerId);
-      fromEvent(ev);
-    });
-    el.addEventListener("pointermove", (ev) => {
-      if (el.hasPointerCapture(ev.pointerId)) fromEvent(ev);
-    });
-    el.addEventListener("keydown", (ev) => {
-      if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
-      ev.preventDefault();
-      set(pos + (ev.key === "ArrowRight" ? 5 : -5));
-    });
-    return {
-      el,
-      fit(host) {
-        const cs = getComputedStyle(host);
-        const aw = host.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
-        const ah = host.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
-        const k = Math.min(aw / d.w, ah / d.h);
-        el.style.width = `${Math.floor(d.w * k)}px`;
-        el.style.height = `${Math.floor(d.h * k)}px`;
-      },
-    };
-  }
-
-  /**
    * The model is not offered here: a large card on the stage, or a bar in the composer's place.
    * d: {tone, title, text, acts: [{text, icon, soft, onClick}]}; bar: true for the composer bar.
    */
@@ -319,5 +273,5 @@
   }
 
   const UI = (window.ColabUI = window.ColabUI || {});
-  UI.genResult = Object.freeze({ viewTabs, recordActions, deleteButton, viewButton, paintBar, emptyState, dropZone, uploading, progressCard, failCard, media, compare, unavailable, foot });
+  UI.genResult = Object.freeze({ viewTabs, recordActions, deleteButton, viewButton, paintBar, emptyState, dropZone, uploading, progressCard, failCard, media, unavailable, foot });
 })();

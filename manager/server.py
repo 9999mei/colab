@@ -493,6 +493,7 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
     "/ui/gen_attach.js": ("ui/gen_attach.js", _JS),
     "/ui/gen_painter.js": ("ui/gen_painter.js", _JS),
     "/ui/gen_history.js": ("ui/gen_history.js", _JS),
+    "/ui/gen_compare.js": ("ui/gen_compare.js", _JS),
     "/ui/gen_viewer.js": ("ui/gen_viewer.js", _JS),
     "/ui/gen_settings.js": ("ui/gen_settings.js", _JS),
     "/ui/switch_parts.js": ("ui/switch_parts.js", _JS),

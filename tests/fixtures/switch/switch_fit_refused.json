@@ -1,0 +1,36 @@
+{
+  "models": [
+    "qwen3.8-27b-uc-1m",
+    "minimax-h3"
+  ],
+  "status": 200,
+  "body": {
+    "ok": false,
+    "reasons": [
+      {
+        "code": "vram_over",
+        "message": "机器 1 显存需要 145 GB，G4 只有 96 GB"
+      }
+    ],
+    "machines": [
+      {
+        "ok": false,
+        "vram": {
+          "need": 145.0,
+          "have": 96.0
+        },
+        "disk": {
+          "need": 126.0,
+          "have": 178.2,
+          "estimated": false
+        },
+        "reasons": [
+          {
+            "code": "vram_over",
+            "message": "机器 1 显存需要 145 GB，G4 只有 96 GB"
+          }
+        ]
+      }
+    ]
+  }
+}

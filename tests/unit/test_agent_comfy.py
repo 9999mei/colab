@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import signal
 import tempfile
 import unittest
 from pathlib import Path
@@ -352,10 +353,15 @@ class TestAgentComfy(unittest.TestCase):
                 eng_reuse.can_reuse(other_inst)
             self.assertIn("其他 ComfyUI", str(ctx.exception))
 
-            # stop() removes ONLY isolated io_dir, preserving shared models/runtime!
+            # stop() ends the instance's process group and removes ONLY isolated io_dir, preserving shared models/runtime!
             (root / "models" / "keep.bin").write_bytes(b"keep")
+            signals: list[tuple[int, int]] = []
+            eng.killpg_fn = lambda pgid, sig: signals.append((pgid, sig))
+            eng.getpgid_fn = lambda pid: pid  # started with start_new_session: it leads its own group
+            eng.waitid_fn = lambda *_a: object()  # exited at once
+            eng.record_group(proc)
             eng.stop(inst, proc)
-            self.assertTrue(proc.terminated)
+            self.assertEqual(signals, [(4242, signal.SIGTERM), (4242, signal.SIGKILL)])
             self.assertFalse(dirs["base"].exists())
             self.assertTrue((root / "models" / "keep.bin").is_file())
 

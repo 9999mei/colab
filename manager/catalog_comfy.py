@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
-from comfy_assets.workflows.workflow_format import WorkflowFormatError, find_entry
+from comfy_assets.workflows.workflow_format import EntryRef, WorkflowFormatError, find_entry
 from manager.contract import ModelKind
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -115,6 +115,20 @@ def resolve_asset_path(project_root: Path, rel_source: str, expected_prefix: str
     if not resolved.is_relative_to(assets_root):
         raise ValueError(f"ComfyUI 资产路径逃逸 {COMFY_ASSETS_DIRNAME} 目录：{rel_source!r}")
     return resolved
+
+
+def load_entry_workflow(project_root: Path, source: str) -> tuple[bytes, dict[str, Any], EntryRef] | None:
+    """The bundled workflow file at `source` (its bytes, its document, its entry node) when it can be read
+    and marks an entry node; None for a file that is missing, unreadable, malformed, or has no entry
+    (not a workflow 生成 can use)."""
+    try:
+        path = resolve_asset_path(project_root, source, WORKFLOWS_PREFIX)
+        raw = path.read_bytes()
+        doc = json.loads(raw.decode("utf-8"))
+        entry = find_entry(doc) if isinstance(doc, dict) else None
+    except (ValueError, OSError, WorkflowFormatError):
+        return None
+    return (raw, doc, entry) if entry is not None else None
 
 
 def _allowed_names_for_prefixes(targets: Sequence[str], prefixes: tuple[str, ...]) -> set[str]:

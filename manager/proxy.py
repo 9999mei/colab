@@ -1,6 +1,8 @@
-"""Pure-stdlib Unix-socket streaming HTTP reverse proxy (SSE & chunked passthrough).
+"""Pure-stdlib streaming HTTP reverse proxy (SSE & chunked passthrough) to one upstream: a Unix socket
+(a cloud instance's forward) or a TCP address (a ComfyUI on this network).
 
-Does NOT embed authentication or routing rules: callers pass `drop_headers` explicitly (N2).
+Does NOT embed authentication or routing rules: callers pass `drop_headers` explicitly (N2). Every
+connection to an upstream is made by `connect_socket`, the one place that knows the two kinds.
 """
 
 from __future__ import annotations
@@ -8,6 +10,7 @@ from __future__ import annotations
 import http.client
 import select
 import socket
+import urllib.parse
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
@@ -35,34 +38,84 @@ _RESPONSE_HOP_BY_HOP: frozenset[str] = frozenset(
 
 
 class UpstreamUnreachableError(RuntimeError):
-    """Raised when connecting to or reading initial headers from the Unix socket fails."""
+    """Raised when connecting to or reading initial headers from the upstream fails."""
 
 
 class UpstreamProtocolError(UpstreamUnreachableError):
     """Raised when upstream returns malformed or oversized HTTP/WebSocket handshake headers."""
 
 
-class UnixHTTPConnection(http.client.HTTPConnection):
-    """HTTPConnection speaking over a local AF_UNIX stream socket.
+@dataclass(frozen=True)
+class TcpUpstream:
+    """A ComfyUI reached over TCP (this PC or a machine on the network), as opposed to a Unix socket path."""
+
+    host: str
+    port: int
+
+    @classmethod
+    def from_url(cls, url: str) -> TcpUpstream:
+        """"http://host:port" -> its address (port 80 when none is given). Only a bare http origin is one:
+        no user, path, query, or fragment. Which hosts may be used is the caller's rule, not this one's."""
+        try:
+            parts = urllib.parse.urlsplit(url.strip())
+            port = parts.port
+        except ValueError as exc:
+            raise ValueError(f"地址无效：{url!r}（{exc}）") from exc
+        if parts.scheme != "http":
+            raise ValueError(f"地址必须以 http:// 开头，收到 {url!r}")
+        if not parts.hostname:
+            raise ValueError(f"地址缺少主机名：{url!r}")
+        if parts.username is not None or parts.password is not None:
+            raise ValueError("地址不能带用户名或口令")
+        if parts.path not in ("", "/") or parts.query or parts.fragment:
+            raise ValueError("地址只能是 http://主机:端口，不能带路径、查询或片段")
+        if port is not None and port < 1:
+            raise ValueError(f"端口无效：{port}")
+        return cls(host=parts.hostname, port=80 if port is None else port)
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+
+Upstream = Path | TcpUpstream
+
+
+def describe_upstream(upstream: Upstream) -> str:
+    return upstream.url if isinstance(upstream, TcpUpstream) else str(upstream)
+
+
+def connect_socket(upstream: Upstream, timeout: float) -> socket.socket:
+    """A connected stream socket to `upstream` whose connect and reads are bound by `timeout`; OSError on failure."""
+    if isinstance(upstream, TcpUpstream):
+        sock = socket.create_connection((upstream.host, upstream.port), timeout=timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return sock
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(str(upstream))
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+class UpstreamHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection to an upstream (see `connect_socket`).
 
     `timeout` bounds the connect and every read, as http.client's own timeout does, so a check that asks
     for a bound gets it. Only a streaming forward passes stream=True: after the connect its reads have no
     bound, because an SSE stream or a long render may stay silent for minutes.
     """
 
-    def __init__(self, sock_path: Path, timeout: float, *, stream: bool = False) -> None:
+    def __init__(self, upstream: Upstream, timeout: float, *, stream: bool = False) -> None:
         super().__init__("localhost", timeout=timeout)
-        self._sock_path = str(sock_path)
+        self._upstream = upstream
         self._stream = stream
 
     def connect(self) -> None:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(self.timeout)
-        try:
-            sock.connect(self._sock_path)
-        except OSError:
-            sock.close()
-            raise
+        sock = connect_socket(self._upstream, self.timeout)
         if self._stream:
             sock.settimeout(None)
         self.sock = sock
@@ -121,7 +174,7 @@ def _stream_fixed_request(
 
 
 def _send_upstream_request(
-    conn: UnixHTTPConnection, req: ProxyRequest, drop_lower: frozenset[str]
+    conn: UpstreamHTTPConnection, req: ProxyRequest, drop_lower: frozenset[str]
 ) -> http.client.HTTPResponse:
     conn.putrequest(
         req.method,
@@ -168,25 +221,25 @@ def _abort_client(handler: BaseHTTPRequestHandler) -> None:
 
 
 def forward(
-    sock_path: Path,
+    upstream: Upstream,
     req: ProxyRequest,
     handler: BaseHTTPRequestHandler,
     *,
     drop_headers: Iterable[str],
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_S,
 ) -> int:
-    """Proxy one HTTP request to `sock_path` and stream the response back to `handler`.
+    """Proxy one HTTP request to `upstream` and stream the response back to `handler`.
 
     Returns upstream HTTP status code. Raises UpstreamUnreachableError if upstream cannot
     be reached before response headers are written to the client.
     """
     drop_lower = frozenset(h.lower() for h in drop_headers)
-    conn = UnixHTTPConnection(sock_path, timeout=connect_timeout, stream=True)
+    conn = UpstreamHTTPConnection(upstream, timeout=connect_timeout, stream=True)
     try:
         try:
             resp = _send_upstream_request(conn, req, drop_lower)
         except (OSError, http.client.HTTPException, EOFError) as exc:
-            raise UpstreamUnreachableError(f"upstream unreachable ({sock_path}): {exc}") from exc
+            raise UpstreamUnreachableError(f"upstream unreachable ({describe_upstream(upstream)}): {exc}") from exc
 
         status = resp.status
         content_length_hdr = resp.getheader("Content-Length")
@@ -313,7 +366,7 @@ def _drain_client_rfile_nonblocking(handler: BaseHTTPRequestHandler, up_sock: so
 
 
 def forward_websocket(
-    sock_path: Path,
+    upstream: Upstream,
     req: ProxyRequest,
     handler: BaseHTTPRequestHandler,
     *,
@@ -321,18 +374,17 @@ def forward_websocket(
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_S,
     select_timeout: float = WS_SELECT_TIMEOUT_S,
 ) -> int:
-    """Raw-byte bidirectional WebSocket splice over AF_UNIX without frame parsing.
+    """Raw-byte bidirectional WebSocket splice to `upstream` without frame parsing.
 
     Caller (gateway.py) is responsible for auth, route-kind checks, and passing WS drop_headers.
     """
     drop_lower = frozenset(h.lower() for h in drop_headers)
-    up_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    up_sock.settimeout(connect_timeout)
+    where = describe_upstream(upstream)
     try:
-        try:
-            up_sock.connect(str(sock_path))
-        except OSError as exc:
-            raise UpstreamUnreachableError(f"upstream unreachable ({sock_path}): {exc}") from exc
+        up_sock = connect_socket(upstream, connect_timeout)
+    except OSError as exc:
+        raise UpstreamUnreachableError(f"upstream unreachable ({where}): {exc}") from exc
+    try:
 
         # 1. Send raw HTTP/1.1 WebSocket upgrade handshake.
         header_lines = [f"{req.method} {req.target_path} HTTP/1.1"]
@@ -352,7 +404,7 @@ def forward_websocket(
         try:
             up_sock.sendall(raw_req)
         except OSError as exc:
-            raise UpstreamUnreachableError(f"failed sending WS handshake ({sock_path}): {exc}") from exc
+            raise UpstreamUnreachableError(f"failed sending WS handshake ({where}): {exc}") from exc
 
         # 2. Read upstream HTTP response headers up to 64 KiB cap.
         buf = bytearray()
@@ -362,7 +414,7 @@ def forward_websocket(
                 chunk = up_sock.recv(4096)
                 if not chunk:
                     raise UpstreamProtocolError(
-                        f"upstream closed before completing WS handshake ({sock_path})"
+                        f"upstream closed before completing WS handshake ({where})"
                     )
                 buf.extend(chunk)
                 sep_idx = buf.find(b"\r\n\r\n")
@@ -379,7 +431,7 @@ def forward_websocket(
         except UpstreamUnreachableError:
             raise
         except OSError as exc:
-            raise UpstreamUnreachableError(f"failed reading WS handshake ({sock_path}): {exc}") from exc
+            raise UpstreamUnreachableError(f"failed reading WS handshake ({where}): {exc}") from exc
 
         head_bytes = bytes(buf[: sep_idx + 4])
         trailing = bytes(buf[sep_idx + 4 :])

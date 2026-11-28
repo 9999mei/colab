@@ -88,7 +88,7 @@ class TestEntryOnly(unittest.TestCase):
                 entry = find_entry(deployed)
                 cls = NODE_CLASS_MAPPINGS[entry.class_type]
                 info = json.loads(json.dumps({"input": cls.INPUT_TYPES()}))
-                schema = build_schema(name, deployed, info, {"engine_args": {}})
+                schema = build_schema(name, deployed, info, max_upload_bytes=None)
                 params = {p.name: ([] if p.type == "media" else p.default) for p in schema.params}
                 params["prompt"] = "a quiet harbor"
                 filled = fill(deployed, schema, params)

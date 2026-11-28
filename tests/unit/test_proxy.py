@@ -12,8 +12,8 @@ import threading
 import unittest
 from pathlib import Path
 
-from manager.proxy import ProxyRequest, UnixHTTPConnection, UpstreamUnreachableError, forward
-from tests.fixtures.fakes import start_silent_unix_server, start_unix_http_server
+from manager.proxy import ProxyRequest, TcpUpstream, UpstreamHTTPConnection, UpstreamUnreachableError, forward
+from tests.fixtures.fakes import start_silent_unix_server, start_tcp_http_server, start_unix_http_server
 
 
 class _ProxyTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -60,10 +60,81 @@ def _start_proxy_server(sock_path: Path, drop_headers: set[str], connect_timeout
 
 
 class TestProxy(unittest.TestCase):
+    def test_a_tcp_upstream_is_a_bare_http_origin(self) -> None:
+        self.assertEqual(TcpUpstream.from_url("http://127.0.0.1:8188"), TcpUpstream("127.0.0.1", 8188))
+        self.assertEqual(TcpUpstream.from_url(" http://LocalHost:9/ "), TcpUpstream("localhost", 9))  # host in lower case, one slash allowed
+        self.assertEqual(TcpUpstream.from_url("http://192.168.1.5"), TcpUpstream("192.168.1.5", 80))
+        self.assertEqual(TcpUpstream("10.0.0.2", 8188).url, "http://10.0.0.2:8188")
+        for bad, why in (
+            ("https://127.0.0.1:8188", "http://"),
+            ("127.0.0.1:8188", "http://"),
+            ("http://", "主机名"),
+            ("http://user:pw@127.0.0.1:8188", "用户名"),
+            ("http://127.0.0.1:8188/api", "路径"),
+            ("http://127.0.0.1:8188?x=1", "查询"),
+            ("http://127.0.0.1:8188#top", "片段"),
+            ("http://127.0.0.1:0", "端口"),
+            ("http://127.0.0.1:99999", "99999"),
+            ("http://127.0.0.1:abc", "地址无效"),
+        ):
+            with self.subTest(url=bad), self.assertRaisesRegex(ValueError, why):
+                TcpUpstream.from_url(bad)
+
+    def test_a_forward_to_a_tcp_upstream_keeps_the_pages_host_and_origin_and_streams_both_ways(self) -> None:
+        seen: dict[str, object] = {}
+
+        class _Comfy(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                seen.update(host=self.headers["Host"], origin=self.headers["Origin"], path=self.path, body=body)
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"5\r\nsaved\r\n0\r\n\r\n")
+                self.wfile.flush()
+
+        comfy = start_tcp_http_server(_Comfy)
+        psrv, port, pt = _start_proxy_server(comfy.upstream, drop_headers={"authorization"})
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST", "/upload/image?x=1", body=b"PNGDATA",
+                headers={"Origin": f"http://127.0.0.1:{port}", "Authorization": "Bearer k"},
+            )
+            resp = conn.getresponse()
+            self.assertEqual((resp.status, resp.read()), (200, b"saved"))
+            conn.close()
+            # Host and Origin reach ComfyUI as the page sent them (its origin check compares the two).
+            self.assertEqual(seen, {"host": f"127.0.0.1:{port}", "origin": f"http://127.0.0.1:{port}", "path": "/upload/image?x=1", "body": b"PNGDATA"})
+        finally:
+            psrv.shutdown()
+            psrv.server_close()
+            pt.join(timeout=3)
+            comfy.close()
+
+        # Nothing listens there any more: the forward says where it tried.
+        psrv, port, pt = _start_proxy_server(comfy.upstream, drop_headers=set())
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/view")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 502)
+            self.assertIn(comfy.upstream.url, json.loads(resp.read())["error"])
+            conn.close()
+        finally:
+            psrv.shutdown()
+            psrv.server_close()
+            pt.join(timeout=3)
+
     def test_a_bounded_request_to_an_instance_that_never_answers_ends_at_its_bound(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             silent = start_silent_unix_server(Path(td) / "busy.sock")
-            conn = UnixHTTPConnection(silent.server.sock_path, timeout=0.2)
+            conn = UpstreamHTTPConnection(silent.server.sock_path, timeout=0.2)
             try:
                 conn.request("GET", "/system_stats", headers={"Host": "localhost"})
                 with self.assertRaises(TimeoutError):

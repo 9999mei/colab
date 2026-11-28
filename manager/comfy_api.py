@@ -1,20 +1,25 @@
-"""JSON calls to one ComfyUI instance over its forwarded Unix socket (logic layer).
+"""JSON calls to one ComfyUI instance over its upstream (a forwarded Unix socket, or a TCP address; logic layer).
 
-Node definitions, prompt submission, and the job list, as ComfyUI serves them at the pinned commit:
-`GET /object_info/{class}`, `POST /prompt`, `GET /api/jobs`, `GET /api/jobs/{id}`. Requests come
-from the manager itself (no browser Origin), so ComfyUI's Host/Origin check does not apply.
+Node definitions, prompt submission, jobs and their history, the queue, and the device, as ComfyUI serves
+them at the pinned commit da8bd08e (server.py): `GET /object_info/{class}`, `POST /prompt`,
+`GET /api/jobs`, `GET /api/jobs/{id}`, `POST /api/jobs/{id}/cancel`, `POST /history`, `GET /queue`,
+`GET /system_stats`, `POST /free`; and the bundled colab_routers package's routes that delete records with their saved
+files (comfy_assets/custom_nodes/colab_routers/history.py). Requests come from the manager itself (no browser
+Origin), so ComfyUI's Host/Origin check does not apply.
 """
 
 from __future__ import annotations
 
 import http.client
 import json
+import re
 import urllib.parse
+from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-from manager.proxy import UnixHTTPConnection
+from comfy_assets.custom_nodes.colab_routers.history import CLEAR_PATH, DELETE_PATH
+from manager.proxy import Upstream, UpstreamHTTPConnection
 
 DEFAULT_TIMEOUT_S = 15.0
 
@@ -39,16 +44,76 @@ class PromptRejected(ComfyApiError):
         self.reasons = reasons
 
 
+class NodeMissing(ComfyApiError):
+    """The instance has no node of the asked class (it answered, with an empty definition)."""
+
+
+class JobNotFound(ComfyApiError):
+    """The instance does not know the job: never queued, or already deleted from its history."""
+
+
+class RouteMissing(ComfyApiError):
+    """The instance has no such route: its colab_routers package predates it. aiohttp answers 405 for a POST that
+    only ComfyUI's static root (`/`, GET and HEAD) matches, and 404 where nothing matches the path."""
+
+
 @dataclass(frozen=True)
 class SubmitResult:
     prompt_id: str
     number: int
 
 
+@dataclass(frozen=True)
+class QueueItem:
+    """A queued or running prompt: what ComfyUI keeps of it before it finishes (a job record has no prompt yet)."""
+
+    id: str
+    prompt: dict[str, Any]
+    extra_data: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class QueueState:
+    running: tuple[QueueItem, ...]
+    pending: tuple[QueueItem, ...]
+
+
+@dataclass(frozen=True)
+class DeletedRecord:
+    """What deleting one record did on the instance; files are named "<subfolder/>filename" in its output folder."""
+
+    id: str
+    record: bool  # a record of this id was there and is deleted
+    deleted: tuple[str, ...]  # saved files removed
+    missing: tuple[str, ...]  # saved files already gone
+    refused: tuple[tuple[str, str], ...]  # (file, reason): saved files left in place
+
+
+@dataclass(frozen=True)
+class DeviceInfo:
+    """The first device ComfyUI reports (the one it computes on)."""
+
+    name: str  # the GPU's own name (device_name)
+    vram_total: int  # bytes
+
+
+# ComfyUI names a device as comfy/model_management.py get_torch_device_name writes it: "<device> <GPU name> :
+# <allocator>" for CUDA (the allocator may be empty), "<device> <GPU name>" for XPU and NPU, "CUDA <n>: <GPU name>"
+# when torch has no device object; "cpu" / "mps" alone otherwise.
+_DEVICE_NAME_RE = re.compile(r"^(?:[a-z]+:\d+ |CUDA \d+: )(?P<name>.+?)(?: :(?: \S+)?)?$")
+
+
+def device_name(raw: str) -> str:
+    """The GPU's own name in ComfyUI's device string (`cuda:0 NVIDIA GeForce RTX 3090 : cudaMallocAsync` ->
+    `NVIDIA GeForce RTX 3090`); a string of no such form (cpu, mps) is the name itself."""
+    found = _DEVICE_NAME_RE.match(raw.strip())
+    return found.group("name") if found else raw.strip()
+
+
 def _request(
-    sock_path: Path, method: str, path: str, body: Any = None, *, timeout: float
+    upstream: Upstream, method: str, path: str, body: Any = None, *, timeout: float
 ) -> tuple[int, Any, str]:
-    conn = UnixHTTPConnection(sock_path, timeout=timeout)
+    conn = UpstreamHTTPConnection(upstream, timeout=timeout)
     try:
         payload = None if body is None else json.dumps(body).encode("utf-8")
         headers = {"Host": "localhost"}
@@ -78,14 +143,39 @@ def _expect_ok(status: int, doc: Any, raw: str, what: str) -> Any:
     return doc
 
 
-def object_info(sock_path: Path, class_type: str, *, timeout: float = DEFAULT_TIMEOUT_S) -> dict[str, Any]:
+def _expect_done(status: int, raw: str, what: str) -> None:
+    """For calls ComfyUI answers with an empty 200."""
+    if status != 200:
+        raise ComfyApiError(f"{what} 返回 HTTP {status}：{raw.strip()[:500]}")
+
+
+def object_info(upstream: Upstream, class_type: str, *, timeout: float = DEFAULT_TIMEOUT_S) -> dict[str, Any]:
     """The instance's own definition of node `class_type` (inputs, input_order, outputs, ...)."""
     path = f"/object_info/{urllib.parse.quote(class_type, safe='')}"
-    doc = _expect_ok(*_request(sock_path, "GET", path, timeout=timeout), f"GET {path}")
+    doc = _expect_ok(*_request(upstream, "GET", path, timeout=timeout), f"GET {path}")
     info = doc.get(class_type) if isinstance(doc, dict) else None
     if not isinstance(info, dict):
-        raise ComfyApiError(f"实例上没有节点 {class_type}")
+        raise NodeMissing(f"实例上没有节点 {class_type}")
     return info
+
+
+def combo_options(info: dict[str, Any], input_name: str) -> list[str] | None:
+    """The values of a combo input in a node definition, or None when it has no such combo input.
+
+    A combo is `[[v, ...], {...}]` in a classic node and `["COMBO", {"options": [v, ...]}]` in a node
+    defined by schema; both are read.
+    """
+    inputs = info.get("input")
+    for group in ("required", "optional"):
+        spec = inputs.get(group, {}).get(input_name) if isinstance(inputs, dict) else None
+        if not isinstance(spec, list) or not spec:
+            continue
+        if isinstance(spec[0], list):
+            return [str(v) for v in spec[0]]
+        opts = spec[1] if len(spec) > 1 and isinstance(spec[1], dict) else {}
+        if spec[0] == "COMBO" and isinstance(opts.get("options"), list):
+            return [str(v) for v in opts["options"]]
+    return None
 
 
 def _rejection_reasons(doc: Any, raw: str) -> list[str]:
@@ -116,10 +206,20 @@ def _rejection_reasons(doc: Any, raw: str) -> list[str]:
 
 
 def submit_prompt(
-    sock_path: Path, graph: dict[str, Any], client_id: str, *, timeout: float = DEFAULT_TIMEOUT_S
+    upstream: Upstream,
+    graph: dict[str, Any],
+    client_id: str,
+    *,
+    extra_data: dict[str, Any] | None = None,
+    timeout: float = DEFAULT_TIMEOUT_S,
 ) -> SubmitResult:
-    """Queue `graph` with the caller's stream id; a refusal raises PromptRejected with every reason."""
-    status, doc, raw = _request(sock_path, "POST", "/prompt", {"prompt": graph, "client_id": client_id}, timeout=timeout)
+    """Queue `graph` with the caller's stream id; a refusal raises PromptRejected with every reason.
+
+    `extra_data` is kept by ComfyUI with the job and returned by its detail (`workflow.extra_data`)."""
+    body: dict[str, Any] = {"prompt": graph, "client_id": client_id}
+    if extra_data is not None:
+        body["extra_data"] = extra_data
+    status, doc, raw = _request(upstream, "POST", "/prompt", body, timeout=timeout)
     if status == 400:
         raise PromptRejected(_rejection_reasons(doc, raw))
     doc = _expect_ok(status, doc, raw, "POST /prompt")
@@ -130,11 +230,134 @@ def submit_prompt(
     return SubmitResult(prompt_id=prompt_id, number=number)
 
 
-def list_jobs(sock_path: Path, *, limit: int = 50, timeout: float = DEFAULT_TIMEOUT_S) -> list[dict[str, Any]]:
+def list_jobs(upstream: Upstream, *, limit: int = 50, timeout: float = DEFAULT_TIMEOUT_S) -> list[dict[str, Any]]:
     """The instance's job list, newest first."""
     query = urllib.parse.urlencode({"sort_by": "created_at", "sort_order": "desc", "limit": limit})
-    doc = _expect_ok(*_request(sock_path, "GET", f"/api/jobs?{query}", timeout=timeout), "GET /api/jobs")
+    doc = _expect_ok(*_request(upstream, "GET", f"/api/jobs?{query}", timeout=timeout), "GET /api/jobs")
     jobs = doc.get("jobs") if isinstance(doc, dict) else None
     if not isinstance(jobs, list):
         raise ComfyApiError("GET /api/jobs 未返回 jobs 列表")
     return [job for job in jobs if isinstance(job, dict)]
+
+
+def _job_path(job_id: str) -> str:
+    return f"/api/jobs/{urllib.parse.quote(job_id, safe='')}"
+
+
+def get_job(upstream: Upstream, job_id: str, *, timeout: float = DEFAULT_TIMEOUT_S) -> dict[str, Any]:
+    """One job. A finished one carries `workflow` ({prompt, extra_data}), `outputs`, and `execution_status`;
+    a queued or running one carries neither the prompt nor its extra_data (the queue has them)."""
+    status, doc, raw = _request(upstream, "GET", _job_path(job_id), timeout=timeout)
+    if status == 404:
+        raise JobNotFound(f"实例上没有任务 {job_id}")
+    doc = _expect_ok(status, doc, raw, f"GET {_job_path(job_id)}")
+    if not isinstance(doc, dict):
+        raise ComfyApiError(f"GET {_job_path(job_id)} 未返回任务对象")
+    return doc
+
+
+def cancel_job(upstream: Upstream, job_id: str, *, timeout: float = DEFAULT_TIMEOUT_S) -> bool:
+    """Interrupt a running job or dequeue a pending one; False when there was nothing to cancel."""
+    path = f"{_job_path(job_id)}/cancel"
+    doc = _expect_ok(*_request(upstream, "POST", path, timeout=timeout), f"POST {path}")
+    cancelled = doc.get("cancelled") if isinstance(doc, dict) else None
+    if not isinstance(cancelled, bool):
+        raise ComfyApiError(f"POST {path} 未返回 cancelled：{json.dumps(doc, ensure_ascii=False)[:200]}")
+    return cancelled
+
+
+def delete_history(upstream: Upstream, ids: Sequence[str], *, timeout: float = DEFAULT_TIMEOUT_S) -> None:
+    """Drop these jobs from the history (their output files stay); the queue is not touched."""
+    status, _doc, raw = _request(upstream, "POST", "/history", {"delete": list(ids)}, timeout=timeout)
+    _expect_done(status, raw, "POST /history")
+
+
+def clear_history(upstream: Upstream, *, timeout: float = DEFAULT_TIMEOUT_S) -> None:
+    """Drop the whole history (output files stay); queued and running jobs are not touched."""
+    status, _doc, raw = _request(upstream, "POST", "/history", {"clear": True}, timeout=timeout)
+    _expect_done(status, raw, "POST /history")
+
+
+def _names(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError(f"expected a list of file names, got {value!r}")
+    return tuple(value)
+
+
+def _deleted_record(item: Any) -> DeletedRecord:
+    if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not isinstance(item.get("record"), bool):
+        raise ValueError(f"expected {{id, record, deleted, missing, refused}}, got {item!r}")
+    refused = item.get("refused")
+    if not isinstance(refused, list) or not all(isinstance(r, dict) and isinstance(r.get("file"), str) and isinstance(r.get("reason"), str) for r in refused):
+        raise ValueError(f"expected refused as [{{file, reason}}], got {refused!r}")
+    return DeletedRecord(
+        id=item["id"], record=item["record"], deleted=_names(item.get("deleted")), missing=_names(item.get("missing")),
+        refused=tuple((r["file"], r["reason"]) for r in refused),
+    )
+
+
+def _delete_with_outputs(upstream: Upstream, path: str, body: Any, *, timeout: float) -> list[DeletedRecord]:
+    status, doc, raw = _request(upstream, "POST", path, body, timeout=timeout)
+    if status in (404, 405):
+        raise RouteMissing(f"实例没有 POST {path}（HTTP {status}）")
+    doc = _expect_ok(status, doc, raw, f"POST {path}")
+    results = doc.get("results") if isinstance(doc, dict) else None
+    try:
+        if not isinstance(results, list):
+            raise ValueError("no results list")
+        return [_deleted_record(item) for item in results]
+    except ValueError as exc:
+        raise ComfyApiError(f"POST {path} 的应答无法识别（{exc}）：{raw.strip()[:300]}") from exc
+
+
+def delete_with_outputs(upstream: Upstream, ids: Sequence[str], *, timeout: float = DEFAULT_TIMEOUT_S) -> list[DeletedRecord]:
+    """Delete these records and the files they saved, one result per id; RouteMissing when the instance cannot."""
+    return _delete_with_outputs(upstream, DELETE_PATH, {"ids": list(ids)}, timeout=timeout)
+
+
+def clear_with_outputs(upstream: Upstream, *, timeout: float = DEFAULT_TIMEOUT_S) -> list[DeletedRecord]:
+    """Delete every record and the files they saved (queued and running jobs are not touched); RouteMissing when
+    the instance cannot."""
+    return _delete_with_outputs(upstream, CLEAR_PATH, {}, timeout=timeout)
+
+
+def free_memory(upstream: Upstream, *, timeout: float = DEFAULT_TIMEOUT_S) -> None:
+    """Ask ComfyUI to unload its models and free the memory they hold; it does so once no job runs."""
+    status, _doc, raw = _request(upstream, "POST", "/free", {"unload_models": True, "free_memory": True}, timeout=timeout)
+    _expect_done(status, raw, "POST /free")
+
+
+def _queue_items(doc: dict[str, Any], key: str) -> tuple[QueueItem, ...]:
+    items = []
+    for entry in doc.get(key) or []:
+        # [number, prompt_id, prompt, extra_data, outputs_to_execute] (the sensitive part is already removed)
+        if not isinstance(entry, list) or len(entry) < 4 or not isinstance(entry[1], str):
+            raise ComfyApiError(f"GET /queue 的 {key} 里有无法识别的项：{str(entry)[:200]}")
+        prompt, extra = entry[2], entry[3]
+        items.append(QueueItem(id=entry[1], prompt=prompt if isinstance(prompt, dict) else {}, extra_data=extra if isinstance(extra, dict) else {}))
+    return tuple(items)
+
+
+def queue(upstream: Upstream, *, timeout: float = DEFAULT_TIMEOUT_S) -> QueueState:
+    """The running and the pending prompts."""
+    doc = _expect_ok(*_request(upstream, "GET", "/queue", timeout=timeout), "GET /queue")
+    if not isinstance(doc, dict):
+        raise ComfyApiError("GET /queue 未返回队列对象")
+    return QueueState(running=_queue_items(doc, "queue_running"), pending=_queue_items(doc, "queue_pending"))
+
+
+def queue_counts(upstream: Upstream, *, timeout: float = DEFAULT_TIMEOUT_S) -> tuple[int, int]:
+    """(running, pending) prompt counts."""
+    state = queue(upstream, timeout=timeout)
+    return len(state.running), len(state.pending)
+
+
+def system_stats(upstream: Upstream, *, timeout: float = DEFAULT_TIMEOUT_S) -> DeviceInfo:
+    """The device ComfyUI computes on (the first it lists): its name and total memory."""
+    doc = _expect_ok(*_request(upstream, "GET", "/system_stats", timeout=timeout), "GET /system_stats")
+    devices = doc.get("devices") if isinstance(doc, dict) else None
+    first = devices[0] if isinstance(devices, list) and devices else None
+    total = first.get("vram_total") if isinstance(first, dict) else None
+    if not isinstance(first, dict) or not isinstance(first.get("name"), str) or isinstance(total, bool) or not isinstance(total, (int, float)):
+        raise ComfyApiError(f"GET /system_stats 没有可用的设备信息：{json.dumps(devices, ensure_ascii=False)[:200]}")
+    return DeviceInfo(name=device_name(first["name"]), vram_total=int(total))

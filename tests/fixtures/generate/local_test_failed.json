@@ -1,0 +1,6 @@
+{
+  "ok": false,
+  "reason": "无法连接 http://127.0.0.1:8188：实例不可达（GET /queue）：[Errno 111] Connection refused",
+  "gpu": null,
+  "vram_gib": null
+}

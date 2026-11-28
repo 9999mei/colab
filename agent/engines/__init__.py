@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import signal
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Callable
@@ -10,6 +13,19 @@ from agent.plan import InstancePlan
 
 
 HEALTH_PROBE_TIMEOUT_S = 3.0
+STOP_WAIT_S = 5.0  # for the main process after SIGTERM, then again after SIGKILL
+EXIT_POLL_S = 0.1  # how often stop() looks whether the main process has exited
+
+
+def pid_exists(pid: int) -> bool:
+    """True when some process (of any user) has this pid."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 class DeterministicFailure(RuntimeError):
@@ -30,6 +46,26 @@ def probe_http_health(urlopen_fn: Callable[..., Any], url: str) -> str | None:
 
 class Engine(ABC):
     name: str
+    # How a started instance's process and its group are looked at and signalled; tests replace these.
+    getpgid_fn: Callable[[int], int] = staticmethod(os.getpgid)
+    killpg_fn: Callable[[int, int], None] = staticmethod(os.killpg)
+    waitid_fn: Callable[[int, int, int], Any] = staticmethod(os.waitid)
+    pid_exists_fn: Callable[[int], bool] = staticmethod(pid_exists)
+
+    def __init__(self) -> None:
+        self._groups: dict[int, int] = {}  # pid of a started instance's process -> the process group it leads
+
+    def record_group(self, proc: Any) -> None:
+        """Right after a started instance's process was spawned (agent/main.py deploy_instances), while its pid is
+        certainly that process's: the process group it leads, when the engine started it in a group of its own
+        (start_new_session=True: the group's id is its pid), is the group stop() may signal; a process that does
+        not lead its own group is signalled alone."""
+        try:
+            pgid = self.getpgid_fn(proc.pid)
+        except ProcessLookupError:
+            return
+        if pgid == proc.pid:
+            self._groups[proc.pid] = pgid
 
     @abstractmethod
     def steps(self, instances: list[InstancePlan]) -> list[dict[str, Any]]:
@@ -136,20 +172,58 @@ class Engine(ABC):
         proc: Any,
         log_fn: Callable[[str], None] = lambda _m: None,
     ) -> None:
-        """Stop a spawned engine process cleanly."""
+        """End a started instance and, when the group it leads was recorded at spawn (record_group), every process
+        of that group (vLLM's worker processes hold GPU memory of their own and can outlive the main process):
+        SIGTERM, SIGKILL when the main process has not exited within STOP_WAIT_S, then SIGKILL to what is left of
+        the group. A group is signalled only while its id is certainly still that group's: before the main process
+        is reaped (an exited but unreaped process keeps its pid, so the group's id cannot be given out again), or,
+        once a health poll has reaped it, when no process has that pid (Linux does not give out the id of a group
+        with a live member; a process with that pid is a new one that took the free number)."""
         del inst
         if proc is None:
             return
+        pgid = self._groups.pop(proc.pid, None)
         try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5.0)
-                except Exception:  # noqa: BLE001
-                    proc.kill()
-                    proc.wait(timeout=5.0)
+            if proc.returncode is None:  # not reaped yet
+                self._signal(proc, pgid, signal.SIGTERM)
+                if not self._exited_unreaped(proc, STOP_WAIT_S):
+                    self._signal(proc, pgid, signal.SIGKILL)
+                    self._exited_unreaped(proc, STOP_WAIT_S)
+                if pgid is not None:
+                    self._killpg(pgid, signal.SIGKILL)  # the rest of the group, while its leader still holds the id
+                proc.wait(timeout=STOP_WAIT_S)
+            elif pgid is not None:
+                if self.pid_exists_fn(pgid):
+                    log_fn(f"实例主进程 {pgid} 已结束，该进程号已属于另一个进程：不向进程组 {pgid} 发送信号")
+                else:
+                    self._killpg(pgid, signal.SIGKILL)
         except Exception as exc:  # noqa: BLE001
             log_fn(f"停止引擎子进程时忽略异常：{exc}")
+
+    def _exited_unreaped(self, proc: Any, timeout_s: float) -> bool:
+        """Whether the main process exits within timeout_s, looked at without reaping it (WNOWAIT)."""
+        give_up_at = time.monotonic() + timeout_s
+        while self.waitid_fn(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+            if time.monotonic() >= give_up_at:
+                return False
+            time.sleep(EXIT_POLL_S)
+        return True
+
+    def _signal(self, proc: Any, pgid: int | None, sig: int) -> None:
+        """The instance's group when it leads a recorded one, else its process alone (not reaped: its pid is its own)."""
+        if pgid is not None:
+            self._killpg(pgid, sig)
+            return
+        try:
+            proc.send_signal(sig)
+        except ProcessLookupError:
+            pass
+
+    def _killpg(self, pgid: int, sig: int) -> None:
+        try:
+            self.killpg_fn(pgid, sig)
+        except ProcessLookupError:
+            pass  # no process of the group is left
 
 
 ENGINE_REGISTRY: dict[str, type[Engine]] = {}

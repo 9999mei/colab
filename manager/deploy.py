@@ -17,15 +17,17 @@ from typing import Any, TypeVar
 
 from manager import agent_launch, allocation, colab_cmd, colab_lib, deploy_models, placement, procs, release, vm
 from manager.accounts import AccountManager
-from manager.catalog import CatalogStore, GpuSpec
+from manager.catalog import CatalogStore, GpuSpec, ModelEntry
 from manager.colab_lib import AuthExpiredError, CcuSnapshot, ServerAssignment
 from manager.config import Config
 from manager.contract import (
+    ActionView,
     AllocatingView,
     AllocationWaitReason,
     ApiError,
     AuthStatus,
     ErrorCode,
+    FitView,
     IdleMinutes,
     InstanceState,
     LogSource,
@@ -35,12 +37,16 @@ from manager.contract import (
     MachineView,
     ModelKind,
     PresetDraft,
+    SwitchStep,
     TERMINAL_PHASES,
 )
 from manager.deploy_models import (
     IDENTITY_TIMEOUT_S,
+    SWITCH_ABORTED,
+    SWITCH_FAILED,
     MachineInstanceRecord,
     MachineRecord,
+    SwitchState,
     TakeoverFacts,
     format_step_label,
     verify_comfyui_identity,
@@ -75,6 +81,9 @@ HEARTBEAT_STALE_S = 90.0
 # Why nothing on the VM will release a machine whose bootstrap failed (the failure texts, _fail_before_agent).
 NO_AGENT_ON_VM = "VM 上没有运行中的代理"
 OWN_AGENT_NOT_STARTED = "本次部署的代理未启动"  # another deployment's agent runs there: not "no agent"
+# How a failure of a model switch ends (README 更换模型): nothing releases the machine automatically.
+SWITCH_KEPT = "不会空闲释放：机器保留，仍在计费，请重新选择模型或停止"
+SWITCH_KEPT_AGENT = "更换模型后的部署就绪前不自动释放：机器保留，仍在计费，请重新选择模型或停止"
 # The bootstrap's connection is retried while the CLI says the machine's one SSH session is taken
 # (colab_cmd.ssh_slot_busy): Colab may free a closed session's slot only seconds later (mapping §3.5a).
 SLOT_RETRY_INTERVAL_S = 5.0
@@ -114,6 +123,43 @@ class EndpointHeld(RuntimeError):
 
 class PersistedRecordError(RuntimeError):
     """A machine record in the state file cannot be read; the manager does not start on it."""
+
+
+def switch_aborted_message(why: str, *, stop_request: str | None = None) -> str:
+    """The alert of a machine whose switch was abandoned before anything of its old deployment was changed.
+    `stop_request`: None when no stop request is left on the VM (none was written, or it was withdrawn); else why
+    it could not be withdrawn, so the old agent may still stop later (observe_probe then keeps the machine)."""
+    if stop_request is None:
+        return f"更换模型未进行：{why}；原部署保持不变"
+    return (
+        f"更换模型未进行：{why}；停止请求未能撤回（{stop_request}），旧模型的代理之后仍可能停止，"
+        "届时机器保留并提醒"
+    )
+
+
+def deploy_refused(fit_view: FitView) -> ApiError:
+    """The one refusal of a deployment (or a model switch) whose check did not pass."""
+    return ApiError(
+        ErrorCode.deploy_refused,
+        "部署前检查未通过：" + "；".join(r.message for r in fit_view.reasons),
+        details=fit_view.model_dump(mode="json"),
+    )
+
+
+def instance_records(entries: Sequence[ModelEntry]) -> list[MachineInstanceRecord]:
+    """The records of a machine's planned instances, in plan order (ports from 8001)."""
+    return [
+        MachineInstanceRecord(
+            index=i,
+            entry_id=e.id,
+            name=e.name,
+            kind=e.kind,
+            served_name=e.served_name,
+            port=8001 + i,
+            max_model_len=e.engine_args.get("max_model_len") if e.kind == ModelKind.llm else None,
+        )
+        for i, e in enumerate(entries)
+    ]
 
 
 class DeployManager:
@@ -429,6 +475,11 @@ class DeployManager:
             with self._lock:
                 self._releasing_unmanaged.discard((norm, endpoint))
 
+    @property
+    def spawns_workers(self) -> bool:
+        """Whether machine workers run on threads of their own (False: in the caller, as tests drive them)."""
+        return self._spawn_workers
+
     def is_bootstrapping(self, machine_id: str) -> bool:
         """True while a newly allocated machine is opening SSH master and starting its VM agent."""
         with self._lock:
@@ -577,11 +628,7 @@ class DeployManager:
             measured=measured,
         )
         if not fit_view.ok:
-            raise ApiError(
-                ErrorCode.deploy_refused,
-                "部署前检查未通过：" + "；".join(r.message for r in fit_view.reasons),
-                details=fit_view.model_dump(mode="json"),
-            )
+            raise deploy_refused(fit_view)
         assert catalog is not None
 
         # Precompute account overlaps and start balances BEFORE entering JsonStore._lock
@@ -638,20 +685,7 @@ class DeployManager:
                     engines=catalog.engines,
                     idle_minutes=draft.idle_minutes,
                 )
-                instances = [
-                    MachineInstanceRecord(
-                        index=i,
-                        entry_id=e.id,
-                        name=e.name,
-                        kind=e.kind,
-                        served_name=e.served_name,
-                        port=8001 + i,
-                        max_model_len=e.engine_args.get("max_model_len")
-                        if e.kind == ModelKind.llm
-                        else None,
-                    )
-                    for i, e in enumerate(entries)
-                ]
+                instances = instance_records(entries)
                 bal = acct_balances.get(pm.account)
                 staged[mid] = MachineRecord(
                     id=mid,
@@ -854,10 +888,10 @@ class DeployManager:
         try:
             res = run()
         except Exception as exc:  # noqa: BLE001 - shown on the record; the machine, if claimed, is released
-            res = allocation.AllocationResult(ok=False, error=self._converted(machine_id, "申请过程出错", exc))
+            res = allocation.AllocationResult(ok=False, error=self.converted(machine_id, "申请过程出错", exc))
         self._complete_allocation_and_bootstrap(machine_id, res)
 
-    def _converted(self, machine_id: str, what: str, exc: Exception) -> str:
+    def converted(self, machine_id: str, what: str, exc: Exception) -> str:
         """The one place a worker's exception becomes its record's text: the traceback goes to stderr as an
         unhandled error's would, one line to the machine log; returns the text for the record."""
         text = f"{what}：{type(exc).__name__}: {exc}"
@@ -994,12 +1028,15 @@ class DeployManager:
                 self._adopt_fn(self._config.account_sessions_path(rec.account), rec.session_name, adopt)
             self._bootstrap_steps(machine_id)
         except Exception as exc:  # noqa: BLE001 - a worker never ends without its record ending
-            self._fail_before_agent(machine_id, self._converted(machine_id, "初始化 VM 失败", exc), deterministic=False)
+            self._fail_before_agent(machine_id, self.converted(machine_id, "初始化 VM 失败", exc), deterministic=False)
         finally:
             with self._lock:
                 self._bootstrapping.discard(machine_id)
 
-    def _bootstrap_steps(self, machine_id: str) -> None:
+    def _bootstrap_steps(self, machine_id: str, *, reuse_connection: bool = False) -> None:
+        """Upload and launch the record's deployment. A fresh machine gets its SSH connection opened; a switch
+        (`reuse_connection`) uses the machine's open one, reconnected only when it is gone: opening a second
+        master would ask Colab for a second SSH session, which it refuses while the first holds the slot."""
         rec = self.get_record(machine_id)
         if not rec.endpoint or not rec.plan:
             return
@@ -1020,6 +1057,9 @@ class DeployManager:
         connect_lock = self._machine_lock(self._connect_locks, machine_id)
 
         def open_master() -> None:
+            if reuse_connection:
+                self.ensure_connection(machine_id)
+                return
             with connect_lock:
                 self._open_master_when_the_slot_is_free(machine_id, target, proof)
 
@@ -1033,7 +1073,7 @@ class DeployManager:
                 rec.plan,
                 extra_files=extra_files or None,
             )
-            self._record_workflow_hashes(machine_id, extra_files)
+            self._record_upload(machine_id, extra_files)
             self.append_log(machine_id, LogSource.local, "本机", "已上传代理包")
             launched = self._launch_agent(rec, target, open_master)
         except Exception as exc:  # noqa: BLE001
@@ -1082,15 +1122,17 @@ class DeployManager:
                 rec.id, LogSource.local, "本机", f"已清除 VM 上另一个部署留下的代理目录内容：{list(cleared.removed)}"
             )
 
-    def _record_workflow_hashes(self, machine_id: str, extra_files: dict[str, bytes]) -> None:
-        """The sha256 of each workflow just uploaded, from the bundle's manifest; a bundle without one
-        (no bundled assets) records {}, which marks the machine as deployed by this version."""
+    def _record_upload(self, machine_id: str, extra_files: dict[str, bytes]) -> None:
+        """What the upload just done says of the deployment: the sha256 of each workflow, from the bundle's
+        manifest (a bundle without one, no bundled assets, records {}, which marks the machine as deployed by
+        this version), and that its agent ends on a stop request (更换模型)."""
         raw = extra_files.get(vm.COMFY_MANIFEST_ARCNAME)
         hashes = dict(json.loads(raw.decode("utf-8"))["workflows"]) if raw is not None else {}
         with self._lock:
             m = self._machines.get(machine_id)
             if m is not None and m.phase not in TERMINAL_PHASES:
                 m.workflow_sha256 = hashes
+                m.agent_stops = True
                 self._persist_locked()
 
     def _launch_agent(
@@ -1128,6 +1170,21 @@ class DeployManager:
             if getattr(proc, "pid", None):
                 procs.terminate_verified(int(proc.pid), ["exec", rec.session_name], kill_pg=True)
 
+        return agent_launch.launch_agent(
+            deployment_id=rec.deployment_id,
+            exec_log=exec_log,
+            start_fn=start,
+            keep_fn=keep,
+            stop_fn=stop,
+            probe_fn=self._look_fn(target, open_master),
+            log_fn=lambda msg: self.append_log(machine_id, LogSource.local, "本机", msg),
+            wait_fn=lambda s: self._wait_fn(cancel_ev, s),
+            clock_fn=self._clock,
+        )
+
+    def _look_fn(self, target: MachineSshTarget, open_master: Callable[[], None]) -> Callable[[], VmStatus]:
+        """How a launch looks at the agent's status file (agent_launch probe_fn)."""
+
         def look() -> VmStatus:
             # Only a look is evidence about the agent; a connection that is gone is reopened, not judged.
             try:
@@ -1145,17 +1202,7 @@ class DeployManager:
             except (MasterMissing, subprocess.TimeoutExpired) as exc:
                 raise agent_launch.CannotLook(f"重新建立 SSH 主连接后仍无法读取状态文件：{exc}") from exc
 
-        return agent_launch.launch_agent(
-            deployment_id=rec.deployment_id,
-            exec_log=exec_log,
-            start_fn=start,
-            keep_fn=keep,
-            stop_fn=stop,
-            probe_fn=look,
-            log_fn=lambda msg: self.append_log(machine_id, LogSource.local, "本机", msg),
-            wait_fn=lambda s: self._wait_fn(cancel_ev, s),
-            clock_fn=self._clock,
-        )
+        return look
 
     def _fail_unbuildable_plan(self, machine_id: str, exc: Exception) -> None:
         self.append_log(machine_id, LogSource.local, "本机", f"无法从保存的部署计划打包内置节点与工作流：{exc}")
@@ -1170,24 +1217,38 @@ class DeployManager:
         release of any kind (README). `deterministic` keeps the agent's meaning: the same deployment would
         fail again (an unbuildable plan), released as deterministic_failure; any other cause (a launch, an
         upload, an SSH connection) is released as not_serving, the agent's own name for a deployment that
-        will not serve. The failure text ends with what became of the machine, from the release's result."""
+        will not serve. The failure text ends with what became of the machine, from the release's result.
+        A switch's new deployment is never released before it is ready (README 更换模型), so it is kept and
+        alerts; a kept machine has no agent of this deployment, so a switch has nothing to stop there."""
         with self._lock:
             m = self._machines.get(machine_id)
             if m is None or m.phase != MachinePhase.deploying:
                 return
-            if m.idle_minutes == 0:
-                outcome = f"{situation}；空闲释放为 0，机器保留并持续计费，请手动停止"
+            switching = m.switch is not None and m.switch.describes(m)
+            kept = switching or m.idle_minutes == 0
+            if kept:
+                if switching:
+                    outcome = f"{situation}，{SWITCH_KEPT}"
+                    m.switch = replace(m.switch, step=SWITCH_FAILED)
+                else:
+                    outcome = f"{situation}；空闲释放为 0，机器保留并持续计费，请手动停止"
                 m.failure = {"message": f"{message}（{outcome}）", "deterministic": deterministic, "auto_release_at": None}
                 m.phase = MachinePhase.failed
+                m.no_agent = True
+                notify = ("Colab 机器更换模型失败", f"{m.preset_name} {machine_id}：{m.failure['message']}") if switching else None
                 self._persist_locked()
                 self._republish_routes()
-                return
-            m.failure = {
-                "message": f"{message}（{situation}，正在通过停止流程释放机器）",
-                "deterministic": deterministic,
-                "auto_release_at": None,
-            }
-            self._persist_locked()
+            else:
+                m.failure = {
+                    "message": f"{message}（{situation}，正在通过停止流程释放机器）",
+                    "deterministic": deterministic,
+                    "auto_release_at": None,
+                }
+                self._persist_locked()
+        if kept:
+            if notify is not None:
+                self._notify(*notify)
+            return
         # The release makes network calls, so it runs only after the lock is left.
         reason = "deterministic_failure" if deterministic else "not_serving"
         self.stop_machine(machine_id, reason=reason, async_run=False)
@@ -1302,14 +1363,21 @@ class DeployManager:
         need_forwards = False
         entered_failed = False
         notify_task_lost: tuple[str, str] | None = None
+        notify_switch: tuple[str, str] | None = None
+        switch_done = False
+        agent_back = False
         age = self._clock() - status.updated_at
 
         with self._lock:
             m = self._machines.get(machine_id)
             if m is None or m.phase in TERMINAL_PHASES or m.phase == MachinePhase.releasing:
                 return
+            if machine_id in self._bootstrapping:  # its bootstrap or switch owns it (a probe begun before it began)
+                return
             if status.deployment_id != m.deployment_id:
                 return
+            if m.no_agent and (age > HEARTBEAT_STALE_S or status.phase == "stopped"):
+                return  # no agent of this deployment runs there: its last status says nothing new
 
             if age > HEARTBEAT_STALE_S:
                 was_task_lost = m.alert is not None and m.alert.kind == MachineAlert.task_lost
@@ -1327,6 +1395,9 @@ class DeployManager:
                         f"{m.preset_name} {machine_id}：{msg}",
                     )
             else:
+                if m.no_agent:
+                    self._agent_runs_after_all_locked(m)
+                    agent_back = True
                 prev_phase = m.phase
                 m.data_at = status.updated_at
                 m.steps = list(status.steps)
@@ -1356,7 +1427,25 @@ class DeployManager:
                     if mi.state == InstanceState.ready and not mi.forward_ready:
                         need_forwards = True
 
-                if status.phase == "failed":
+                # the switch whose new deployment this status is (in progress, or kept after its failure)
+                own_switch = m.switch if m.switch is not None and m.switch.describes(m) else None
+                if status.phase == "stopped":
+                    # A stop request is written only by a switch; outside one (its stopping step owns the record) it
+                    # is the request of a switch abandoned while the agent was already ending: that switch failed.
+                    entered_failed = m.phase != MachinePhase.failed
+                    m.phase = MachinePhase.failed
+                    m.no_agent = True
+                    for mi in m.instances:
+                        mi.forward_ready = False
+                    if m.switch is not None and m.switch.step == SWITCH_ABORTED:
+                        m.switch = replace(m.switch, step=SWITCH_FAILED)
+                    if m.alert is not None and m.alert.kind == MachineAlert.switch_aborted:
+                        m.alert = None  # it said the old deployment stays: no longer true
+                    held = f"：{status.error}" if status.error else ""
+                    message = f"更换模型放弃后，VM 上的代理仍按停止请求结束了实例{held}（{NO_AGENT_ON_VM}，{SWITCH_KEPT}）"
+                    m.failure = {"message": message, "deterministic": False, "auto_release_at": None}
+                    notify_switch = ("Colab 机器更换模型失败", f"{m.preset_name} {machine_id}：{message}")
+                elif status.phase == "failed":
                     m.phase = MachinePhase.failed
                     auto_at: float | None = None
                     if m.idle_minutes > 0:
@@ -1369,8 +1458,15 @@ class DeployManager:
                             auto_at = float(prev_auto)
                         else:
                             auto_at = status.updated_at + delay_s
+                    message = status.error or "部署失败"
+                    if own_switch is not None:
+                        if auto_at is None:  # its agent releases nothing before it is ready (release_policy after_ready)
+                            message = f"{message}（{SWITCH_KEPT_AGENT}）"
+                        if own_switch.in_progress:
+                            m.switch = replace(own_switch, step=SWITCH_FAILED)
+                            notify_switch = ("Colab 机器更换模型失败", f"{m.preset_name} {machine_id}：{message}")
                     m.failure = {
-                        "message": status.error or "部署失败",
+                        "message": message,
                         "deterministic": status.deterministic,
                         "auto_release_at": auto_at,
                     }
@@ -1378,6 +1474,9 @@ class DeployManager:
                 elif status.phase == "ready":
                     if all(x.state == InstanceState.ready and x.forward_ready for x in m.instances):
                         m.phase = MachinePhase.running
+                    if own_switch is not None:  # the switch is done: its agent put the chosen idle release in force
+                        m.switch = None
+                        switch_done = True
                 self._persist_locked()
                 self._republish_routes()
 
@@ -1385,10 +1484,26 @@ class DeployManager:
             if notify_task_lost is not None:
                 self._notify(notify_task_lost[0], notify_task_lost[1])
             return
+        if agent_back:
+            self.append_log(machine_id, LogSource.local, "本机", "这台机器上本次部署的代理仍在运行：按它的状态继续")
+        if notify_switch is not None:
+            self._notify(*notify_switch)
         if entered_failed:
             self.sync_vm_logs(machine_id)
+        if switch_done:
+            self.append_log(machine_id, LogSource.local, "本机", "更换模型完成：新模型已就绪，空闲释放由机器上的代理启用")
         if need_forwards:
             self._ensure_forwards(machine_id)
+
+    def _agent_runs_after_all_locked(self, m: MachineRecord) -> None:
+        """A fresh status of the record's own deployment while it was kept as having no agent there (a launch the
+        manager could not see, a reconnect that failed): its agent runs after all, so the record follows it again,
+        as deploying until its status says more; a failed switch of this deployment is in progress again."""
+        m.no_agent = False
+        m.failure = None
+        m.phase = MachinePhase.deploying
+        if m.switch is not None and m.switch.step == SWITCH_FAILED and m.switch.describes(m):
+            m.switch = replace(m.switch, step=SwitchStep.deploying.value)
 
     def observe_probe_unreachable(self, machine_id: str, message: str) -> None:
         with self._lock:
@@ -1592,6 +1707,11 @@ class DeployManager:
                     _resume_alloc()
                 continue
 
+            if rec.switch is not None and rec.switch.in_progress and rec.phase == MachinePhase.deploying:
+                with self._lock:  # finished by its switch (manager/switch.py resume); the monitor leaves it alone
+                    self._bootstrapping.add(rec.id)
+                continue
+
             if rec.phase in {MachinePhase.deploying, MachinePhase.running, MachinePhase.failed} and rec.endpoint:
                 target = self.ssh_target_for(rec)
                 if not self._ssh.check(target):
@@ -1674,7 +1794,7 @@ class DeployManager:
                 remove_local_fn=self._remove_local_fn,
             )
         except Exception as exc:  # noqa: BLE001 - shown as the release's error
-            res = release.StopResult(ok=False, error=self._converted(machine_id, "释放过程出错", exc))
+            res = release.StopResult(ok=False, error=self.converted(machine_id, "释放过程出错", exc))
         if res.assignments_after is not None:
             self._accounts.record_facts(rec.account, assignments=list(res.assignments_after))
         if res.auth_expired:
@@ -1757,6 +1877,13 @@ class DeployManager:
         rec = self.get_record(machine_id)
         if rec.phase not in {MachinePhase.deploying, MachinePhase.running, MachinePhase.failed}:
             raise ApiError(ErrorCode.not_running, f"机器 {machine_id} 当前不在运行中，无法修改空闲释放时间")
+        if rec.switch is not None and rec.switch.in_progress:  # its new deployment gets the chosen one when ready
+            raise ApiError(ErrorCode.not_running, f"机器 {machine_id} 正在更换模型，完成后再修改空闲释放时间")
+        if rec.no_agent:  # an idle-minutes file there would be read by no one
+            raise ApiError(
+                ErrorCode.not_running,
+                f"机器 {machine_id} 上没有运行中的代理，空闲释放不会生效：请重新选择模型，或停止并释放这台机器",
+            )
         target = self.ssh_target_for(rec)
         try:
             vm.write_idle_minutes(self._ssh, target, idle_minutes, rec.deployment_id)
@@ -1797,7 +1924,190 @@ class DeployManager:
                 f"清理冒烟产物失败（已忽略）：{exc}",
             )
 
-    def build_machine_views(self, extras_fn: deploy_models.InstanceExtras) -> list[MachineView]:
+    def build_machine_views(
+        self, extras_fn: deploy_models.InstanceExtras, switch_fn: Callable[[MachineRecord], ActionView]
+    ) -> list[MachineView]:
         return deploy_models.build_machine_views(
-            self.list_records(), label_fn=self._machine_label, extras_fn=extras_fn
+            self.list_records(), label_fn=self._machine_label, extras_fn=extras_fn, switch_fn=switch_fn
         )
+
+    # ---------------------------------------------------------------- 更换模型 (the record steps; manager/switch.py runs them)
+
+    def claim_switch(
+        self,
+        machine_id: str,
+        draft: PresetDraft,
+        judge: Callable[[MachineRecord], tuple[FitView, GpuSpec]],
+    ) -> None:
+        """Start a model switch in one step under the deploy lock: `judge` (the business layer's rule and fit,
+        raising when the machine may not switch) passes on the record as it is now; the new deployment is
+        planned on the judged figure with the chosen idle release under release_policy after_ready (its agent
+        releases nothing until every instance is ready, README 更换模型); the switch is recorded at step stopping,
+        the record goes deploying (every old name answers 部署中 at once) and is marked bootstrapping, so the
+        monitor leaves it to the switch."""
+        with self._lock:
+            m = self._machines.get(machine_id)
+            if m is None:
+                raise ApiError(ErrorCode.not_found, f"机器不存在：{machine_id}")
+            fit_view, figure = judge(MachineRecord.from_dict(m.to_dict()))
+            if not fit_view.ok:
+                raise deploy_refused(fit_view)
+            catalog = self._catalog_store.last_good
+            assert catalog is not None  # the fit refuses without a catalog
+            dep_id = secrets.token_hex(8)
+            entries = placement.order_entries([catalog.models[e] for e in draft.machines[0].models])
+            plan = placement.instance_plan(
+                machine_id=m.id, deployment_id=dep_id, gpu=figure, entries=entries, engines=catalog.engines,
+                idle_minutes=draft.idle_minutes, release_policy=vm.RELEASE_AFTER_READY,
+            )
+            m.switch = SwitchState(
+                from_deployment_id=m.deployment_id,
+                from_phase=m.phase,
+                from_failed_switch=m.switch is not None and not m.switch.in_progress,
+                from_models=tuple(i.name for i in m.instances),
+                to_models=tuple(e.name for e in entries),
+                deployment_id=dep_id,
+                plan=plan,
+                instances=tuple(instance_records(entries)),
+                name=draft.name,
+                idle_minutes=draft.idle_minutes,
+                step="stopping",
+                started_at=self._clock(),
+            )
+            m.phase = MachinePhase.deploying
+            if m.alert is not None and m.alert.kind == MachineAlert.switch_aborted:
+                m.alert = None
+            self._bootstrapping.add(machine_id)
+            self._persist_locked()
+            self._republish_routes()
+            text = f"开始更换模型：{'、'.join(m.switch.from_models)} → {'、'.join(m.switch.to_models)}（不释放机器）"
+        self.append_log(machine_id, LogSource.local, "本机", text)
+
+    def end_bootstrapping(self, machine_id: str) -> None:
+        with self._lock:
+            self._bootstrapping.discard(machine_id)
+
+    def wait_or_stopped(self, machine_id: str, seconds: float) -> bool:
+        """Wait `seconds` on the machine's stop; True when it was stopped meanwhile."""
+        return self._wait_fn(self._cancel_events.setdefault(machine_id, threading.Event()), seconds)
+
+    def ensure_connection(self, machine_id: str) -> None:
+        """The machine's SSH connection is open: kept when it answers, else restored through the fresh-list
+        reconnect (never a second master beside a live one)."""
+        rec = self.get_record(machine_id)
+        if self._ssh.check(self.ssh_target_for(rec)):
+            return
+        if not self.reconnect_machine(machine_id, ensure_forwards=False):
+            raise RuntimeError("SSH 主连接已断开，重新建立失败（原因见机器日志）")
+
+    def _switch_step_locked(self, machine_id: str, step: str) -> MachineRecord | None:
+        """The record when it is deploying with its switch at `step`, else None (stopped meanwhile, or done)."""
+        m = self._machines.get(machine_id)
+        if m is None or m.phase != MachinePhase.deploying or m.switch is None or m.switch.step != step:
+            return None
+        return m
+
+    def abort_switch(self, machine_id: str, message: str) -> None:
+        """The old agent did not stop (or began releasing the machine itself): the switch is abandoned, the record
+        goes back to its old deployment as it was, with `message` as its alert and a desktop notification; the
+        switch is kept as aborted (as failed when the record was a failed switch already), so a stop the old agent
+        still makes is known as this switch's failure (observe_probe)."""
+        with self._lock:
+            m = self._switch_step_locked(machine_id, "stopping")
+            if m is None:
+                return
+            state = m.switch
+            assert state is not None
+            m.phase = state.from_phase
+            m.switch = replace(state, step=SWITCH_FAILED if state.from_failed_switch else SWITCH_ABORTED)
+            m.alert = MachineAlertView(kind=MachineAlert.switch_aborted, message=message)
+            title, body = "Colab 机器更换模型未进行", f"{m.preset_name} {machine_id}：{message}"
+            self._persist_locked()
+            self._republish_routes()
+        self.append_log(machine_id, LogSource.local, "本机", message)
+        self._notify(title, body)
+
+    def fail_switch_stopped(self, machine_id: str, what: str) -> None:
+        """The old agent stopped, and then `what` (something still holds an instance port or GPU memory, or an
+        error): the new deployment is not started there; the machine is kept, with no agent on it, never back on
+        the old deployment."""
+        with self._lock:
+            m = self._switch_step_locked(machine_id, "stopping")
+            if m is None:
+                return
+            assert m.switch is not None
+            message = f"更换模型未完成：旧模型的代理已停止，{what}（{NO_AGENT_ON_VM}，{SWITCH_KEPT}）"
+            m.switch = replace(m.switch, step=SWITCH_FAILED)
+            m.phase = MachinePhase.failed
+            m.no_agent = True
+            m.failure = {"message": message, "deterministic": False, "auto_release_at": None}
+            for mi in m.instances:
+                mi.state = InstanceState.stopped
+                mi.forward_ready = False
+            title, body = "Colab 机器更换模型失败", f"{m.preset_name} {machine_id}：{message}"
+            self._persist_locked()
+            self._republish_routes()
+        self.append_log(machine_id, LogSource.local, "本机", message)
+        self._notify(title, body)
+
+    def commit_switch(self, machine_id: str) -> bool:
+        """Nothing of the old deployment runs any more: its forwards are cancelled, its launch process ended, and
+        the record moves to the new deployment (deploy_models.redeployed). False when the machine was stopped
+        meanwhile."""
+        with self._lock:
+            m = self._switch_step_locked(machine_id, "stopping")
+            if m is None:
+                return False
+            rec = MachineRecord.from_dict(m.to_dict())
+        target = self.ssh_target_for(rec)
+        for inst in rec.instances:
+            if inst.sock_path is None:
+                continue
+            try:
+                self._ssh.cancel_forward(target, Path(inst.sock_path), inst.port)
+            except (MasterMissing, SshCommandError, subprocess.TimeoutExpired) as exc:
+                self.append_log(machine_id, LogSource.local, "本机", f"取消旧转发 {inst.served_name} 失败（已忽略）：{exc}")
+                Path(inst.sock_path).unlink(missing_ok=True)
+        if rec.exec_pid is not None and rec.exec_pid > 0:
+            procs.terminate_verified(rec.exec_pid, ["exec", rec.session_name], kill_pg=True)
+        with self._lock:
+            m = self._switch_step_locked(machine_id, "stopping")
+            if m is None:
+                return False
+            self._machines[machine_id] = deploy_models.redeployed(m)
+            self._persist_locked()
+            self._republish_routes()
+        return True
+
+    def deploy_switched(self, machine_id: str) -> None:
+        """The switch's new deployment (step deploying): the bootstrap a fresh machine gets, on the machine's open
+        connection. After a restart with a launch of it already recorded, that launch's agent is looked for first,
+        as a launch is (agent_launch.await_recorded_launch): it may run, or still show up, and a second launch
+        would queue behind it in the kernel. Only when it does not show is that launch ended and the bootstrap
+        run."""
+        rec = self.get_record(machine_id)
+        if rec.switch is None or rec.switch.step != SwitchStep.deploying.value:
+            return
+        if rec.exec_pid is not None:
+            self.ensure_connection(machine_id)
+            cancel_ev = self._cancel_events.setdefault(machine_id, threading.Event())
+            seen = agent_launch.await_recorded_launch(
+                deployment_id=rec.deployment_id,
+                launch=agent_launch.RecordedLaunch(rec.exec_pid, rec.session_name),
+                probe_fn=self._look_fn(self.ssh_target_for(rec), lambda: self.ensure_connection(machine_id)),
+                log_fn=lambda msg: self.append_log(machine_id, LogSource.local, "本机", msg),
+                wait_fn=lambda sec: self._wait_fn(cancel_ev, sec),
+                clock_fn=self._clock,
+            )
+            if seen is not False:  # it runs (the monitor takes it from here), or the machine was stopped
+                return
+            procs.terminate_verified(rec.exec_pid, ["exec", rec.session_name], kill_pg=True)
+        try:
+            self._bootstrap_steps(machine_id, reuse_connection=True)
+        except Exception as exc:  # noqa: BLE001 - a worker never ends without its record ending
+            self._fail_before_agent(machine_id, self.converted(machine_id, "初始化 VM 失败", exc), deterministic=False)
+
+    def fail_switch_deploy(self, machine_id: str, text: str) -> None:
+        """An unexpected error in a switch's worker once its record moved to the new deployment: that deployment
+        failed before its agent (kept: README 更换模型)."""
+        self._fail_before_agent(machine_id, text, deterministic=False)

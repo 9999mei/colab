@@ -1,0 +1,51 @@
+{
+  "job": {
+    "id": "6a1f0c2e-0000-4000-8000-000000000014",
+    "status": "completed",
+    "ahead": null,
+    "create_time": 1795420000.0,
+    "start_time": 1795420001.0,
+    "end_time": 1795420141.0,
+    "error": null,
+    "media": {
+      "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=reference_00001_.png&subfolder=QwenImage&type=output",
+      "kind": "image"
+    },
+    "mode": "reference",
+    "mode_label": "参考生成",
+    "source_id": "6a1f0c2e-0000-4000-8000-0000000000ff"
+  },
+  "params": {
+    "prompt": "<image1> 里的人物站在 <image2> 的街头",
+    "images": [
+      {
+        "spec": "portrait.png",
+        "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=portrait.png&subfolder=&type=input"
+      },
+      {
+        "spec": "street.png",
+        "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=street.png&subfolder=&type=input"
+      }
+    ],
+    "ref_mode": "reference",
+    "mask": [],
+    "aspect_ratio": "3:4",
+    "upscale_4k": false,
+    "enhance": false,
+    "steps": 0,
+    "seed": -1
+  },
+  "reusable": {
+    "allowed": true,
+    "reason": null
+  },
+  "seed": 77001,
+  "width": 1760,
+  "height": 2368,
+  "steps": 25,
+  "submitter": "page",
+  "output": {
+    "spec": "QwenImage/reference_00001_.png [output]",
+    "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=reference_00001_.png&subfolder=QwenImage&type=output"
+  }
+}

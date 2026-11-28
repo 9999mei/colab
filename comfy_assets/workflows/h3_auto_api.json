@@ -32,7 +32,12 @@
   "class_type": "CLIPLoader",
   "_meta": {
    "title": "Text Encoder (Qwen3-VL 32B)",
-   "colab_stage": "编码提示词"
+   "colab_stage": "编码提示词",
+   "colab_weight": {
+    "role": "text_encoder",
+    "input": "clip_name",
+    "label": "文本编码器"
+   }
   },
   "inputs": {
    "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
@@ -44,7 +49,12 @@
   "class_type": "VAELoader",
   "_meta": {
    "title": "Video VAE",
-   "colab_stage": "编码提示词"
+   "colab_stage": "编码提示词",
+   "colab_weight": {
+    "role": "video_vae",
+    "input": "vae_name",
+    "label": "视频 VAE"
+   }
   },
   "inputs": {
    "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
@@ -54,7 +64,12 @@
   "class_type": "VAELoader",
   "_meta": {
    "title": "Sol-H3-VAE (Fast Decode)",
-   "colab_stage": "编码提示词"
+   "colab_stage": "编码提示词",
+   "colab_weight": {
+    "role": "sol_vae",
+    "input": "vae_name",
+    "label": "快速解码 VAE"
+   }
   },
   "inputs": {
    "vae_name": "minimax_h3_sol_vae_int8_convrot.safetensors"
@@ -64,7 +79,12 @@
   "class_type": "VAELoader",
   "_meta": {
    "title": "Audio VAE",
-   "colab_stage": "编码提示词"
+   "colab_stage": "编码提示词",
+   "colab_weight": {
+    "role": "audio_vae",
+    "input": "vae_name",
+    "label": "音频 VAE"
+   }
   },
   "inputs": {
    "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
@@ -74,7 +94,12 @@
   "class_type": "UNETLoader",
   "_meta": {
    "title": "Diffusion FL2VA",
-   "colab_stage": "采样（第一遍）"
+   "colab_stage": "采样（第一遍）",
+   "colab_weight": {
+    "role": "unet_fl2va",
+    "input": "unet_name",
+    "label": "扩散模型（首尾帧）"
+   }
   },
   "inputs": {
    "unet_name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
@@ -85,14 +110,19 @@
   "class_type": "LoraLoaderModelOnly",
   "_meta": {
    "title": "Turbo LoRA FL2VA",
-   "colab_stage": "采样（第一遍）"
+   "colab_stage": "采样（第一遍）",
+   "colab_weight": {
+    "role": "lora_fl2va",
+    "input": "lora_name",
+    "label": "加速 LoRA（首尾帧）"
+   }
   },
   "inputs": {
+   "lora_name": "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
    "model": [
     "unet_fl2va",
     0
    ],
-   "lora_name": "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
    "strength_model": [
     "router",
     15
@@ -103,7 +133,12 @@
   "class_type": "UNETLoader",
   "_meta": {
    "title": "Diffusion REF2VA",
-   "colab_stage": "采样（第一遍）"
+   "colab_stage": "采样（第一遍）",
+   "colab_weight": {
+    "role": "unet_ref2va",
+    "input": "unet_name",
+    "label": "扩散模型（参考）"
+   }
   },
   "inputs": {
    "unet_name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
@@ -114,14 +149,19 @@
   "class_type": "LoraLoaderModelOnly",
   "_meta": {
    "title": "Turbo LoRA REF2VA",
-   "colab_stage": "采样（第一遍）"
+   "colab_stage": "采样（第一遍）",
+   "colab_weight": {
+    "role": "lora_ref2va",
+    "input": "lora_name",
+    "label": "加速 LoRA（参考）"
+   }
   },
   "inputs": {
+   "lora_name": "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
    "model": [
     "unet_ref2va",
     0
    ],
-   "lora_name": "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
    "strength_model": [
     "router",
     15
@@ -214,7 +254,12 @@
   "class_type": "LoadDA3Model",
   "_meta": {
    "title": "Depth Anything 3",
-   "colab_stage": "采样（第一遍）"
+   "colab_stage": "采样（第一遍）",
+   "colab_weight": {
+    "role": "depth",
+    "input": "model_name",
+    "label": "深度估计模型"
+   }
   },
   "inputs": {
    "model_name": "depth_anything_3_mono_large.safetensors",
@@ -282,7 +327,12 @@
   "class_type": "ModelPatchLoader",
   "_meta": {
    "title": "Fun ControlNet Union 2.0",
-   "colab_stage": "采样（第一遍）"
+   "colab_stage": "采样（第一遍）",
+   "colab_weight": {
+    "role": "controlnet",
+    "input": "name",
+    "label": "控制网络"
+   }
   },
   "inputs": {
    "name": "minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors"
@@ -659,7 +709,12 @@
   "class_type": "LatentUpscaleModelLoader",
   "_meta": {
    "title": "H3 Latent Upscaler (3D conv)",
-   "colab_stage": "潜空间放大"
+   "colab_stage": "潜空间放大",
+   "colab_weight": {
+    "role": "upscaler",
+    "input": "model_name",
+    "label": "潜空间放大模型"
+   }
   },
   "inputs": {
    "model_name": "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"

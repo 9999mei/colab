@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 from typing import Any, Callable
 
+from scripts.gate.ui_js import q as _q, visible as _visible
+
 Shot = Callable[[str, int], None]
 
 INSPECT_WAIT_TEXT = "正在连接这台机器并检查硬件，通常约 40 秒，最长 3 分钟左右"
@@ -25,14 +27,6 @@ SUBMIT = "确定接管"
 TAKEOVER_TAG = "网页接管"
 ERRORS = ("error_unreachable", "error_forced_close", "error_releasing", "error_gone", "error_reauth", "error_upstream")
 MODAL = "#deploy-modal"
-
-
-def _q(selector: str) -> str:
-    return f"document.querySelector({json.dumps(selector)})"
-
-
-def _visible(selector: str) -> str:
-    return f"(() => {{ const e = {_q(selector)}; return Boolean(e) && !e.hidden && e.offsetParent !== null; }})()"
 
 
 class TakeoverChecks:

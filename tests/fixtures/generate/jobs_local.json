@@ -1,0 +1,139 @@
+{
+  "jobs": [
+    {
+      "id": "6a1f0c2e-0000-4000-8000-000000000010",
+      "status": "in_progress",
+      "ahead": 0,
+      "create_time": 1795420760.0,
+      "start_time": null,
+      "end_time": null,
+      "error": null,
+      "media": null,
+      "mode": null,
+      "mode_label": null,
+      "source_id": null
+    },
+    {
+      "id": "6a1f0c2e-0000-4000-8000-000000000011",
+      "status": "pending",
+      "ahead": 1,
+      "create_time": 1795420780.0,
+      "start_time": null,
+      "end_time": null,
+      "error": null,
+      "media": null,
+      "mode": null,
+      "mode_label": null,
+      "source_id": null
+    },
+    {
+      "id": "6a1f0c2e-0000-4000-8000-000000000012",
+      "status": "completed",
+      "ahead": null,
+      "create_time": 1795420500.0,
+      "start_time": 1795420501.0,
+      "end_time": 1795420596.0,
+      "error": null,
+      "media": {
+        "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=inpaint_00001_.png&subfolder=QwenImage&type=output",
+        "kind": "image"
+      },
+      "mode": "inpaint",
+      "mode_label": "局部重绘",
+      "source_id": "6a1f0c2e-0000-4000-8000-000000000016"
+    },
+    {
+      "id": "6a1f0c2e-0000-4000-8000-000000000013",
+      "status": "failed",
+      "ahead": null,
+      "create_time": 1795420280.0,
+      "start_time": 1795420281.0,
+      "end_time": 1795420293.0,
+      "error": "CUDA out of memory. Tried to allocate 3.50 GiB",
+      "media": null,
+      "mode": "edit",
+      "mode_label": "编辑",
+      "source_id": null
+    },
+    {
+      "id": "6a1f0c2e-0000-4000-8000-000000000014",
+      "status": "completed",
+      "ahead": null,
+      "create_time": 1795420000.0,
+      "start_time": 1795420001.0,
+      "end_time": 1795420141.0,
+      "error": null,
+      "media": {
+        "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=reference_00001_.png&subfolder=QwenImage&type=output",
+        "kind": "image"
+      },
+      "mode": "reference",
+      "mode_label": "参考生成",
+      "source_id": "6a1f0c2e-0000-4000-8000-0000000000ff"
+    },
+    {
+      "id": "6a1f0c2e-0000-4000-8000-000000000015",
+      "status": "completed",
+      "ahead": null,
+      "create_time": 1795419700.0,
+      "start_time": 1795419701.0,
+      "end_time": 1795419789.0,
+      "error": null,
+      "media": {
+        "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=edit_00001_.png&subfolder=QwenImage&type=output",
+        "kind": "image"
+      },
+      "mode": "edit",
+      "mode_label": "编辑",
+      "source_id": "6a1f0c2e-0000-4000-8000-000000000016"
+    },
+    {
+      "id": "6a1f0c2e-0000-4000-8000-000000000016",
+      "status": "completed",
+      "ahead": null,
+      "create_time": 1795419300.0,
+      "start_time": 1795419301.0,
+      "end_time": 1795419372.0,
+      "error": null,
+      "media": {
+        "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=t2i_00001_.png&subfolder=QwenImage&type=output",
+        "kind": "image"
+      },
+      "mode": "t2i",
+      "mode_label": "文生图",
+      "source_id": null
+    },
+    {
+      "id": "6a1f0c2e-0000-4000-8000-000000000017",
+      "status": "completed",
+      "ahead": null,
+      "create_time": 1795419000.0,
+      "start_time": 1795419001.0,
+      "end_time": 1795419070.0,
+      "error": null,
+      "media": {
+        "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=edit_00002_.png&subfolder=QwenImage&type=output",
+        "kind": "image"
+      },
+      "mode": "edit",
+      "mode_label": "编辑",
+      "source_id": null
+    },
+    {
+      "id": "6a1f0c2e-0000-4000-8000-000000000018",
+      "status": "completed",
+      "ahead": null,
+      "create_time": 1795418800.0,
+      "start_time": 1795418801.0,
+      "end_time": 1795418810.0,
+      "error": null,
+      "media": {
+        "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=other_00001_.png&subfolder=QwenImage&type=output",
+        "kind": "image"
+      },
+      "mode": null,
+      "mode_label": null,
+      "source_id": null
+    }
+  ]
+}

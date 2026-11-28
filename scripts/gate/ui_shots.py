@@ -19,6 +19,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -37,6 +38,9 @@ DESKTOP_WIDTH = 1280
 MOBILE_WIDTH = 375
 # The live server's LAN address (a private one, so 局域网访问管理页 offers its URL); the fixtures use the same.
 LAN_IP = "192.168.1.20"
+# A host name the headless Chrome resolves to 127.0.0.1 (--host-resolver-rules): the page opened through it is not
+# on a loopback address, as when it is opened from another device on the LAN.
+LAN_PAGE_HOST = "manager-lan.test"
 RISK_SENTENCE = "开启后，同一网络（包括已连接的 VPN）里的任何设备都能部署机器、读取 API 密钥、增删账号，无需口令；只在只有自己设备的网络里开启"
 NO_ADDRESS_TEXT = "已开启，但本机目前没有 10.x / 172.16–31.x / 192.168.x 地址，局域网设备无法访问"
 
@@ -312,8 +316,19 @@ class _CdpClient:
             pass
 
 
+# Chrome's singleton socket is <TMPDIR>/.org.chromium.Chromium.XXXXXX/SingletonSocket (.com.google.Chrome.XXXXXX for
+# Chrome), and a Unix socket path holds at most 107 bytes on Linux, 103 on macOS.
+SOCKET_PATH_MAX = 103 if sys.platform == "darwin" else 107
+CHROME_SOCKET_TAIL = len("/.org.chromium.Chromium.XXXXXX/SingletonSocket")
+
+
+def _fits_chrome_socket(tmp_dir: Path) -> bool:
+    return len(os.fsencode(tmp_dir)) + CHROME_SOCKET_TAIL <= SOCKET_PATH_MAX
+
+
 class _HeadlessChrome:
-    """Single headless Chrome instance per session with all temp state inside `.pp/tmp/ui/`."""
+    """Single headless Chrome instance per session with its temp state inside `work_dir` (a work dir too deep for
+    Chrome's socket gets a short temp dir of the system's instead, removed on exit)."""
 
     def __init__(self, work_dir: Path) -> None:
         self.work_dir = work_dir
@@ -328,8 +343,23 @@ class _HeadlessChrome:
         if self.work_dir.exists():
             shutil.rmtree(self.work_dir)
         self.prof_dir.mkdir(parents=True, exist_ok=True)
+        if not _fits_chrome_socket(self.tmp_dir):
+            self.tmp_dir = Path(tempfile.mkdtemp(prefix="chr-"))
+            if not _fits_chrome_socket(self.tmp_dir):
+                shutil.rmtree(self.tmp_dir)
+                raise RuntimeError(
+                    f"no temp dir short enough for Chrome's socket: {self.tmp_dir} + {CHROME_SOCKET_TAIL} bytes "
+                    f"> {SOCKET_PATH_MAX} (set TMPDIR to a shorter directory)"
+                )
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            return self._launch()
+        except BaseException:
+            if not self.tmp_dir.is_relative_to(self.work_dir):  # the short one outside the work dir: nothing else removes it
+                shutil.rmtree(self.tmp_dir, ignore_errors=True)
+            raise
 
+    def _launch(self) -> _CdpClient:
         env = dict(os.environ)
         env["TMPDIR"] = str(self.tmp_dir)
         chrome_bin = _find_chrome()
@@ -343,6 +373,8 @@ class _HeadlessChrome:
                     "--disable-gpu",
                     "--disable-dev-shm-usage",
                     "--remote-debugging-port=0",
+                    # a page address that is not this PC's loopback name, served by the same fixture server
+                    f"--host-resolver-rules=MAP {LAN_PAGE_HOST} 127.0.0.1",
                     f"--user-data-dir={self.prof_dir}",
                     "about:blank",
                 ],
@@ -393,12 +425,13 @@ class _HeadlessChrome:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=5)
-        for _ in range(10):
-            if not self.work_dir.exists():
-                break
-            shutil.rmtree(self.work_dir, ignore_errors=True)
-            if self.work_dir.exists():
-                time.sleep(0.05)
+        for folder in (self.work_dir, self.tmp_dir):  # the temp dir is inside the work dir unless it had to be short
+            for _ in range(10):
+                if not folder.exists():
+                    break
+                shutil.rmtree(folder, ignore_errors=True)
+                if folder.exists():
+                    time.sleep(0.05)
 
 
 # ---------- Part A: Fixture server + 5-tab screenshot & layout verification ----------
@@ -550,14 +583,22 @@ _DOM_HEALTH_JS = """(() => {
   return { hiddenLeaks, overflowX, brokenAnchors, visibleViews, clippedTables, innerWidth: window.innerWidth };
 })()"""
 
+# Positions are compared only while the nav shows its text layout: on wide screens the 生成 tab collapses it
+# to an icon rail by design (index.html .shell.is-rail), and leaving 生成 must bring every item back unmoved.
 _NAV_SHIFT_CHECK_JS = """(() => {
   const tabs = [...document.querySelectorAll(".nav-item[data-tab]")];
   const base = tabs.map((t) => t.getBoundingClientRect());
   const foot0 = document.querySelector(".nav-foot").getBoundingClientRect();
+  const textNav = () => document.querySelector(".nav-text").getBoundingClientRect().width > 1;
   const shifts = [];
   for (let round = 0; round < 3; round++) {
     for (const tab of tabs) {
       tab.click();
+      if (!textNav()) {
+        // only 生成 may show the rail; any other tab must bring the text nav back
+        if (tab.dataset.tab !== "generate") shifts.push({ ctrl: "nav-layout", target: tab.dataset.tab, layout: "rail" });
+        continue;
+      }
       tabs.forEach((t, idx) => {
         const r = t.getBoundingClientRect();
         if (Math.abs(r.left - base[idx].left) > 0.5 || Math.abs(r.top - base[idx].top) > 0.5 || Math.abs(r.width - base[idx].width) > 0.5) {
@@ -1073,7 +1114,7 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path, chrome: _HeadlessChrome) -
                 if dur_after != dur_before:
                     raise AssertionError(f"[ended] NB-1 regression: duration ticked {dur_before} -> {dur_after}")
 
-        from scripts.gate import ui_shots_catalog, ui_shots_generate, ui_shots_takeover
+        from scripts.gate import ui_shots_catalog, ui_shots_generate, ui_shots_switch, ui_shots_takeover
 
         def shot(name: str, width: int) -> None:
             _capture_shot(cdp, out_dir, f"{name}-{width}", width, records)
@@ -1082,6 +1123,7 @@ def run_fixture_shots(cdp: _CdpClient, out_dir: Path, chrome: _HeadlessChrome) -
         ui_shots_generate.run(cdp, srv, chrome, base, shot, widths)
         ui_shots_catalog.run(cdp, srv, base, shot, widths)
         ui_shots_takeover.run(cdp, srv, base, shot, widths)
+        ui_shots_switch.run(cdp, srv, base, shot, widths)
         for width in widths:
             _check_ended_failure(cdp, srv, base, shot, width)
     finally:
@@ -1117,6 +1159,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
     from manager.vm import VmStatus
     from tests.fixtures.catalog import write_catalog_copy
     from tests.fixtures.fakes import FakeRunner, fresh_vm_answer
+    from tests.fixtures.local_pc import PcRuntime
 
     live_dir = work_dir / "live_srv"
     live_dir.mkdir(parents=True, exist_ok=True)
@@ -1260,6 +1303,7 @@ def run_live_manager_wiring_check(cdp: _CdpClient, work_dir: Path, out_dir: Path
         self_check_fn=lambda: None,
         export_keyring_fn=lambda: None,
         async_stop=False,
+        local_runtime=PcRuntime(),  # not set up: the check never looks at, starts or stops this PC's own runtime
     )
 
     # Seed isolated accounts: a1 (unmanaged + running LLM), a2 (running image + not_serving ended), a3 (running video)

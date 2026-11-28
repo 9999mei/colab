@@ -11,7 +11,10 @@
       "media": {
         "url": "/api/generate/p-vid-m1/minimax-h3/media?filename=H3%2Ft2v_00002_.mp4&subfolder=&type=output",
         "kind": "video"
-      }
+      },
+      "mode": null,
+      "mode_label": null,
+      "source_id": null
     },
     {
       "id": "job-2",
@@ -21,7 +24,10 @@
       "start_time": 1795419905.0,
       "end_time": 1795419940.0,
       "error": "CUDA out of memory. Tried to allocate 2.00 GiB",
-      "media": null
+      "media": null,
+      "mode": null,
+      "mode_label": null,
+      "source_id": null
     },
     {
       "id": "job-1",
@@ -34,7 +40,10 @@
       "media": {
         "url": "/api/generate/p-vid-m1/minimax-h3/media?filename=H3%2Ft2v_00001_.mp4&subfolder=&type=output",
         "kind": "video"
-      }
+      },
+      "mode": null,
+      "mode_label": null,
+      "source_id": null
     }
   ]
 }

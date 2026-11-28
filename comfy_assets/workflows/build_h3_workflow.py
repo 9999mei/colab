@@ -3,7 +3,8 @@
 - The router (H3AutoRouter) is the entry node: its inputs are every user parameter and their values
   here are the node's own defaults (read from INPUT_TYPES, never repeated).
 - Router output indices come from `colab_routers.nodes_h3.OUTPUT_INDEX`, so links cannot drift.
-- Weight file names come from the `minimax-h3` catalog entry by role (catalog_weights.py).
+- Weight file names come from the `minimax-h3` catalog entry by role (catalog_weights.py); every
+  loader marks its role and Chinese label (workflow_format.mark_weight). All of them are required.
 - Every node names its progress stage; `render()` is the exact file text, so the committed file
   can be compared byte for byte.
 
@@ -29,7 +30,7 @@ from comfy_assets.custom_nodes.colab_routers.h3 import (  # noqa: E402
 )
 from comfy_assets.custom_nodes.colab_routers.nodes_h3 import OUTPUT_INDEX, H3AutoRouter  # noqa: E402
 from comfy_assets.workflows.catalog_weights import weight_names  # noqa: E402
-from comfy_assets.workflows.workflow_format import mark_entry, set_stage  # noqa: E402
+from comfy_assets.workflows.workflow_format import mark_entry, mark_weight, set_stage  # noqa: E402
 
 MODEL_ID = "minimax-h3"
 WORKFLOW_PATH = Path(__file__).resolve().with_name("h3_auto_api.json")
@@ -64,39 +65,50 @@ def build() -> dict[str, Any]:
     def node(nid: str, cls: str, title: str, **inputs: Any) -> None:
         wf[nid] = set_stage({"class_type": cls, "_meta": {"title": title}, "inputs": inputs}, stage)
 
+    def loader(nid: str, cls: str, title: str, role: str, field: str, label: str, **inputs: Any) -> None:
+        """A weight loader: `field` takes the catalog file of `role`, named from the catalog."""
+        node(nid, cls, title, **{field: weights[role]}, **inputs)
+        mark_weight(wf[nid], role, field, label)
+
     node("router", "H3AutoRouter", "H3 自动路由（入口：所有参数都在这里）", **router_defaults())
     mark_entry(wf["router"])
     stage = ST_ENCODE
 
     # Shared loaders (sol_vae is lazy-gated exclusively into final VAEDecode).
-    node(
+    loader(
         "clip",
         "CLIPLoader",
         "Text Encoder (Qwen3-VL 32B)",
-        clip_name=weights["text_encoder"],
+        "text_encoder",
+        "clip_name",
+        "文本编码器",
         type="minimax",
         device="default",
     )
-    node("vae", "VAELoader", "Video VAE", vae_name=weights["video_vae"])
-    node("sol_vae", "VAELoader", "Sol-H3-VAE (Fast Decode)", vae_name=weights["sol_vae"])
-    node("audio_vae", "VAELoader", "Audio VAE", vae_name=weights["audio_vae"])
+    loader("vae", "VAELoader", "Video VAE", "video_vae", "vae_name", "视频 VAE")
+    loader("sol_vae", "VAELoader", "Sol-H3-VAE (Fast Decode)", "sol_vae", "vae_name", "快速解码 VAE")
+    loader("audio_vae", "VAELoader", "Audio VAE", "audio_vae", "vae_name", "音频 VAE")
 
     # Two diffusion branches; lazy switch loads only the chosen branch.
     stage = ST_SAMPLE
-    for b in ("fl2va", "ref2va"):
-        node(
+    for b, branch in (("fl2va", "首尾帧"), ("ref2va", "参考")):
+        loader(
             "unet_" + b,
             "UNETLoader",
             "Diffusion " + b.upper(),
-            unet_name=weights["unet_" + b],
+            "unet_" + b,
+            "unet_name",
+            f"扩散模型（{branch}）",
             weight_dtype="default",
         )
-        node(
+        loader(
             "lora_" + b,
             "LoraLoaderModelOnly",
             "Turbo LoRA " + b.upper(),
+            "lora_" + b,
+            "lora_name",
+            f"加速 LoRA（{branch}）",
             model=["unet_" + b, 0],
-            lora_name=weights["lora_" + b],
             strength_model=R("lora_strength"),
         )
     node(
@@ -144,13 +156,7 @@ def build() -> dict[str, Any]:
     )
 
     # Optional control video (evaluated lazily only when provided).
-    node(
-        "da3_model",
-        "LoadDA3Model",
-        "Depth Anything 3",
-        model_name=weights["depth"],
-        weight_dtype="default",
-    )
+    loader("da3_model", "LoadDA3Model", "Depth Anything 3", "depth", "model_name", "深度估计模型", weight_dtype="default")
     node(
         "da3",
         "DA3Inference",
@@ -177,7 +183,7 @@ def build() -> dict[str, Any]:
         on_true=["da3_render", 0],
         on_false=R("control_video"),
     )
-    node("cn_patch", "ModelPatchLoader", "Fun ControlNet Union 2.0", name=weights["controlnet"])
+    loader("cn_patch", "ModelPatchLoader", "Fun ControlNet Union 2.0", "controlnet", "name", "控制网络")
     node(
         "cn_apply",
         "MiniMaxH3FunControlNetApply",
@@ -292,11 +298,13 @@ def build() -> dict[str, Any]:
 
     # Optional second pass: 3D latent 2x upscale, refine 3 steps with frozen pass-1 audio.
     stage = ST_UPSCALE
-    node(
+    loader(
         "upscale_model",
         "LatentUpscaleModelLoader",
         "H3 Latent Upscaler (3D conv)",
-        model_name=weights["upscaler"],
+        "upscaler",
+        "model_name",
+        "潜空间放大模型",
     )
     node(
         "upscale",

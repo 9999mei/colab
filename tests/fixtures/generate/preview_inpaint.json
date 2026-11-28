@@ -1,0 +1,10 @@
+{
+  "mode": "inpaint",
+  "mode_label": "局部重绘",
+  "width": 2368,
+  "height": 1760,
+  "summary": "局部重绘 · 画面 2368×1760 跟随图1 · 图2–图3 作参考",
+  "ignored": [
+    "aspect_ratio"
+  ]
+}

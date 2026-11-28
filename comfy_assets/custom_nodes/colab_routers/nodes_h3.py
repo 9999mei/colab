@@ -25,7 +25,7 @@ from .h3 import (
     REF_IMAGE_SIZES,
     route,
 )
-from .media import MediaResolver, RouterError, media_fingerprint, split_specs, urls_allowed
+from .media import RouterError, comfy_resolver, split_specs
 
 log = logging.getLogger("colab_routers")
 
@@ -264,6 +264,7 @@ class H3AutoRouter:
                         "display_name": "步数",
                         "tooltip": "0 = 按分支与 Turbo 自动",
                         "advanced": True,
+                        "colab_steps": True,
                     },
                 ),
                 "shift": (
@@ -287,6 +288,7 @@ class H3AutoRouter:
                         "display_name": "种子",
                         "tooltip": "-1 = 每次随机",
                         "advanced": True,
+                        "colab_seed": True,
                     },
                 ),
             }
@@ -297,19 +299,14 @@ class H3AutoRouter:
         del kwargs
         if seed < 0:
             return float("nan")  # never equal -> re-run with a fresh seed
-        import folder_paths
-
         specs = (
             split_specs(images) + split_specs(ref_videos) + split_specs(ref_audios) + split_specs(control_video)
         )
-        return media_fingerprint(folder_paths.get_input_directory(), specs)
+        return comfy_resolver().fingerprint(specs)
 
     def run(self, **req):
-        import folder_paths
-
-        resolver = MediaResolver(folder_paths.get_input_directory(), allow_urls=urls_allowed())
         try:
-            result = route(req, resolver)
+            result = route(req, comfy_resolver())
         except RouterError as exc:
             raise ValueError("[H3 Auto Router] " + str(exc)) from None
         info = result["info"]

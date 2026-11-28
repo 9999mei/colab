@@ -64,15 +64,17 @@ def _free_tcp_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _make_solid_rgb_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
-    """Pure-stdlib valid PNG encoder (RGB8, no external imaging library required)."""
+def _make_solid_rgb_png(
+    width: int, height: int, rgb: tuple[int, int, int], *, lower: tuple[int, int, int] | None = None
+) -> bytes:
+    """Pure-stdlib valid PNG encoder (RGB8, no external imaging library required); `lower` paints the lower half."""
     def _chunk(tag: bytes, payload: bytes) -> bytes:
         crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
         return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     row = b"\x00" + bytes(rgb) * width
-    raw = row * height
+    raw = row * (height - height // 2) + (b"\x00" + bytes(lower or rgb) * width) * (height // 2)
     idat = zlib.compress(raw)
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 

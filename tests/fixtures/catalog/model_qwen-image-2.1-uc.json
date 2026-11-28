@@ -7,7 +7,7 @@
     "engine": "comfyui",
     "served_name": "qwen-image-2.1",
     "vram_gib": 20,
-    "disk_gib": 66,
+    "disk_gib": 68,
     "note": "多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大",
     "deploy_deadline_minutes": 60,
     "vllm": null,
@@ -39,17 +39,17 @@
         },
         {
           "role": "pe_t2i",
-          "repo": "Comfy-Org/Qwen-Image-2.1",
-          "path": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors",
+          "repo": "kozak23/Qwen-Image-2.1-PE-I2I-T2I-Heretic-ARA-int8_convrot-ComfyUI",
+          "path": "Qwen-Image-2.1-PE-T2I-Heretic-ARA-int8_convrot.safetensors",
           "folder": "text_encoders",
-          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b"
+          "revision": "02cba70444e1f5f95f4afa55d71041848dc96354"
         },
         {
           "role": "pe_i2i",
-          "repo": "Comfy-Org/Qwen-Image-2.1",
-          "path": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors",
+          "repo": "kozak23/Qwen-Image-2.1-PE-I2I-T2I-Heretic-ARA-int8_convrot-ComfyUI",
+          "path": "Qwen-Image-2.1-PE-I2I-Heretic-ARA-int8_convrot.safetensors",
           "folder": "text_encoders",
-          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b"
+          "revision": "02cba70444e1f5f95f4afa55d71041848dc96354"
         },
         {
           "role": "upscale_unet",
@@ -80,6 +80,8 @@
             "inputs": {
               "prompt": "a red apple on a wooden table",
               "images": "",
+              "ref_mode": "edit",
+              "mask": "",
               "aspect_ratio": "1:1",
               "upscale_4k": false,
               "enhance": false,
@@ -90,7 +92,7 @@
           "pe_clip": {
             "class_type": "CLIPLoader",
             "inputs": {
-              "clip_name": "qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors",
+              "clip_name": "Qwen-Image-2.1-PE-T2I-Heretic-ARA-int8_convrot.safetensors",
               "type": "stable_diffusion",
               "device": "default"
             }
@@ -371,17 +373,17 @@
     },
     {
       "index": 3,
-      "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
-      "bytes": 9471072252,
-      "sha256": "9182abae56fe05459840a86d22abd21f972061c92fce032630af680c8c5178d3",
-      "target": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors"
+      "revision": "02cba70444e1f5f95f4afa55d71041848dc96354",
+      "bytes": 10487200100,
+      "sha256": "abd01948ab8315d5f224c30305bbfad1897776d65c0cf4f113c000d2e414e222",
+      "target": "text_encoders/Qwen-Image-2.1-PE-T2I-Heretic-ARA-int8_convrot.safetensors"
     },
     {
       "index": 4,
-      "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
-      "bytes": 9471072252,
-      "sha256": "32707d01b427e488af252b95c551989aad59f9fec611a694f5db6bde7f0f1f6c",
-      "target": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors"
+      "revision": "02cba70444e1f5f95f4afa55d71041848dc96354",
+      "bytes": 10487200100,
+      "sha256": "7a136b374e9b10073845f1a589bb36d4775edabb59ed7a83a094d663130cee37",
+      "target": "text_encoders/Qwen-Image-2.1-PE-I2I-Heretic-ARA-int8_convrot.safetensors"
     },
     {
       "index": 5,

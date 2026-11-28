@@ -81,6 +81,8 @@ class TestVm(unittest.TestCase):
         self.assertEqual(st.phase, "ready")
         self.assertEqual(st.instances[0]["port"], 8001)
         self.assertEqual(st.idle["minutes"], 30)
+        stopped = {**_valid_status_dict(), "phase": "stopped", "error": "端口 8001（x）仍有服务应答"}
+        self.assertEqual(vm.parse_status(json.dumps(stopped)).phase, "stopped")  # an agent ended by a stop request
 
     def test_parse_status_rejects_missing_or_extra_keys_and_bad_enum(self) -> None:
         missing = _valid_status_dict()
@@ -238,6 +240,36 @@ class TestVm(unittest.TestCase):
                     vm.write_idle_minutes(ssh, target, 60, "dep-1234")
             with self.assertRaises(ValueError):
                 vm.write_idle_minutes(ssh, target, 25, "dep-1234")
+
+    def test_request_agent_stop_sends_the_guarded_write_of_the_deployment_id(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            target = _target(Path(td))
+            runner = FakeRunner()
+            ssh = SshLink(runner)
+            runner.enqueue(CommandResult(stdout='{"written": true}\n'))
+            vm.request_agent_stop(ssh, target, "dep-1234")
+            argv = shlex.split(runner.calls[0].argv[-1])
+            self.assertEqual(argv[2], vm._REMOTE_GUARDED_WRITE_SCRIPT)  # the script the idle write's test runs
+            self.assertEqual(argv[3:], ["/content/colab-agent/plan.json", "/content/colab-agent/stop-request",
+                                        "dep-1234", "dep-1234"])
+            runner.enqueue(CommandResult(stdout='{"written": false, "plan_deployment_id": "dep-new"}\n'))
+            with self.assertRaisesRegex(vm.AgentNotUploaded, "plan.json 属于 'dep-new'"):
+                vm.request_agent_stop(ssh, target, "dep-1234")
+
+    def test_withdraw_agent_stop_sends_the_guarded_removal_of_the_request(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            target = _target(Path(td))
+            runner = FakeRunner()
+            ssh = SshLink(runner)
+            runner.enqueue(CommandResult(stdout='{"written": true}\n'))
+            vm.withdraw_agent_stop(ssh, target, "dep-1234")
+            argv = shlex.split(runner.calls[0].argv[-1])
+            self.assertEqual(argv[2], vm._REMOTE_GUARDED_WRITE_SCRIPT)
+            self.assertEqual(argv[3:], ["/content/colab-agent/plan.json", "/content/colab-agent/stop-request",
+                                        vm._REMOVE, "dep-1234"])
+            runner.enqueue(CommandResult(stdout='{"written": false, "plan_deployment_id": "dep-new"}\n'))
+            with self.assertRaises(vm.AgentNotUploaded):
+                vm.withdraw_agent_stop(ssh, target, "dep-1234")
 
     def test_clear_other_deployment_sends_its_paths_and_reads_each_answer(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -434,11 +466,14 @@ class _AgentDir:
         return json.loads(proc.stdout)
 
     def write_idle(self, minutes: int, dep: str) -> dict:
+        return self.guarded("idle-minutes", str(minutes), dep)
+
+    def guarded(self, name: str, text: str, dep: str) -> dict:
         import subprocess
 
         proc = subprocess.run(
-            [sys.executable, "-c", vm._REMOTE_WRITE_IDLE_SCRIPT, str(self.agent / "plan.json"),
-             str(self.agent / "idle-minutes"), str(minutes), dep],
+            [sys.executable, "-c", vm._REMOTE_GUARDED_WRITE_SCRIPT, str(self.agent / "plan.json"),
+             str(self.agent / name), text, dep],
             capture_output=True, text=True, timeout=60, check=True,
         )
         return json.loads(proc.stdout)
@@ -509,6 +544,17 @@ class TestAgentDirectoryScripts(unittest.TestCase):
             self.assertFalse((d.agent / "idle-minutes.tmp").exists())
             (d.agent / "plan.json").unlink()
             self.assertEqual(d.write_idle(15, "dep-old"), {"written": False, "plan_deployment_id": None})
+
+    def test_a_stop_request_is_withdrawn_only_beside_this_deployments_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = _AgentDir(Path(td))
+            d.fill("dep-old")
+            self.assertEqual(d.guarded("stop-request", "dep-old", "dep-old"), {"written": True})
+            self.assertEqual(d.guarded("stop-request", vm._REMOVE, "dep-new"), {"written": False, "plan_deployment_id": "dep-old"})
+            self.assertEqual((d.agent / "stop-request").read_text(encoding="utf-8"), "dep-old\n")
+            self.assertEqual(d.guarded("stop-request", vm._REMOVE, "dep-old"), {"written": True})
+            self.assertFalse((d.agent / "stop-request").exists())
+            self.assertEqual(d.guarded("stop-request", vm._REMOVE, "dep-old"), {"written": True})  # already gone
 
     @unittest.skipUnless(Path("/proc/locks").is_file(), "Linux only: the kernel's lock table")
     def test_a_real_lock_holder_keeps_its_directory(self) -> None:

@@ -73,6 +73,9 @@ def sample_disk(path: str | Path = "/content") -> tuple[float, float, float]:
     )
 
 
+NVIDIA_SMI_TIMEOUT_S = 10.0
+
+
 def query_nvidia_smi() -> tuple[float, float]:
     proc = subprocess.run(
         [
@@ -82,7 +85,7 @@ def query_nvidia_smi() -> tuple[float, float]:
         ],
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=NVIDIA_SMI_TIMEOUT_S,
         check=True,
     )
     return parse_nvidia_smi(proc.stdout)

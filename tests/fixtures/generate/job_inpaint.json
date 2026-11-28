@@ -1,0 +1,56 @@
+{
+  "job": {
+    "id": "6a1f0c2e-0000-4000-8000-000000000012",
+    "status": "completed",
+    "ahead": null,
+    "create_time": 1795420500.0,
+    "start_time": 1795420501.0,
+    "end_time": 1795420596.0,
+    "error": null,
+    "media": {
+      "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=inpaint_00001_.png&subfolder=QwenImage&type=output",
+      "kind": "image"
+    },
+    "mode": "inpaint",
+    "mode_label": "局部重绘",
+    "source_id": "6a1f0c2e-0000-4000-8000-000000000016"
+  },
+  "params": {
+    "prompt": "把窗外换成一片盛开的花丛",
+    "images": [
+      {
+        "spec": "cottage.jpg",
+        "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=cottage.jpg&subfolder=&type=input"
+      },
+      {
+        "spec": "style-ref.png",
+        "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=style-ref.png&subfolder=&type=input"
+      }
+    ],
+    "ref_mode": "edit",
+    "mask": [
+      {
+        "spec": "mask-6a1f0c2e.png",
+        "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=mask-6a1f0c2e.png&subfolder=&type=input"
+      }
+    ],
+    "aspect_ratio": "16:9",
+    "upscale_4k": false,
+    "enhance": false,
+    "steps": 0,
+    "seed": -1
+  },
+  "reusable": {
+    "allowed": true,
+    "reason": null
+  },
+  "seed": 884213,
+  "width": 2368,
+  "height": 1760,
+  "steps": 25,
+  "submitter": "page",
+  "output": {
+    "spec": "QwenImage/inpaint_00001_.png [output]",
+    "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=inpaint_00001_.png&subfolder=QwenImage&type=output"
+  }
+}

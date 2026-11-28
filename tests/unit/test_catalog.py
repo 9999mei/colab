@@ -60,7 +60,7 @@ class TestCatalog(unittest.TestCase):
                 self.assertIsNone(entry.revision)
                 self.assertEqual(entry.engine, EngineName.comfyui)
                 self.assertEqual(entry.kind, ModelKind.image)
-                self.assertEqual(entry.disk_gib, 66.0)
+                self.assertEqual(entry.disk_gib, 68.0)
                 self.assertEqual(entry.vram_gib, 20.0)  # the smallest card it was verified on: an L4 (22 GB)
                 self.assertEqual(entry.deploy_deadline_minutes, 60.0)
                 self.assertEqual(len(entry.engine_args["files"]), 7)

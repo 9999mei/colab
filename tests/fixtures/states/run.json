@@ -76,6 +76,29 @@
         }
       },
       {
+        "id": "qwen3.8-27b-uc-512k",
+        "name": "Qwen3.8-27B 无审查版（512K）",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3.8-27b-512k",
+        "route_prefix": "/v1",
+        "vram_gib": 55.0,
+        "disk_gib": 31.0,
+        "note": "512K 上下文",
+        "usage": {
+          "machines": [],
+          "presets": []
+        },
+        "edit": {
+          "allowed": true,
+          "reason": null
+        },
+        "delete": {
+          "allowed": true,
+          "reason": null
+        }
+      },
+      {
         "id": "qwen3.8-27b-official-1m",
         "name": "Qwen3.8-27B 官方版",
         "kind": "llm",
@@ -479,7 +502,13 @@
       "failure": null,
       "release_error": null,
       "ended": null,
-      "takeover": null
+      "takeover": null,
+      "switch": {
+        "allowed": true,
+        "reason": null
+      },
+      "switching": null,
+      "switch_defaults": null
     },
     {
       "id": "adhoc-m1-9f2a",
@@ -505,8 +534,8 @@
           "error": null,
           "compute_backend": "cuda",
           "images_done": 2,
-          "running": null,
-          "pending": null,
+          "running": 1,
+          "pending": 2,
           "generate": {
             "allowed": true,
             "reason": null
@@ -531,9 +560,9 @@
       },
       "idle": {
         "minutes": 60,
-        "idle_seconds": 180.0,
-        "release_at": 1795424220.0,
-        "busy": false
+        "idle_seconds": 0.0,
+        "release_at": null,
+        "busy": true
       },
       "started_at": 1795418520.0,
       "data_at": 1795420796.0,
@@ -546,7 +575,13 @@
       "failure": null,
       "release_error": null,
       "ended": null,
-      "takeover": null
+      "takeover": null,
+      "switch": {
+        "allowed": true,
+        "reason": null
+      },
+      "switching": null,
+      "switch_defaults": null
     }
   ],
   "gateway": {
@@ -602,5 +637,23 @@
     "lan_url": null
   },
   "unmanaged": [],
-  "todo": []
+  "todo": [],
+  "local_comfy": {
+    "enabled": false,
+    "url": "http://127.0.0.1:8188",
+    "status": "disabled",
+    "reason": null,
+    "running": null,
+    "pending": null,
+    "gpu": null,
+    "vram_gib": null,
+    "models": [],
+    "runtime": {
+      "available": true,
+      "controls": true,
+      "running": false,
+      "pid": null,
+      "reason": null
+    }
+  }
 }

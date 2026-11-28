@@ -1,0 +1,715 @@
+{
+  "catalog": {
+    "path": "models.json",
+    "fingerprint": "3f2a000000000000000000000000000000000000000000000000000000000000",
+    "error": null,
+    "gpus": [
+      {
+        "id": "G4",
+        "vram_gib": 96.0,
+        "disk_gib": 235.0,
+        "disk_estimated": true,
+        "high_mem": false
+      },
+      {
+        "id": "A100",
+        "vram_gib": 40.0,
+        "disk_gib": 235.0,
+        "disk_estimated": false,
+        "high_mem": false
+      },
+      {
+        "id": "L4",
+        "vram_gib": 22.0,
+        "disk_gib": 235.0,
+        "disk_estimated": false,
+        "high_mem": false
+      },
+      {
+        "id": "T4",
+        "vram_gib": 15.0,
+        "disk_gib": 78.0,
+        "disk_estimated": true,
+        "high_mem": false
+      },
+      {
+        "id": "H100",
+        "vram_gib": 80.0,
+        "disk_gib": 166.0,
+        "disk_estimated": true,
+        "high_mem": false
+      }
+    ],
+    "models": [
+      {
+        "id": "qwen3.8-27b-uc-1m",
+        "name": "Qwen3.8-27B 无审查版",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3.8-27b",
+        "route_prefix": "/v1",
+        "vram_gib": 65.0,
+        "disk_gib": 31.0,
+        "note": "1M 上下文",
+        "usage": {
+          "machines": [
+            "机器 1 · G4 · a1***"
+          ],
+          "presets": [
+            {
+              "id": "p1",
+              "name": "日常对话"
+            },
+            {
+              "id": "p-refuse",
+              "name": "超限演示"
+            }
+          ]
+        },
+        "edit": {
+          "allowed": false,
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
+        },
+        "delete": {
+          "allowed": false,
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
+        }
+      },
+      {
+        "id": "qwen3.8-27b-uc-512k",
+        "name": "Qwen3.8-27B 无审查版（512K）",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3.8-27b-512k",
+        "route_prefix": "/v1",
+        "vram_gib": 55.0,
+        "disk_gib": 31.0,
+        "note": "512K 上下文",
+        "usage": {
+          "machines": [],
+          "presets": []
+        },
+        "edit": {
+          "allowed": true,
+          "reason": null
+        },
+        "delete": {
+          "allowed": true,
+          "reason": null
+        }
+      },
+      {
+        "id": "qwen3.8-27b-official-1m",
+        "name": "Qwen3.8-27B 官方版",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3.8-27b-official",
+        "route_prefix": "/v1",
+        "vram_gib": 65.0,
+        "disk_gib": 31.0,
+        "note": "1M 上下文",
+        "usage": {
+          "machines": [],
+          "presets": [
+            {
+              "id": "p-refuse",
+              "name": "超限演示"
+            }
+          ]
+        },
+        "edit": {
+          "allowed": true,
+          "reason": null
+        },
+        "delete": {
+          "allowed": true,
+          "reason": null
+        }
+      },
+      {
+        "id": "qwen3-8b-fp8",
+        "name": "Qwen3-8B FP8",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3-8b",
+        "route_prefix": "/v1",
+        "vram_gib": 18.0,
+        "disk_gib": 10.0,
+        "note": "官方 FP8 小模型",
+        "usage": {
+          "machines": [
+            "机器 1 · G4 · a1***"
+          ],
+          "presets": [
+            {
+              "id": "p1",
+              "name": "日常对话"
+            },
+            {
+              "id": "p-refuse",
+              "name": "超限演示"
+            }
+          ]
+        },
+        "edit": {
+          "allowed": false,
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
+        },
+        "delete": {
+          "allowed": false,
+          "reason": "未结束的机器正在使用：机器 1 · G4 · a1***，先停止后再修改"
+        }
+      },
+      {
+        "id": "qwen-image-2.1-uc",
+        "name": "Qwen-Image 2.1 无审查完整版",
+        "kind": "image",
+        "engine": "comfyui",
+        "served_name": "qwen-image-2.1",
+        "route_prefix": "/image",
+        "vram_gib": 20.0,
+        "disk_gib": 66.0,
+        "note": "多参考图编辑（最多 10 张）· 原生 2K · 带 4K 放大",
+        "usage": {
+          "machines": [],
+          "presets": []
+        },
+        "edit": {
+          "allowed": true,
+          "reason": null
+        },
+        "delete": {
+          "allowed": true,
+          "reason": null
+        }
+      },
+      {
+        "id": "minimax-h3",
+        "name": "MiniMax H3 视频",
+        "kind": "video",
+        "engine": "comfyui",
+        "served_name": "minimax-h3",
+        "route_prefix": "/video",
+        "vram_gib": 80.0,
+        "disk_gib": 75.0,
+        "note": "T2V / I2V / 首尾帧 / 参考生视频 · 带 2× 潜空间放大与音轨",
+        "usage": {
+          "machines": [],
+          "presets": []
+        },
+        "edit": {
+          "allowed": true,
+          "reason": null
+        },
+        "delete": {
+          "allowed": true,
+          "reason": null
+        }
+      }
+    ],
+    "max_machines_per_account": 2
+  },
+  "accounts": [
+    {
+      "email_masked": "a1***@example.test",
+      "email": "a1user@example.test",
+      "auth": "ok",
+      "balance": 167.46,
+      "rate_hourly": 8.71,
+      "hours_left": 19.2,
+      "threshold": 20.0,
+      "action": "remind",
+      "below_threshold": false,
+      "gpus": [
+        {
+          "id": "G4",
+          "eligible": true,
+          "vram_gib": 96.0
+        },
+        {
+          "id": "A100",
+          "eligible": true,
+          "vram_gib": 40.0
+        },
+        {
+          "id": "L4",
+          "eligible": true,
+          "vram_gib": 22.0
+        },
+        {
+          "id": "T4",
+          "eligible": true,
+          "vram_gib": 15.0
+        },
+        {
+          "id": "H100",
+          "eligible": false,
+          "vram_gib": 80.0
+        }
+      ],
+      "machines_count": 2,
+      "deletable": false,
+      "delete_reason": "有运行中的机器，先释放"
+    },
+    {
+      "email_masked": "a2***@example.test",
+      "email": "a2user@example.test",
+      "auth": "ok",
+      "balance": 52.1,
+      "rate_hourly": 8.71,
+      "hours_left": 6.0,
+      "threshold": 10.0,
+      "action": "release",
+      "below_threshold": false,
+      "gpus": [
+        {
+          "id": "G4",
+          "eligible": true,
+          "vram_gib": 96.0
+        },
+        {
+          "id": "L4",
+          "eligible": true,
+          "vram_gib": 22.0
+        },
+        {
+          "id": "T4",
+          "eligible": true,
+          "vram_gib": 15.0
+        },
+        {
+          "id": "A100",
+          "eligible": false,
+          "vram_gib": 40.0
+        },
+        {
+          "id": "H100",
+          "eligible": false,
+          "vram_gib": 80.0
+        }
+      ],
+      "machines_count": 1,
+      "deletable": false,
+      "delete_reason": "有运行中的机器，先释放"
+    }
+  ],
+  "presets": [
+    {
+      "id": "p-img",
+      "name": "生图与 4K 放大",
+      "idle_minutes": 30,
+      "status": "running",
+      "machines": [
+        {
+          "index": 0,
+          "account": "a1user@example.test",
+          "gpu": "G4",
+          "models": [
+            "qwen-image-2.1-uc"
+          ],
+          "machine_id": "p-img-m1"
+        }
+      ],
+      "fit": {
+        "ok": true,
+        "reasons": [],
+        "machines": [
+          {
+            "ok": true,
+            "vram": {
+              "need": 20.0,
+              "have": 96.0
+            },
+            "disk": {
+              "need": 74.0,
+              "have": 235.0,
+              "estimated": true
+            },
+            "reasons": []
+          }
+        ]
+      },
+      "deploy": {
+        "allowed": false,
+        "reason": "所有机器都在运行中",
+        "starts": []
+      },
+      "edit": {
+        "allowed": false,
+        "reason": "有未结束的机器，先停止"
+      }
+    },
+    {
+      "id": "p-vid",
+      "name": "MiniMax H3 视频生成",
+      "idle_minutes": 30,
+      "status": "running",
+      "machines": [
+        {
+          "index": 0,
+          "account": "a2user@example.test",
+          "gpu": "G4",
+          "models": [
+            "minimax-h3"
+          ],
+          "machine_id": "p-vid-m1"
+        }
+      ],
+      "fit": {
+        "ok": true,
+        "reasons": [],
+        "machines": [
+          {
+            "ok": true,
+            "vram": {
+              "need": 80.0,
+              "have": 96.0
+            },
+            "disk": {
+              "need": 83.0,
+              "have": 235.0,
+              "estimated": true
+            },
+            "reasons": []
+          }
+        ]
+      },
+      "deploy": {
+        "allowed": false,
+        "reason": "预设中所有机器均在运行",
+        "starts": []
+      },
+      "edit": {
+        "allowed": false,
+        "reason": "运行中预设不可编辑"
+      }
+    }
+  ],
+  "machines": [
+    {
+      "id": "p-img-m1",
+      "label": "机器 1 · G4 · a1***",
+      "preset_id": "p-img",
+      "preset_name": "生图与 4K 放大",
+      "index": 0,
+      "account": "a1user@example.test",
+      "gpu": "G4",
+      "session_name": "cm-p-img-m1-img001",
+      "phase": "running",
+      "alert": null,
+      "allocating": null,
+      "steps": [
+        {
+          "key": "install:comfyui",
+          "label": "安装 ComfyUI",
+          "state": "done",
+          "progress": null
+        },
+        {
+          "key": "download:qwen-image-2.1-uc",
+          "label": "下载 Qwen-Image 2.1 无审查完整版",
+          "state": "done",
+          "progress": null
+        },
+        {
+          "key": "convert:qwen-image-2.1-uc",
+          "label": "转换 Qwen-Image 2.1 无审查完整版",
+          "state": "done",
+          "progress": null
+        },
+        {
+          "key": "start:qwen-image-2.1-uc",
+          "label": "启动 Qwen-Image 2.1 无审查完整版",
+          "state": "done",
+          "progress": null
+        },
+        {
+          "key": "smoke:qwen-image-2.1-uc",
+          "label": "冒烟测试 Qwen-Image 2.1 无审查完整版",
+          "state": "done",
+          "progress": null
+        }
+      ],
+      "instances": [
+        {
+          "entry_id": "qwen-image-2.1-uc",
+          "name": "Qwen-Image 2.1 无审查完整版",
+          "kind": "image",
+          "served_name": "qwen-image-2.1",
+          "state": "ready",
+          "progress": null,
+          "error": null,
+          "compute_backend": "cuda",
+          "images_done": 4,
+          "running": 1,
+          "pending": 2,
+          "generate": {
+            "allowed": true,
+            "reason": null
+          },
+          "comfy_ui": {
+            "port": 51234,
+            "allowed": true,
+            "reason": null
+          }
+        }
+      ],
+      "resources": {
+        "vram_used_gib": 58.6,
+        "vram_total_gib": 96.0,
+        "ram_used_gib": 32.0,
+        "ram_total_gib": 180.0,
+        "disk_used_gib": 63.4,
+        "disk_total_gib": 235.0,
+        "cpu_percent": 24.5,
+        "cpu_cores": 12,
+        "at": 1795420797.0
+      },
+      "idle": {
+        "minutes": 30,
+        "idle_seconds": 180.0,
+        "release_at": 1795422420.0,
+        "busy": false
+      },
+      "started_at": 1795418400.0,
+      "data_at": 1795420797.0,
+      "ended_at": null,
+      "spend": {
+        "value": 5.82,
+        "includes_others": false,
+        "final": false
+      },
+      "failure": null,
+      "release_error": null,
+      "ended": null,
+      "takeover": null,
+      "switch": {
+        "allowed": true,
+        "reason": null
+      },
+      "switching": null,
+      "switch_defaults": null
+    },
+    {
+      "id": "p-vid-m1",
+      "label": "机器 1 · G4 · a2***",
+      "preset_id": "p-vid",
+      "preset_name": "MiniMax H3 视频生成",
+      "index": 0,
+      "account": "a2user@example.test",
+      "gpu": "G4",
+      "session_name": "cm-p-vid-m1-vid001",
+      "phase": "running",
+      "alert": null,
+      "allocating": null,
+      "steps": [
+        {
+          "key": "install:comfyui",
+          "label": "安装 ComfyUI",
+          "state": "done",
+          "progress": null
+        },
+        {
+          "key": "download:minimax-h3",
+          "label": "下载 MiniMax H3 视频",
+          "state": "done",
+          "progress": null
+        },
+        {
+          "key": "start:minimax-h3",
+          "label": "启动 MiniMax H3 视频",
+          "state": "done",
+          "progress": null
+        },
+        {
+          "key": "smoke:minimax-h3",
+          "label": "冒烟测试 MiniMax H3 视频",
+          "state": "done",
+          "progress": null
+        }
+      ],
+      "instances": [
+        {
+          "entry_id": "minimax-h3",
+          "name": "MiniMax H3 视频",
+          "kind": "video",
+          "served_name": "minimax-h3",
+          "state": "ready",
+          "progress": null,
+          "error": null,
+          "compute_backend": "cuda",
+          "images_done": 2,
+          "running": 0,
+          "pending": 0,
+          "generate": {
+            "allowed": true,
+            "reason": null
+          },
+          "comfy_ui": {
+            "port": 51236,
+            "allowed": true,
+            "reason": null
+          }
+        }
+      ],
+      "resources": {
+        "vram_used_gib": 76.2,
+        "vram_total_gib": 96.0,
+        "ram_used_gib": 44.0,
+        "ram_total_gib": 180.0,
+        "disk_used_gib": 78.5,
+        "disk_total_gib": 235.0,
+        "cpu_percent": 31.0,
+        "cpu_cores": 12,
+        "at": 1795420798.0
+      },
+      "idle": {
+        "minutes": 30,
+        "idle_seconds": 90.0,
+        "release_at": 1795422510.0,
+        "busy": false
+      },
+      "started_at": 1795419000.0,
+      "data_at": 1795420798.0,
+      "ended_at": null,
+      "spend": {
+        "value": 4.35,
+        "includes_others": false,
+        "final": false
+      },
+      "failure": null,
+      "release_error": null,
+      "ended": null,
+      "takeover": null,
+      "switch": {
+        "allowed": true,
+        "reason": null
+      },
+      "switching": null,
+      "switch_defaults": null
+    },
+    {
+      "id": "p-img-m2",
+      "label": "机器 2 · G4 · a1***",
+      "preset_id": "p-img",
+      "preset_name": "生图与 4K 放大",
+      "index": 1,
+      "account": "a1user@example.test",
+      "gpu": "G4",
+      "session_name": "cm-p-img-m2-img002",
+      "phase": "ended",
+      "alert": null,
+      "allocating": null,
+      "steps": [],
+      "instances": [
+        {
+          "entry_id": "qwen-image-2.1-uc",
+          "name": "Qwen-Image 2.1 无审查完整版",
+          "kind": "image",
+          "served_name": "qwen-image-2.1",
+          "state": "stopped",
+          "progress": null,
+          "error": null,
+          "compute_backend": "triton",
+          "images_done": 1,
+          "running": null,
+          "pending": null,
+          "generate": {
+            "allowed": false,
+            "reason": "实例当前部署中，暂不可用"
+          },
+          "comfy_ui": {
+            "port": null,
+            "allowed": false,
+            "reason": "实例当前部署中，暂不可用"
+          }
+        }
+      ],
+      "resources": null,
+      "idle": null,
+      "started_at": 1795413600.0,
+      "data_at": 1795417200.0,
+      "ended_at": 1795417200.0,
+      "spend": {
+        "value": 8.71,
+        "includes_others": true,
+        "final": true
+      },
+      "failure": null,
+      "release_error": null,
+      "ended": {
+        "reason": "not_serving"
+      },
+      "takeover": null,
+      "switch": {
+        "allowed": false,
+        "reason": "机器已结束"
+      },
+      "switching": null,
+      "switch_defaults": null
+    }
+  ],
+  "gateway": {
+    "lan_url": "http://192.168.1.20:8000",
+    "local_url": "http://127.0.0.1:8000",
+    "key_masked": "sk-colab-••••••••••••••••3f9a",
+    "base_urls": {
+      "llm": "http://192.168.1.20:8000/v1",
+      "image": "http://192.168.1.20:8000/image",
+      "video": "http://192.168.1.20:8000/video"
+    },
+    "routes": [
+      {
+        "prefix": "/image",
+        "served_name": "qwen-image-2.1",
+        "kind": "image",
+        "machine_id": "p-img-m1",
+        "machine_label": "机器 1 · G4 · a1***",
+        "state": "available",
+        "detail": null
+      },
+      {
+        "prefix": "/video",
+        "served_name": "minimax-h3",
+        "kind": "video",
+        "machine_id": "p-vid-m1",
+        "machine_label": "机器 1 · G4 · a2***",
+        "state": "available",
+        "detail": null
+      },
+      {
+        "prefix": "/v1",
+        "served_name": "qwen3.8-27b",
+        "kind": "llm",
+        "machine_id": null,
+        "machine_label": null,
+        "state": "not_running",
+        "detail": null
+      }
+    ]
+  },
+  "page_access": {
+    "lan_enabled": false,
+    "lan_url": null
+  },
+  "unmanaged": [],
+  "todo": [],
+  "local_comfy": {
+    "enabled": false,
+    "url": "http://127.0.0.1:8188",
+    "status": "disabled",
+    "reason": null,
+    "running": null,
+    "pending": null,
+    "gpu": null,
+    "vram_gib": null,
+    "models": [],
+    "runtime": {
+      "available": true,
+      "controls": true,
+      "running": false,
+      "pid": null,
+      "reason": null
+    }
+  }
+}

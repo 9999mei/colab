@@ -130,8 +130,8 @@ def _check_route(case: str, route: dict[str, Any]) -> None:
 
 
 def check_size(case: str, size: tuple[int, int]) -> None:
-    """The image's own size, which only the real VAE and SeedVR2 produce (the stand-ins decode to a fixed
-    64x48 or 128x96): t2i the native 16:9 canvas; edit image 1's canvas; 4k >= 3840 px, 1:1."""
+    """The image's own size as the real VAE and SeedVR2 produce it: t2i the native 16:9 canvas; edit image 1's
+    canvas; 4k >= 3840 px, 1:1."""
     w, h = size
     if case == "t2i":
         assert size == T2I_16_9, f"t2i: {w}x{h}, expected {T2I_16_9}"
@@ -156,7 +156,7 @@ def _through_client(session: PaidSession, lan_ip: str, gport: int, key: str, out
         path.write_bytes(_make_solid_rgb_png(w, h, rgb))
         refs.append(str(path))
     cases = (
-        ("t2i", "雨后江南古镇，石桥与灯笼，电影感", {"aspect_ratio": "16:9", "seed": 7}),
+        ("t2i", "雨后江南古镇，石桥与灯笼，电影感", {"aspect_ratio": "16:9", "enhance": True, "seed": 7}),  # the enhancer is off unless asked for
         ("edit", "把三张参考图的颜色融合成一幅抽象画", {"images": refs, "enhance": False, "seed": 8}),
         ("4k", "雪山下的小木屋，清晨薄雾", {"aspect_ratio": "1:1", "upscale_4k": True, "enhance": False, "seed": 9}),
     )
@@ -194,8 +194,8 @@ def _through_generate_endpoints(session: PaidSession, mport: int, mid: str, out:
     try:
         assert ws.status_code == 101, f"event stream: HTTP {ws.status_code}"
         cases = (
-            ("t2i", {"prompt": "海边灯塔，黄昏，油画质感", "aspect_ratio": "16:9", "seed": 11}),
-            ("edit", {"prompt": "同一个场景，换成夜景并点亮灯光", "images": [uploaded], "seed": 12}),
+            ("t2i", {"prompt": "海边灯塔，黄昏，油画质感", "aspect_ratio": "16:9", "enhance": True, "seed": 11}),
+            ("edit", {"prompt": "同一个场景，换成夜景并点亮灯光", "images": [uploaded], "enhance": True, "seed": 12}),
             ("4k", {"prompt": "樱花树下的石阶", "aspect_ratio": "1:1", "upscale_4k": True, "enhance": False, "seed": 13}),
         )
         for case, params in cases:

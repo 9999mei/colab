@@ -115,8 +115,10 @@ def instance_plan(
     engines: Mapping[EngineName, EngineSpec],
     idle_minutes: int,
     default_deadline_s: int = DEFAULT_DEPLOY_DEADLINE_S,
+    release_policy: str | None = None,
 ) -> dict[str, Any]:
-    """Build the `/content/colab-agent/plan.json` payload for one machine."""
+    """Build the `/content/colab-agent/plan.json` payload for one machine. `release_policy` (agent/protocol.py
+    RELEASE_POLICIES, through manager/vm.py) is written only when given; the agent reads its absence as from_start."""
     ordered = order_entries(entries)
     shares = vram_shares(ordered, gpu.vram_gib)
     unique_engines: list[EngineName] = []
@@ -153,6 +155,7 @@ def instance_plan(
             }
             for e in ordered
         ],
+        **({"release_policy": release_policy} if release_policy is not None else {}),
     }
 
 

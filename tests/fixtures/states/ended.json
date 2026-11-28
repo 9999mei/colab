@@ -76,6 +76,29 @@
         }
       },
       {
+        "id": "qwen3.8-27b-uc-512k",
+        "name": "Qwen3.8-27B 无审查版（512K）",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3.8-27b-512k",
+        "route_prefix": "/v1",
+        "vram_gib": 55.0,
+        "disk_gib": 31.0,
+        "note": "512K 上下文",
+        "usage": {
+          "machines": [],
+          "presets": []
+        },
+        "edit": {
+          "allowed": true,
+          "reason": null
+        },
+        "delete": {
+          "allowed": true,
+          "reason": null
+        }
+      },
+      {
         "id": "qwen3.8-27b-official-1m",
         "name": "Qwen3.8-27B 官方版",
         "kind": "llm",
@@ -381,7 +404,13 @@
       "ended": {
         "reason": "idle"
       },
-      "takeover": null
+      "takeover": null,
+      "switch": {
+        "allowed": false,
+        "reason": "机器已结束"
+      },
+      "switching": null,
+      "switch_defaults": null
     },
     {
       "id": "adhoc-m1-nodata",
@@ -428,7 +457,13 @@
       "ended": {
         "reason": "user_stop"
       },
-      "takeover": null
+      "takeover": null,
+      "switch": {
+        "allowed": false,
+        "reason": "机器已结束"
+      },
+      "switching": null,
+      "switch_defaults": null
     },
     {
       "id": "p-vid-old-m1",
@@ -480,13 +515,21 @@
       "failure": {
         "message": "该部署由旧版本发起，内置节点已变更，请重新部署（custom_node 源码目录不存在：comfy_assets/custom_nodes/h3_router）",
         "deterministic": true,
-        "auto_release_at": null
+        "auto_release_at": null,
+        "kind": "deploy",
+        "kept_billing": false
       },
       "release_error": null,
       "ended": {
         "reason": "deterministic_failure"
       },
-      "takeover": null
+      "takeover": null,
+      "switch": {
+        "allowed": false,
+        "reason": "机器已结束"
+      },
+      "switching": null,
+      "switch_defaults": null
     }
   ],
   "gateway": {
@@ -515,5 +558,23 @@
     "lan_url": null
   },
   "unmanaged": [],
-  "todo": []
+  "todo": [],
+  "local_comfy": {
+    "enabled": false,
+    "url": "http://127.0.0.1:8188",
+    "status": "disabled",
+    "reason": null,
+    "running": null,
+    "pending": null,
+    "gpu": null,
+    "vram_gib": null,
+    "models": [],
+    "runtime": {
+      "available": true,
+      "controls": true,
+      "running": false,
+      "pid": null,
+      "reason": null
+    }
+  }
 }

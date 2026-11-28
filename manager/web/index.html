@@ -90,6 +90,8 @@
     --shadow-overlay: 0 16px 40px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.08);
 
     --nav-width: 196px;
+    --rail-width: 64px;
+    --radius-rail-item: 12px;
     --drawer-width: 412px;
     --main-width: 1240px;
     --bar-height: 4px;
@@ -135,6 +137,25 @@
   .nav-badge.tag-info { background: var(--c-primary-weak); color: var(--c-primary); }
   .nav-foot { margin-top: auto; padding: var(--sp-4) var(--sp-2) 0; border-top: 1px solid var(--c-border); font-size: var(--fs-xs); color: var(--c-muted); line-height: 1.55; }
   .nav-foot code { font-size: var(--fs-2xs); color: var(--c-text-2); background: var(--c-surface-2); padding: 1px 5px; border-radius: var(--radius-xs); overflow-wrap: anywhere; }
+
+  /* 生成页签打开时导航收成图标栏（名称与计数在悬停提示里，app.js 写 data-tip）；其他页签是文字导航；窄屏仍是顶部导航 */
+  @media (min-width: 961px) {
+    .shell.is-rail { grid-template-columns: var(--rail-width) minmax(0, 1fr); }
+    .shell.is-rail .main-wrap { height: 100vh; }
+    .shell.is-rail .nav-inner { align-items: center; padding: var(--sp-4) 0 var(--sp-3); }
+    .shell.is-rail .brand { padding: var(--sp-1) 0 var(--sp-4); }
+    .shell.is-rail .brand-text, .shell.is-rail .nav-foot { display: none; }
+    /* the item's name stays its accessible name (and the 生成 panel's label): hidden on screen, not removed */
+    .shell.is-rail .nav-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+    .shell.is-rail .nav-list { align-items: center; gap: 6px; }
+    .shell.is-rail .nav-item { position: relative; width: 40px; height: 40px; padding: 0; justify-content: center; border-radius: var(--radius-rail-item); }
+    .shell.is-rail .nav-item svg { width: 20px; height: 20px; }
+    .shell.is-rail .nav-badge { position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; padding: 0; font-size: 0; background: var(--c-muted); box-shadow: 0 0 0 2px var(--c-surface); }
+    .shell.is-rail .nav-badge.tag-ok { background: var(--c-ok); }
+    .shell.is-rail .nav-badge.tag-warn { background: var(--c-warn); }
+    .shell.is-rail .nav-badge.tag-danger { background: var(--c-danger); }
+    .shell.is-rail .nav-badge.tag-info { background: var(--c-primary); }
+  }
 
   /* 右侧主区与运行中左右分栏 */
   .main-wrap { min-width: 0; display: flex; flex-direction: column; min-height: 100vh; }
@@ -341,7 +362,9 @@
   .drawer-insts { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--sp-1); font-size: var(--fs-xs); }
   .drawer-inst-item { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; padding-top: var(--sp-1); border-top: 1px solid var(--c-border); }
   .drawer-inst-item:first-child { padding-top: 0; border-top: 0; }
-  .drawer-inst-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+  /* the name keeps a readable width: a long state (an instance's error) moves to its own line and wraps there */
+  .drawer-inst-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 calc(var(--sp-6) * 5); }
+  .drawer-inst-item > .tag { white-space: normal; overflow-wrap: anywhere; }
   .drawer-inst-meta { display: flex; flex-wrap: wrap; gap: var(--sp-1); align-items: center; }
   .drawer-ctrl-row { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; font-size: var(--fs-xs); color: var(--c-text-2); padding-top: var(--sp-1); }
   .drawer-ctrl-actions { display: inline-flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; }
@@ -477,6 +500,40 @@
     .nav-item { min-height: 40px; }
   }
 
+  /* 更换模型（design/ui-v6-a-switch-modal.html）：行内 / 抽屉入口与不可用原因、弹窗里的当前模型与更换影响 */
+  .act-cell-inner { display: inline-flex; flex-direction: column; align-items: flex-end; gap: var(--sp-1); }
+  .act-reason { font-size: var(--fs-2xs); color: var(--c-muted); white-space: normal; text-align: right; max-width: calc(var(--sp-6) * 6); }
+  .sec-title { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; }
+  .cur-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; }
+  .cur-item { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-2) var(--sp-3); padding: var(--sp-2) 0; border-top: 1px solid var(--c-border); font-size: var(--fs-xs); }
+  .cur-item:first-child { border-top: 0; padding-top: 0; }
+  .cur-main { display: flex; flex-direction: column; gap: calc(var(--sp-1) / 2); min-width: 0; flex: 1; overflow-wrap: anywhere; }
+  .cur-name { font-size: var(--fs-sm); color: var(--c-text); }
+  .cur-meta { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); align-items: center; color: var(--c-text-2); }
+  .cur-side { display: inline-flex; align-items: center; gap: var(--sp-2); flex-shrink: 0; }
+  .model-pick-sub { display: block; margin-top: calc(var(--sp-1) / 2); font-size: var(--fs-xs); color: var(--c-muted); }
+  .model-pick-sub code { font-size: var(--fs-2xs); color: var(--c-text-2); }
+  .model-pick .mini-pill { vertical-align: 1px; }
+  .impact-box { padding: var(--sp-3); border: 1px solid var(--c-border-strong); border-radius: var(--radius-sm); background: var(--c-surface); flex-shrink: 0; }
+  .impact-box.is-loss { border-color: var(--c-danger-border); }
+  .impact-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; margin-bottom: var(--sp-2); }
+  .impact-head h3 { font-size: var(--fs-sm); }
+  .impact-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--sp-2); font-size: var(--fs-xs); color: var(--c-text-2); }
+  .impact-list li { display: grid; grid-template-columns: calc(var(--sp-6) + var(--sp-4)) minmax(0, 1fr); gap: var(--sp-2); align-items: baseline; overflow-wrap: anywhere; }
+  .impact-list li.impact-sep-li { display: block; }
+  .impact-list .tag { justify-content: center; }
+  .impact-list code { font-size: var(--fs-2xs); color: var(--c-text); }
+  .impact-loss { color: var(--c-danger); font-weight: 600; }
+  .impact-sep { margin: var(--sp-1) 0; border: 0; border-top: 1px solid var(--c-border); }
+  .fail-actions { display: flex; gap: var(--sp-2); flex-wrap: wrap; margin-top: var(--sp-2); }
+  /* 抽屉展开且中等宽屏时（同上方收紧规则），行内「更换模型」只留图标，名称仍是它的无障碍名称与悬停提示 */
+  @media (max-width: 1480px) {
+    .running-stage.has-drawer .act-stack .act-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+    /* the hidden label is placed inside its button, not against the page (which it would widen past the table's scroll box) */
+    .running-stage.has-drawer .act-stack .btn-switch { position: relative; padding-left: calc(var(--sp-1) * 1.5); padding-right: calc(var(--sp-1) * 1.5); }
+    .running-stage.has-drawer .act-reason { max-width: calc(var(--sp-6) * 3); }
+  }
+
   /* 置于末尾，确保 [hidden] 覆盖单类 display */
   [hidden] { display: none; }
 </style>
@@ -490,48 +547,48 @@
         <span class="brand-mark" aria-hidden="true">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/></svg>
         </span>
-        <span>Colab GPU 管理器</span>
+        <span class="brand-text">Colab GPU 管理器</span>
       </div>
       <div class="nav-list" role="tablist" aria-label="功能页签">
         <button type="button" class="nav-item is-active" role="tab" id="tab-btn-running" data-action="select-tab" data-tab="running" aria-controls="running" aria-selected="true">
           <span class="nav-item-label">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="2" y="4" width="20" height="6" rx="2"/><rect x="2" y="14" width="20" height="6" rx="2"/><circle cx="6" cy="7" r="1"/><circle cx="6" cy="17" r="1"/></svg>
-            运行中
+            <span class="nav-text">运行中</span>
           </span>
           <span class="nav-badge num" data-slot="nav-badge-running" hidden></span>
         </button>
         <button type="button" class="nav-item" role="tab" id="tab-btn-generate" data-action="select-tab" data-tab="generate" aria-controls="generate" aria-selected="false">
           <span class="nav-item-label">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m3 17 5-5 4 4 3-3 6 6"/></svg>
-            生成
+            <span class="nav-text">生成</span>
           </span>
           <span class="nav-badge num" data-slot="nav-badge-generate" hidden></span>
         </button>
         <button type="button" class="nav-item" role="tab" id="tab-btn-presets" data-action="select-tab" data-tab="presets" aria-controls="presets" aria-selected="false">
           <span class="nav-item-label">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
-            预设
+            <span class="nav-text">预设</span>
           </span>
           <span class="nav-badge num" data-slot="nav-badge-presets" hidden></span>
         </button>
         <button type="button" class="nav-item" role="tab" id="tab-btn-accounts" data-action="select-tab" data-tab="accounts" aria-controls="accounts" aria-selected="false">
           <span class="nav-item-label">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.6-3.5 4.4-5 8-5s6.4 1.5 8 5"/></svg>
-            账号
+            <span class="nav-text">账号</span>
           </span>
           <span class="nav-badge num" data-slot="nav-badge-accounts" hidden></span>
         </button>
         <button type="button" class="nav-item" role="tab" id="tab-btn-gateway" data-action="select-tab" data-tab="gateway" aria-controls="gateway" aria-selected="false">
           <span class="nav-item-label">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.5 11.2 16.5 7M7.5 12.8 16.5 17"/></svg>
-            网关
+            <span class="nav-text">网关</span>
           </span>
           <span class="nav-badge num" data-slot="nav-badge-gateway" hidden></span>
         </button>
         <button type="button" class="nav-item" role="tab" id="tab-btn-catalog" data-action="select-tab" data-tab="catalog" aria-controls="catalog" aria-selected="false">
           <span class="nav-item-label">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5z"/><path d="M4 18.5A2.5 2.5 0 0 1 6.5 16H20"/></svg>
-            模型目录
+            <span class="nav-text">模型目录</span>
           </span>
           <span class="nav-badge num" data-slot="nav-badge-catalog" hidden></span>
         </button>
@@ -669,6 +726,8 @@
               <p class="fail-line" data-slot="dr-alloc-failed-text"></p>
             </div>
 
+            <p class="note" data-slot="dr-switch-note" role="status" hidden></p>
+
             <ol class="drawer-steps" data-slot="dr-steps" hidden></ol>
 
             <div class="alert" data-slot="dr-alert-box" hidden>
@@ -679,6 +738,9 @@
             <div class="drawer-block" data-slot="dr-failure-box" hidden>
               <p class="fail-line" data-slot="dr-failure-text"></p>
               <p class="note" data-slot="dr-failure-policy" hidden></p>
+              <div class="fail-actions" data-slot="dr-switch-fail-actions" hidden>
+                <button type="button" class="btn btn-sm btn-soft-primary" data-action="switch-drawer-machine" data-slot="dr-reselect-btn">重新选择模型</button>
+              </div>
             </div>
 
             <div class="drawer-block" data-slot="dr-release-error-box" hidden>
@@ -699,12 +761,17 @@
                   <option value="15">空闲 15 分</option>
                   <option value="30">空闲 30 分</option>
                   <option value="60">空闲 60 分</option>
+                  <option value="after-switch" data-slot="idle-after-switch" hidden></option>
                 </select>
+                <button type="button" class="btn btn-sm btn-switch" data-action="switch-drawer-machine" data-slot="dr-switch-btn" hidden>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 8h14l-4-4M20 16H6l4 4"/></svg>更换模型
+                </button>
                 <button type="button" class="btn btn-sm btn-danger-ghost" data-action="stop-drawer-machine" data-slot="dr-stop-btn" hidden>停止并释放</button>
                 <button type="button" class="btn btn-sm" disabled data-slot="dr-releasing-btn" hidden>释放中…</button>
                 <a class="btn btn-sm" href="https://colab.research.google.com/" target="_blank" rel="noopener noreferrer" data-slot="dr-colab-web" hidden>打开 Colab 网页手动断开</a>
               </div>
             </div>
+            <p class="note" id="dr-switch-reason" data-slot="dr-switch-reason" hidden></p>
             <p class="note" data-slot="dr-idle-policy-note" hidden>设为关闭时，部署失败也不会自动释放。</p>
             <p class="fail-line" data-slot="dr-idle-error" role="alert" hidden></p>
             <p class="fail-line" data-slot="dr-action-error" role="alert" hidden></p>
@@ -733,22 +800,32 @@
       </div>
     </section>
 
-    <!-- ==================== 生成 TAB（双栏：模型 + 参数 | 结果 + 最近结果；generate.js） ==================== -->
-    <section class="view" id="generate" data-view="generate" role="tabpanel" aria-labelledby="tab-btn-generate" hidden>
-      <div class="page-pad">
-        <div class="page-head">
-          <div class="page-head-left">
-            <h1>生成</h1>
-            <span class="muted page-head-meta">用运行中的图像 / 视频模型直接出图、出视频</span>
-          </div>
-        </div>
-        <div data-slot="gen-notice"></div>
-        <div data-slot="gen-empty" hidden></div>
-        <div class="gen-split" data-slot="gen-split" hidden>
-          <div><div data-slot="gen-models"></div><div class="section-gap" data-slot="gen-params"></div></div>
-          <div class="gen-aside"><div data-slot="gen-result"></div><div class="section-gap" data-slot="gen-recent"></div></div>
+    <!-- ==================== 生成 TAB（design/ui-v5-b-composer.html：连接胶囊 + 舞台 + 底部创作栏 + 右侧最近 / 详情；generate.js） ==================== -->
+    <section class="view gen-v5" id="generate" data-view="generate" role="tabpanel" aria-labelledby="tab-btn-generate" hidden>
+      <div class="g-gen">
+        <header class="g-top" data-slot="g-top"></header>
+        <div class="g-body" data-slot="g-body">
+          <section class="g-work" aria-label="画布与创作栏">
+            <div class="g-stage-head" data-slot="g-stage-head"></div>
+            <div class="g-stage" data-slot="g-stage" data-drop="stage">
+              <div class="g-stage-paint" data-slot="g-paint-host" hidden></div>
+              <div class="g-stage-layer" data-slot="g-stage-layer"></div>
+            </div>
+            <div class="g-stage-foot" data-slot="g-stage-foot" aria-live="polite"></div>
+            <div class="g-composer" data-slot="g-composer" hidden>
+              <div class="g-composer-form" data-slot="g-composer-form" hidden></div>
+              <div class="g-composer-bar" data-slot="g-composer-bar" hidden></div>
+            </div>
+          </section>
+          <aside class="g-side" data-slot="g-side" aria-label="最近结果"></aside>
         </div>
       </div>
+      <div class="g-pop" data-slot="g-pop" role="dialog" hidden></div>
+      <div class="g-tip" data-slot="g-tip" role="tooltip" hidden></div>
+      <div class="g-toasts" data-slot="g-toasts" aria-live="polite"></div>
+      <div class="g-layer" data-slot="g-settings" hidden></div>
+      <div class="g-layer g-modal-layer" data-slot="g-confirm" hidden></div>
+      <div class="g-layer g-viewer-layer" data-slot="g-viewer" hidden></div>
     </section>
 
     <!-- ==================== 2. 预设 TAB（6 列清单式表格） ==================== -->
@@ -1030,21 +1107,27 @@
       </div>
 
       <div>
-        <div class="flabel">空闲自动释放 <span class="muted">（每台机器各自计时；连续多久没有请求就释放、停止计费）</span></div>
+        <div class="flabel">空闲自动释放 <span class="muted" data-slot="dm-idle-hint">（每台机器各自计时；连续多久没有请求就释放、停止计费）</span><span class="muted" data-slot="dm-idle-hint-switch" hidden>（更换后沿用；连续多久没有请求就释放、停止计费）</span></div>
         <div class="choices" data-slot="dm-idle-choices">
-          <label class="choice"><input type="radio" name="dm-idle" value="0"> 关闭</label>
-          <label class="choice"><input type="radio" name="dm-idle" value="15"> 15 分钟</label>
-          <label class="choice"><input type="radio" name="dm-idle" value="30"> 30 分钟</label>
-          <label class="choice"><input type="radio" name="dm-idle" value="60"> 60 分钟</label>
+          <label class="choice"><input type="radio" name="dm-idle" value="0"> 关闭<span class="muted" data-slot="dm-idle-current" hidden>（当前）</span></label>
+          <label class="choice"><input type="radio" name="dm-idle" value="15"> 15 分钟<span class="muted" data-slot="dm-idle-current" hidden>（当前）</span></label>
+          <label class="choice"><input type="radio" name="dm-idle" value="30"> 30 分钟<span class="muted" data-slot="dm-idle-current" hidden>（当前）</span></label>
+          <label class="choice"><input type="radio" name="dm-idle" value="60"> 60 分钟<span class="muted" data-slot="dm-idle-current" hidden>（当前）</span></label>
         </div>
         <p class="note" data-slot="dm-idle-note">设为关闭时，部署失败也不会自动释放。</p>
         <p class="note" data-slot="dm-idle-note-takeover" hidden>设为关闭时，部署失败也不会释放这台机器；其它取值下失败会自动释放</p>
+        <p class="note" data-slot="dm-idle-note-switch" hidden>新模型全部就绪后，由机器上的代理按这个时长空闲释放（关闭管理器也生效）；就绪前不自动释放</p>
       </div>
 
       <div class="fit-box" data-slot="dm-fit-box">
         <div class="fit-verdict" data-slot="dm-fit-verdict">放置核算由后端按模型目录和显卡表给出</div>
         <ul class="fit-reasons" data-slot="dm-fit-reasons" hidden></ul>
       </div>
+
+      <section class="impact-box" data-slot="dm-impact" aria-labelledby="dm-impact-title" hidden>
+        <div class="impact-head"><h3 id="dm-impact-title">更换影响</h3><span class="muted">确认前请看清</span></div>
+        <ul class="impact-list" data-slot="dm-impact-list"></ul>
+      </section>
     </div>
 
     <div class="modal-foot">
@@ -1148,16 +1231,23 @@
       <div class="res-empty" data-slot="mr-res-empty" hidden></div>
     </td>
     <td class="col-act">
-      <div class="act-stack">
-        <button type="button" class="btn btn-sm" data-action="open-machine-log" data-slot="mr-btn-log">日志</button>
-        <select class="idle-sel row-idle-sel" data-action="set-idle" data-slot="mr-idle-sel" aria-label="空闲自动释放" hidden>
-          <option value="0">不释放</option>
-          <option value="15">15分</option>
-          <option value="30">30分</option>
-          <option value="60">60分</option>
-        </select>
-        <button type="button" class="btn btn-sm btn-danger-ghost" data-action="stop-machine" data-slot="mr-btn-stop" hidden>停止</button>
-        <button type="button" class="btn btn-sm" disabled data-slot="mr-btn-releasing" hidden>释放中…</button>
+      <div class="act-cell-inner">
+        <div class="act-stack">
+          <button type="button" class="btn btn-sm" data-action="open-machine-log" data-slot="mr-btn-log">日志</button>
+          <button type="button" class="btn btn-sm btn-switch" data-action="switch-machine" data-slot="mr-btn-switch" title="更换模型" hidden>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 8h14l-4-4M20 16H6l4 4"/></svg><span class="act-label">更换模型</span>
+          </button>
+          <select class="idle-sel row-idle-sel" data-action="set-idle" data-slot="mr-idle-sel" aria-label="空闲自动释放" hidden>
+            <option value="0">不释放</option>
+            <option value="15">15分</option>
+            <option value="30">30分</option>
+            <option value="60">60分</option>
+            <option value="after-switch" data-slot="idle-after-switch" hidden></option>
+          </select>
+          <button type="button" class="btn btn-sm btn-danger-ghost" data-action="stop-machine" data-slot="mr-btn-stop" hidden>停止</button>
+          <button type="button" class="btn btn-sm" disabled data-slot="mr-btn-releasing" hidden>释放中…</button>
+        </div>
+        <span class="act-reason" data-slot="mr-switch-reason" hidden></span>
       </div>
     </td>
   </tr>
@@ -1228,6 +1318,7 @@
     <div class="machine-edit-head">
       <h3 data-slot="dmm-title"></h3>
       <label class="em-account">账号 <select data-slot="dmm-account" aria-label="选择账号"></select><span data-slot="dmm-account-text" hidden></span></label>
+      <span class="mini-pill" data-slot="dmm-takeover-tag" hidden>网页接管</span>
       <button type="button" class="btn btn-sm btn-link" data-action="remove-dm-machine" data-slot="dmm-remove">删除这台</button>
     </div>
     <p class="em-running-hint" data-slot="dmm-running-hint" hidden>该机位当前运行中：未微调时将自动跳过；若需仅微调其余机器，可移除此行。</p>
@@ -1237,10 +1328,17 @@
     </div>
     <div data-slot="dmm-measured-wrap" hidden>
       <p class="note" data-slot="dmm-measured"></p>
-      <p class="note">接管后请不要在该网页笔记本中运行单元格，也不要重启它的运行时</p>
+      <p class="note" data-slot="dmm-notebook-note">接管后请不要在该网页笔记本中运行单元格，也不要重启它的运行时</p>
+    </div>
+    <div data-slot="dmm-current-wrap" hidden>
+      <div class="flabel">当前模型 <span class="muted" data-slot="dmm-current-count"></span></div>
+      <ul class="cur-list" data-slot="dmm-current"></ul>
     </div>
     <div>
-      <div class="flabel">模型 <span class="muted">（可多选；目录来自 models.json）</span></div>
+      <div class="sec-title">
+        <div class="flabel"><span data-slot="dmm-models-title">模型</span> <span class="muted" data-slot="dmm-models-hint">（可多选；目录来自 models.json）</span></div>
+        <button type="button" class="btn btn-sm btn-link" data-action="switch-replace-all" data-slot="dmm-replace-all" hidden>全部替换</button>
+      </div>
       <div data-slot="dmm-models"></div>
     </div>
     <div class="fit-meters" data-slot="dmm-meters">
@@ -1275,7 +1373,7 @@
   <label class="model-pick">
     <span class="model-pick-left">
       <input type="checkbox" data-slot="model-check">
-      <span><strong data-slot="model-name"></strong> <span class="muted" data-slot="model-note" hidden></span></span>
+      <span><strong data-slot="model-name"></strong> <span class="mini-pill tag-ok" data-slot="model-current" hidden>当前</span> <span class="muted" data-slot="model-note" hidden></span><span class="model-pick-sub" data-slot="model-route" hidden></span></span>
     </span>
     <span class="model-pick-need num" data-slot="model-need"></span>
   </label>
@@ -1350,10 +1448,20 @@
 <script src="/ui/catalog_cells.js" defer></script>
 <script src="/ui/catalog_detail.js" defer></script>
 <script src="/ui/catalog_form.js" defer></script>
+<script src="/ui/gen_icons.js" defer></script>
+<script src="/ui/gen_float.js" defer></script>
+<script src="/ui/gen_notify.js" defer></script>
+<script src="/ui/gen_painter.js" defer></script>
+<script src="/ui/gen_attach.js" defer></script>
+<script src="/ui/switch_parts.js" defer></script>
 <script src="/ui/schema_form.js" defer></script>
 <script src="/ui/gen_models.js" defer></script>
 <script src="/ui/gen_result.js" defer></script>
+<script src="/ui/gen_history.js" defer></script>
+<script src="/ui/gen_viewer.js" defer></script>
+<script src="/ui/gen_settings.js" defer></script>
 <script src="/api.js" defer></script>
+<script src="/generate_view.js" defer></script>
 <script src="/generate.js" defer></script>
 <script src="/catalog_edit.js" defer></script>
 <script src="/page_access.js" defer></script>

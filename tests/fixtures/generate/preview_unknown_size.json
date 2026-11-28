@@ -1,0 +1,10 @@
+{
+  "mode": "edit",
+  "mode_label": "编辑",
+  "width": null,
+  "height": null,
+  "summary": "编辑 · 画面 — 跟随图1",
+  "ignored": [
+    "aspect_ratio"
+  ]
+}

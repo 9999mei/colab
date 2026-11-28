@@ -125,6 +125,7 @@ class VllmEngine(Engine):
         which_fn: Callable[[str], str | None] = shutil.which,
         urlopen_fn: Callable[..., Any] = urllib.request.urlopen,
     ) -> None:
+        super().__init__()
         self.models_root = Path(models_root)
         self._which_fn = which_fn
         self._urlopen_fn = urlopen_fn

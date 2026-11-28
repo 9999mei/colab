@@ -1,0 +1,49 @@
+{
+  "job": {
+    "id": "6a1f0c2e-0000-4000-8000-000000000013",
+    "status": "failed",
+    "ahead": null,
+    "create_time": 1795420280.0,
+    "start_time": 1795420281.0,
+    "end_time": 1795420293.0,
+    "error": "CUDA out of memory. Tried to allocate 3.50 GiB",
+    "media": null,
+    "mode": "edit",
+    "mode_label": "编辑",
+    "source_id": null
+  },
+  "params": {
+    "prompt": "把三张图的颜色融合成一幅抽象画",
+    "images": [
+      {
+        "spec": "a.png",
+        "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=a.png&subfolder=&type=input"
+      },
+      {
+        "spec": "b.png",
+        "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=b.png&subfolder=&type=input"
+      },
+      {
+        "spec": "c.png",
+        "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=c.png&subfolder=&type=input"
+      }
+    ],
+    "ref_mode": "edit",
+    "mask": [],
+    "aspect_ratio": "16:9",
+    "upscale_4k": false,
+    "enhance": false,
+    "steps": 0,
+    "seed": -1
+  },
+  "reusable": {
+    "allowed": true,
+    "reason": null
+  },
+  "seed": null,
+  "width": null,
+  "height": null,
+  "steps": null,
+  "submitter": "page",
+  "output": null
+}

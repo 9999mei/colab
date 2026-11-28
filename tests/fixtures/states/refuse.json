@@ -76,6 +76,29 @@
         }
       },
       {
+        "id": "qwen3.8-27b-uc-512k",
+        "name": "Qwen3.8-27B 无审查版（512K）",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3.8-27b-512k",
+        "route_prefix": "/v1",
+        "vram_gib": 55.0,
+        "disk_gib": 31.0,
+        "note": "512K 上下文",
+        "usage": {
+          "machines": [],
+          "presets": []
+        },
+        "edit": {
+          "allowed": true,
+          "reason": null
+        },
+        "delete": {
+          "allowed": true,
+          "reason": null
+        }
+      },
+      {
         "id": "qwen3.8-27b-official-1m",
         "name": "Qwen3.8-27B 官方版",
         "kind": "llm",
@@ -443,5 +466,23 @@
     "lan_url": null
   },
   "unmanaged": [],
-  "todo": []
+  "todo": [],
+  "local_comfy": {
+    "enabled": false,
+    "url": "http://127.0.0.1:8188",
+    "status": "disabled",
+    "reason": null,
+    "running": null,
+    "pending": null,
+    "gpu": null,
+    "vram_gib": null,
+    "models": [],
+    "runtime": {
+      "available": true,
+      "controls": true,
+      "running": false,
+      "pid": null,
+      "reason": null
+    }
+  }
 }

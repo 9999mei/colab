@@ -1,0 +1,32 @@
+{
+  "job": {
+    "id": "6a1f0c2e-0000-4000-8000-000000000018",
+    "status": "completed",
+    "ahead": null,
+    "create_time": 1795418800.0,
+    "start_time": 1795418801.0,
+    "end_time": 1795418810.0,
+    "error": null,
+    "media": {
+      "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=other_00001_.png&subfolder=QwenImage&type=output",
+      "kind": "image"
+    },
+    "mode": null,
+    "mode_label": null,
+    "source_id": null
+  },
+  "params": null,
+  "reusable": {
+    "allowed": false,
+    "reason": "这条记录不是这个模型的生成页任务"
+  },
+  "seed": null,
+  "width": null,
+  "height": null,
+  "steps": null,
+  "submitter": "other",
+  "output": {
+    "spec": "QwenImage/other_00001_.png [output]",
+    "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=other_00001_.png&subfolder=QwenImage&type=output"
+  }
+}

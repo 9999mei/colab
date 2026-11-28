@@ -1,0 +1,47 @@
+{
+  "job": {
+    "id": "6a1f0c2e-0000-4000-8000-000000000017",
+    "status": "completed",
+    "ahead": null,
+    "create_time": 1795419000.0,
+    "start_time": 1795419001.0,
+    "end_time": 1795419070.0,
+    "error": null,
+    "media": {
+      "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=edit_00002_.png&subfolder=QwenImage&type=output",
+      "kind": "image"
+    },
+    "mode": "edit",
+    "mode_label": "编辑",
+    "source_id": null
+  },
+  "params": {
+    "prompt": "a lighthouse at dusk",
+    "images": [
+      {
+        "spec": "https://example.test/ref.png",
+        "url": "https://example.test/ref.png"
+      }
+    ],
+    "ref_mode": "edit",
+    "mask": [],
+    "aspect_ratio": "16:9",
+    "upscale_4k": false,
+    "enhance": false,
+    "steps": 0,
+    "seed": -1
+  },
+  "reusable": {
+    "allowed": true,
+    "reason": null
+  },
+  "seed": 9,
+  "width": 2496,
+  "height": 1664,
+  "steps": 25,
+  "submitter": "other",
+  "output": {
+    "spec": "QwenImage/edit_00002_.png [output]",
+    "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=edit_00002_.png&subfolder=QwenImage&type=output"
+  }
+}

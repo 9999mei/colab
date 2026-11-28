@@ -1,0 +1,6 @@
+{
+  "deleted": null,
+  "files_deleted": 0,
+  "records_only": true,
+  "reason": "只删除了任务记录：这台机器由旧版本部署，它的 ComfyUI 不能删除输出文件，文件随机器释放一起删除（重新部署后删除记录会一并删除文件）"
+}

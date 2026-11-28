@@ -131,6 +131,7 @@ class ComfyEngine(Engine):
         read_proc_cmdline_fn: Callable[[int], list[str] | None] = read_proc_cmdline,
         kill_pid_fn: Callable[[int, int], None] = os.kill,
     ) -> None:
+        super().__init__()
         self.models_root = Path(models_root)
         self.runtime_root = Path(runtime_root)
         self.io_root = Path(io_root)

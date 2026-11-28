@@ -8,7 +8,10 @@
       "start_time": 1795420797.0,
       "end_time": 1795420799.0,
       "error": "CUDA out of memory. Tried to allocate 3.50 GiB",
-      "media": null
+      "media": null,
+      "mode": "t2i",
+      "mode_label": "文生图",
+      "source_id": null
     },
     {
       "id": "job-2",
@@ -18,7 +21,10 @@
       "start_time": 1795419905.0,
       "end_time": 1795419940.0,
       "error": "CUDA out of memory. Tried to allocate 2.00 GiB",
-      "media": null
+      "media": null,
+      "mode": "edit",
+      "mode_label": "编辑",
+      "source_id": null
     },
     {
       "id": "job-1",
@@ -31,7 +37,10 @@
       "media": {
         "url": "/api/generate/p-img-m1/qwen-image-2.1-uc/media?filename=QwenImage%2Ft2i_00001_.png&subfolder=&type=output",
         "kind": "image"
-      }
+      },
+      "mode": "t2i",
+      "mode_label": "文生图",
+      "source_id": null
     }
   ]
 }

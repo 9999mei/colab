@@ -15,7 +15,10 @@
       "tooltip": "可以用 <Picture 1> 指代第 1 张图",
       "advanced": false,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "mode",
@@ -50,7 +53,10 @@
           "label": "参考生视频"
         }
       ],
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "images",
@@ -66,8 +72,12 @@
       "options": null,
       "media": {
         "kind": "image",
-        "max": 9
-      }
+        "max": 9,
+        "base": null
+      },
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "ref_videos",
@@ -83,8 +93,12 @@
       "options": null,
       "media": {
         "kind": "video",
-        "max": 3
-      }
+        "max": 3,
+        "base": null
+      },
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "ref_audios",
@@ -100,8 +114,12 @@
       "options": null,
       "media": {
         "kind": "audio",
-        "max": 3
-      }
+        "max": 3,
+        "base": null
+      },
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "control_video",
@@ -117,8 +135,12 @@
       "options": null,
       "media": {
         "kind": "video",
-        "max": 1
-      }
+        "max": 1,
+        "base": null
+      },
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "control_type",
@@ -149,7 +171,10 @@
           "label": "原样"
         }
       ],
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "control_strength",
@@ -163,7 +188,10 @@
       "tooltip": "控制视频的作用强度，0 = 不使用控制",
       "advanced": true,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "seconds",
@@ -177,7 +205,10 @@
       "tooltip": "0 = 自动（有控制视频按它的长度，否则 5 秒），取整到 5–15 秒",
       "advanced": false,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "aspect_ratio",
@@ -220,7 +251,10 @@
           "label": "21:9"
         }
       ],
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "ref_image_size",
@@ -243,7 +277,10 @@
           "label": "最大（2048 短边）"
         }
       ],
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "megapixels",
@@ -257,7 +294,10 @@
       "tooltip": "1.04 = 原生 768p；调低出草稿更快",
       "advanced": true,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "upscale",
@@ -271,7 +311,10 @@
       "tooltip": "1 = 关闭；大于 1 先小尺寸生成再 3D 潜空间放大并保留音轨（16:9 下 2× 为 1920×1088）",
       "advanced": true,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "turbo",
@@ -285,7 +328,10 @@
       "tooltip": "LightX2V 8 步 768p Turbo LoRA；关闭则用完整 20 步",
       "advanced": true,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "sparse_attn",
@@ -299,7 +345,10 @@
       "tooltip": "ComfyUI 原生 BlockSparseAttention（sol-attn）",
       "advanced": true,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "fast_decode",
@@ -313,7 +362,10 @@
       "tooltip": "只在最终解码用 Sol-H3-VAE；编码仍用标准视频 VAE",
       "advanced": true,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "steps",
@@ -327,7 +379,10 @@
       "tooltip": "0 = 按分支与 Turbo 自动",
       "advanced": true,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": true
     },
     {
       "name": "shift",
@@ -341,7 +396,10 @@
       "tooltip": "视频 sigma shift，0 = 自动",
       "advanced": true,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "seed",
@@ -355,7 +413,10 @@
       "tooltip": "-1 = 每次随机",
       "advanced": true,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": true,
+      "steps": false
     }
   ],
   "stages": [

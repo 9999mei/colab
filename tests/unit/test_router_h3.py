@@ -309,6 +309,8 @@ class TestH3Router(unittest.TestCase):
             },
         )
         self.assertEqual([n for n, (_, o) in inputs.items() if not o["advanced"]], ["prompt", "mode", "images", "seconds", "aspect_ratio"])
+        self.assertEqual([n for n, (_, o) in inputs.items() if o.get("colab_seed")], ["seed"])  # the one param that is the generation seed
+        self.assertEqual([n for n, (_, o) in inputs.items() if o.get("colab_steps")], ["steps"])  # its 0 = by branch and Turbo
 
     def test_route_outputs_the_two_moved_parameters_and_checks_them(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -54,6 +54,7 @@ class MachineAlert(StrEnum):
     task_lost = "task_lost"
     vm_unreachable = "vm_unreachable"
     status_unknown = "status_unknown"
+    switch_aborted = "switch_aborted"  # a model switch did not happen: the old models still run (message says why)
 
 
 class InstanceState(StrEnum):
@@ -109,6 +110,7 @@ class TodoKind(StrEnum):
     task_lost = "task_lost"
     deploy_failed = "deploy_failed"
     alloc_failed = "alloc_failed"
+    switch_failed = "switch_failed"
 
 
 class LogSource(StrEnum):
@@ -194,6 +196,9 @@ ROUTE_PREFIX: dict[ModelKind, str] = {
     ModelKind.image: "/image",
     ModelKind.video: "/video",
 }
+
+# The kinds of model 生成 offers: the ComfyUI ones, on a cloud instance and on the local ComfyUI.
+GENERATE_KINDS: frozenset[ModelKind] = frozenset({ModelKind.image, ModelKind.video})
 
 
 class ContractModel(BaseModel):
@@ -317,6 +322,14 @@ class ClearEndedResponse(ContractModel):
 
 class IdleUpdateRequest(ContractModel):
     idle_minutes: IdleMinutes
+
+
+class MachineSwitchRequest(ContractModel):
+    """Replace the models of a running machine on the same VM (更换模型); its check uses the same body."""
+
+    name: str = Field(min_length=1, max_length=40)  # the machine's name afterwards (as PresetDraft.name)
+    idle_minutes: IdleMinutes  # in force once the new models are ready; nothing releases the machine before
+    models: list[str] = Field(min_length=1)
 
 
 class UnmanagedRef(ContractModel):
@@ -723,10 +736,42 @@ class SpendView(ContractModel):
     final: bool = False
 
 
+class FailureKind(StrEnum):
+    deploy = "deploy"
+    switch = "switch"  # the failure belongs to a model switch (更换模型) of the machine
+
+
 class FailureView(ContractModel):
     message: str
     deterministic: bool = False
     auto_release_at: float | None = None  # Unix timestamp (seconds)
+    kind: FailureKind
+    # phase failed and nothing will release the machine automatically: it is kept and bills until it is stopped
+    # or its models are switched
+    kept_billing: bool
+
+
+class SwitchStep(StrEnum):
+    stopping = "stopping"  # the old models are being ended on the machine (the VM is kept)
+    deploying = "deploying"  # the new models are being deployed; MachineView.steps are the new deployment's
+
+
+class SwitchView(ContractModel):
+    """A machine whose models are being switched (MachineView.switching)."""
+
+    from_models: list[str]  # model names before the switch
+    to_models: list[str]  # model names after it
+    step: SwitchStep
+    started_at: float  # Unix timestamp (seconds)
+    idle_minutes: IdleMinutes  # chosen in the dialog: in force once the new models are ready (0 until then)
+
+
+class SwitchDefaultsView(ContractModel):
+    """The last 更换模型 request of a machine whose switch failed: what a retry starts from."""
+
+    name: str = Field(min_length=1, max_length=40)
+    idle_minutes: IdleMinutes
+    models: list[str] = Field(min_length=1)  # catalog entry ids, in the machine's plan order
 
 
 class EndedView(ContractModel):
@@ -767,6 +812,10 @@ class MachineView(ContractModel):
     release_error: str | None = None
     ended: EndedView | None = None
     takeover: TakeoverView | None = None  # set only for a machine taken over from the web page
+    switch: ActionView  # 更换模型: offered, or why not (manager/switch.py)
+    switching: SwitchView | None = None  # set exactly while a model switch is in progress (phase deploying)
+    # set exactly while the machine is a failed switch (phase failed, failure.kind switch); null otherwise
+    switch_defaults: SwitchDefaultsView | None = None
 
 
 class BaseUrlsView(ContractModel):
@@ -841,6 +890,77 @@ class TodoView(ContractModel):
     anchor: str
 
 
+# ---------------------------------------------------------------- 本机 ComfyUI (the local connection of 生成)
+
+# stopped: the project's local runtime is set up for the address and its ComfyUI is not running (closed on purpose,
+# or never started); unreachable: what is at the address does not answer, and it is not that.
+LocalComfyStatus = Literal["disabled", "connecting", "connected", "unreachable", "stopped"]
+
+
+class LocalRuntimeView(ContractModel):
+    """The project's own local ComfyUI runtime (.pp/comfy-local, scripts/local_comfy.py), which the page may start
+    and stop when the connection's address is that runtime's."""
+
+    available: bool  # set up (python3 scripts/local_comfy.py setup)
+    controls: bool  # the page may start / stop it: set up, and the address is this PC's, on the port it runs or would run on
+    running: bool  # its ComfyUI process runs (whoever started it)
+    pid: int | None = None
+    reason: str | None = None  # why controls is false
+
+
+class LocalWeightView(ContractModel):
+    """One loader file of a model's workflow, and what the local ComfyUI has for it."""
+
+    role: str
+    label: str
+    optional: bool  # a missing optional weight only switches the features that need it off
+    gates: list[str] = Field(default_factory=list)  # the bool params this optional role enables (e.g. ["enhance"])
+    folder: str  # the models folder the file belongs in (first segment of the catalog target)
+    expected: str  # the file the bundled workflow names
+    selected: str | None = None  # the saved choice of the user
+    current: str | None = None  # the file used: selected if listed, else expected if listed, else None
+    options: list[str] = Field(default_factory=list)  # the files the local ComfyUI lists for this loader
+
+
+class LocalModelView(ContractModel):
+    entry_id: str  # the catalog id; the {e} of the model's /api/generate/local/{e}/... endpoints
+    name: str
+    kind: ModelKind
+    served_name: str
+    generate: ActionView
+    weights: list[LocalWeightView] = Field(default_factory=list)
+
+
+class LocalComfyView(ContractModel):
+    enabled: bool
+    url: str
+    status: LocalComfyStatus
+    reason: str | None = None
+    running: int | None = None
+    pending: int | None = None
+    gpu: str | None = None
+    vram_gib: float | None = None
+    models: list[LocalModelView] = Field(default_factory=list)
+    runtime: LocalRuntimeView
+
+
+class LocalComfyRequest(ContractModel):
+    enabled: StrictBool
+    url: str
+    weights: dict[str, dict[str, str | None]] = Field(default_factory=dict)  # model id -> role -> file (None clears)
+
+
+class LocalComfyTestRequest(ContractModel):
+    url: str
+
+
+class LocalComfyTestView(ContractModel):
+    ok: bool
+    reason: str | None = None
+    gpu: str | None = None
+    vram_gib: float | None = None
+
+
 class StateView(ContractModel):
     catalog: CatalogView
     accounts: list[AccountView] = Field(default_factory=list)
@@ -850,12 +970,15 @@ class StateView(ContractModel):
     page_access: PageAccessView
     unmanaged: list[UnmanagedView] = Field(default_factory=list)
     todo: list[TodoView] = Field(default_factory=list)
+    local_comfy: LocalComfyView
 
 
 # ---------------------------------------------------------------- 生成 (mapping §4.0)
 
 ParamType = Literal["string", "int", "float", "bool", "enum", "media"]
-MediaKind = Literal["image", "video", "audio"]
+MediaKind = Literal["image", "video", "audio", "mask"]
+# A job id (ComfyUI's prompt id, a UUID) and what the page sends as `source_id`: letters, digits, "_" and "-".
+JOB_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 
 
 class ParamOptionView(ContractModel):
@@ -866,6 +989,16 @@ class ParamOptionView(ContractModel):
 class ParamMediaView(ContractModel):
     kind: MediaKind
     max: int
+    base: str | None = None  # kind "mask": the image media param whose first item it is drawn on
+
+
+class ParamRequireView(ContractModel):
+    """The weights a bool param needs on this target, and when that need applies."""
+
+    roles: list[str]
+    media_param: str | None = None  # applies only when this media param ...
+    media_present: bool | None = None  # ... has items (True) / has none (False); None = always applies
+    reason: str | None = None  # None = available on this target; otherwise why not
 
 
 class ParamView(ContractModel):
@@ -883,6 +1016,9 @@ class ParamView(ContractModel):
     advanced: bool = False
     options: list[ParamOptionView] | None = None
     media: ParamMediaView | None = None
+    requires: list[ParamRequireView] = Field(default_factory=list)
+    seed: bool = False  # this int param is the generation seed: its `min` (-1) means random; a record's `seed` is the value to write back
+    steps: bool = False  # this int param is the sampling step count: its `min` (0) means the workflow's own (auto)
 
 
 class WorkflowSchemaView(ContractModel):
@@ -898,6 +1034,7 @@ class WorkflowSchemaView(ContractModel):
 class GenerateSubmitRequest(ContractModel):
     client_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     params: dict[str, Any]
+    source_id: str | None = Field(default=None, pattern=JOB_ID_PATTERN)  # the record this one is made from
 
 
 class GenerateSubmitView(ContractModel):
@@ -923,7 +1060,63 @@ class GenerateJobView(ContractModel):
     end_time: float | None = None  # Unix timestamp (seconds)
     error: str | None = None
     media: GenerateMediaView | None = None
+    # mode and source, from the job's own record: in the job list only for finished jobs whose record has been read
+    # (a queued or running one has none there yet); in a job's detail for queued and running jobs too (read from the
+    # queue). null for an entry node without modes, a graph of another model, or a request the entry node refuses.
+    mode: str | None = None
+    mode_label: str | None = None
+    source_id: str | None = None
 
 
 class GenerateJobsView(ContractModel):
     jobs: list[GenerateJobView]
+
+
+class GenerateMediaRefView(ContractModel):
+    spec: str  # the value to put back into a media param
+    url: str  # the manager media address (preview)
+
+
+class GenerateJobDetailView(ContractModel):
+    job: GenerateJobView
+    params: dict[str, Any] | None  # the entry inputs as submitted; media params are lists of GenerateMediaRefView; null when unknown
+    reusable: ActionView
+    seed: int | None = None  # what the run actually used (a random seed is written out)
+    width: int | None = None
+    height: int | None = None
+    steps: int | None = None  # the sampling steps the run used (an automatic choice is written out)
+    submitter: Literal["page", "other"]
+    output: GenerateMediaRefView | None = None  # spec "<subfolder/>name [output]" + url
+
+
+class GenerateIdsRequest(ContractModel):
+    ids: list[Annotated[str, Field(pattern=JOB_ID_PATTERN)]] = Field(min_length=1, max_length=200)
+
+
+class GenerateCancelView(ContractModel):
+    cancelled: bool
+
+
+class GenerateDeleteView(ContractModel):
+    """What a delete or a clear of finished jobs did. The target's colab_routers deletes each record with the files it
+    saved; a target whose package predates that (a machine deployed by an older manager, a local ComfyUI not
+    restarted since) drops the records only, and their files stay."""
+
+    deleted: int | None  # records deleted; null when records_only (ComfyUI's own delete does not say which it had)
+    files_deleted: int  # saved output files deleted
+    records_only: bool  # the target cannot delete files: the records went, their files stay
+    reason: str | None = None  # why output files stay (records_only, or files the target refused); null when none do
+
+
+class GeneratePreviewRequest(ContractModel):
+    params: dict[str, Any]
+    media_sizes: dict[str, list[tuple[int, int]]] = Field(default_factory=dict)  # media param -> (width, height) of each item
+
+
+class GeneratePreviewView(ContractModel):
+    mode: str | None
+    mode_label: str | None
+    width: int | None
+    height: int | None
+    summary: str | None
+    ignored: list[str] = Field(default_factory=list)  # params of the entry node that have no effect in this mode

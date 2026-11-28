@@ -186,7 +186,7 @@ def persist_running_machine(
     pid = app.presets.create(PresetDraft(name="零成本", idle_minutes=30, machines=[
         PresetMachineDraft(account=account, gpu="G4", models=list(sockets))]))
     mid = app.deploy.start_preset(pid)[0]
-    app.deploy._record_workflow_hashes(mid, vm.collect_comfy_bundle_files(PROJECT_ROOT, app.deploy.get_record(mid).plan))
+    app.deploy._record_upload(mid, vm.collect_comfy_bundle_files(PROJECT_ROOT, app.deploy.get_record(mid).plan))
     with app.deploy._lock:
         rec = app.deploy._machines[mid]
         rec.phase = MachinePhase.running

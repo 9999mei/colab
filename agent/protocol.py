@@ -11,6 +11,11 @@ from typing import Any
 AGENT_DIR = "/content/colab-agent"
 PLAN_FILENAME = "plan.json"
 IDLE_MINUTES_FILENAME = "idle-minutes"
+# Written by the manager to end this deployment without releasing the machine (更换模型): its content is the
+# deployment id; the agent ends its instances, writes phase "stopped", releases its lock, and returns. A launch
+# that finds it naming its plan's deployment does not start at all (a launch the kernel queued behind the agent
+# it stopped must not start that deployment again).
+STOP_REQUEST_FILENAME = "stop-request"
 LOCK_FILENAME = "agent.lock"
 STATUS_FILENAME = "status.json"
 AGENT_LOG_FILENAME = "agent.log"
@@ -52,12 +57,22 @@ def comfy_output_dir(deployment_id: str, entry_id: str, *, root: str = COMFY_IO_
 def comfy_temp_dir(deployment_id: str, entry_id: str, *, root: str = COMFY_IO_ROOT) -> str:
     return f"{comfy_io_dir(deployment_id, entry_id, root=root)}/temp"
 
+# A plan's release policy (plan.json "release_policy", absent = RELEASE_FROM_START). from_start: the plan's
+# idle minutes govern every self-release from the agent's start. after_ready (更换模型's new deployment): no
+# self-release of any kind until every instance has been ready once; the agent then puts the plan's idle minutes
+# in force itself, so a switch's idle release does not depend on the manager.
+RELEASE_FROM_START = "from_start"
+RELEASE_AFTER_READY = "after_ready"
+RELEASE_POLICIES: tuple[str, ...] = (RELEASE_FROM_START, RELEASE_AFTER_READY)
+
 BASE_PORT = 8001
 HEARTBEAT_INTERVAL_S = 15.0
 DETERMINISTIC_GRACE_S = 30.0
 UNASSIGN_RETRY_INTERVAL_S = 60.0
 
-STATUS_PHASES: tuple[str, ...] = ("preparing", "ready", "failed", "releasing")
+# stopped: the agent ended its instances on a stop request and has returned (or is about to: its lock is free);
+# its error names what still answers on an instance port or holds GPU memory, else null.
+STATUS_PHASES: tuple[str, ...] = ("preparing", "ready", "failed", "releasing", "stopped")
 STEP_STATES: tuple[str, ...] = ("done", "current", "pending", "failed")
 INSTANCE_STATES: tuple[str, ...] = (
     "pending",

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,7 @@ from manager.contract import (
     AllocationWaitReason,
     ComfyUiView,
     EndedView,
+    FailureKind,
     FailureView,
     IdleView,
     InstanceState,
@@ -28,9 +29,12 @@ from manager.contract import (
     SpendView,
     StepState,
     StepView,
+    SwitchDefaultsView,
+    SwitchStep,
+    SwitchView,
     TakeoverView,
 )
-from manager.proxy import UnixHTTPConnection
+from manager.proxy import UpstreamHTTPConnection
 
 # A forwarded instance's identity is checked in the monitor thread, so this also bounds how long one
 # slow instance can hold every probe, balance poll, and low-balance release (one probe cadence, 5 s).
@@ -127,6 +131,80 @@ class TakeoverFacts:
         )
 
 
+# A switch's steps: the two of SwitchStep while it runs; then "failed" when its stop of the old models or its
+# new deployment failed and the machine is kept (README 更换模型), or "aborted" when it was abandoned before the
+# old agent stopped: the record describes its old deployment as it was, and a stop that agent still makes is this
+# switch's failure.
+SWITCH_FAILED = "failed"
+SWITCH_ABORTED = "aborted"
+SWITCH_STEPS: tuple[str, ...] = (SwitchStep.stopping.value, SwitchStep.deploying.value, SWITCH_FAILED, SWITCH_ABORTED)
+
+
+@dataclass(frozen=True)
+class SwitchState:
+    """A model switch of the machine (更换模型, manager/switch.py), persisted so a restart finishes it. While
+    `stopping` the record still describes the old deployment and the new one waits here; from `deploying` on the
+    record describes the new one (redeployed). Cleared when the new deployment is ready; a failed switch keeps it
+    (step failed), so its failure is known as the switch's, and so does an abandoned one (step aborted)."""
+
+    from_deployment_id: str
+    from_phase: MachinePhase  # what an aborted stop returns the record to
+    from_failed_switch: bool  # the record was kept after a failed switch: an aborted stop keeps it known as one
+    from_models: tuple[str, ...]  # model names before
+    to_models: tuple[str, ...]  # model names after
+    deployment_id: str
+    plan: dict[str, Any]
+    instances: tuple[MachineInstanceRecord, ...]
+    name: str
+    idle_minutes: int  # the plan's: the new deployment's agent puts it in force once ready (0 before)
+    step: str  # one of SWITCH_STEPS
+    started_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "from_deployment_id": self.from_deployment_id,
+            "from_phase": self.from_phase.value,
+            "from_failed_switch": self.from_failed_switch,
+            "from_models": list(self.from_models),
+            "to_models": list(self.to_models),
+            "deployment_id": self.deployment_id,
+            "plan": self.plan,
+            "instances": [i.to_dict() for i in self.instances],
+            "name": self.name,
+            "idle_minutes": self.idle_minutes,
+            "step": self.step,
+            "started_at": self.started_at,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> SwitchState:
+        step = str(raw["step"])
+        if step not in SWITCH_STEPS:
+            raise ValueError(f"invalid switch step: {step!r}")
+        return cls(
+            from_deployment_id=str(raw["from_deployment_id"]),
+            from_phase=MachinePhase(raw["from_phase"]),
+            from_failed_switch=bool(raw["from_failed_switch"]),
+            from_models=tuple(str(n) for n in raw["from_models"]),
+            to_models=tuple(str(n) for n in raw["to_models"]),
+            deployment_id=str(raw["deployment_id"]),
+            plan=dict(raw["plan"]),
+            instances=tuple(MachineInstanceRecord.from_dict(i) for i in raw["instances"]),
+            name=str(raw["name"]),
+            idle_minutes=int(raw["idle_minutes"]),
+            step=step,
+            started_at=float(raw["started_at"]),
+        )
+
+    @property
+    def in_progress(self) -> bool:
+        return self.step in (SwitchStep.stopping.value, SwitchStep.deploying.value)
+
+    def describes(self, rec: MachineRecord) -> bool:
+        """The record describes this switch's new deployment (from step deploying on, or its failure there)."""
+        return self.deployment_id == rec.deployment_id
+
+
 def _allocating_view(raw: dict[str, Any]) -> AllocatingView:
     """A record persisted before wait_reason existed (82c8a14) that was waiting for its next attempt was waiting
     for no capacity: the only reason that code retried. Read it so here, once, at load."""
@@ -175,6 +253,12 @@ class MachineRecord:
     # this was recorded (an older manager version)
     workflow_sha256: dict[str, str] | None = None
     takeover: TakeoverFacts | None = None  # set only for a machine taken over from the web page
+    switch: SwitchState | None = None  # a model switch in progress, or the failed one the machine is kept after
+    # This deployment's agent was uploaded by a version whose agent ends on a stop request (更换模型).
+    agent_stops: bool = False
+    # A failure kept while no agent of this deployment runs on the VM (a bootstrap that failed before its agent,
+    # or an agent that ended on a stop request): a switch has nothing to stop there.
+    no_agent: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -212,6 +296,9 @@ class MachineRecord:
             "log_offsets": dict(self.log_offsets),
             "workflow_sha256": dict(self.workflow_sha256) if self.workflow_sha256 is not None else None,
             "takeover": self.takeover.to_dict() if self.takeover is not None else None,
+            "switch": self.switch.to_dict() if self.switch is not None else None,
+            "agent_stops": self.agent_stops,
+            "no_agent": self.no_agent,
         }
 
     @classmethod
@@ -255,14 +342,65 @@ class MachineRecord:
             log_offsets=dict(raw.get("log_offsets") or {}),
             workflow_sha256=dict(raw["workflow_sha256"]) if raw.get("workflow_sha256") is not None else None,
             takeover=TakeoverFacts.from_dict(raw["takeover"]) if raw.get("takeover") is not None else None,
+            switch=SwitchState.from_dict(raw["switch"]) if raw.get("switch") is not None else None,
+            agent_stops=bool(raw.get("agent_stops", False)),
+            no_agent=bool(raw.get("no_agent", False)),
         )
+
+
+# What a switch's new deployment replaces on the record (redeployed); every other field describes the machine
+# and is kept: its VM, session and connection, its spend, its take-over facts, and its last measurement.
+REDEPLOYED_FIELDS: frozenset[str] = frozenset({
+    "deployment_id", "plan", "instances", "steps", "workflow_sha256", "log_offsets", "exec_pid", "failure",
+    "ended_reason", "idle", "data_at", "idle_minutes", "preset_id", "preset_name", "switch", "agent_stops",
+    "no_agent",
+})
+KEPT_ON_REDEPLOY: frozenset[str] = frozenset({
+    "id", "index", "account", "gpu", "session_name", "phase", "endpoint", "alloc_pid", "alloc_before_endpoints",
+    "alert", "allocating", "resources", "started_at", "ended_at", "start_balance", "current_balance", "end_balance",
+    "includes_others", "release_error", "takeover",
+})
+
+
+def redeployed(rec: MachineRecord) -> MachineRecord:
+    """The record once its switch (step stopping) moves to its new deployment: the deployment-scoped fields
+    (REDEPLOYED_FIELDS) from the switch, detached from any preset under the switch's name, nothing yet uploaded
+    or observed of it; the switch at step deploying."""
+    state = rec.switch
+    if state is None or state.step != SwitchStep.stopping.value:
+        raise ValueError(f"机器 {rec.id} 没有停止旧模型中的更换")
+    changes: dict[str, Any] = {
+        "deployment_id": state.deployment_id,
+        "plan": state.plan,
+        "instances": [MachineInstanceRecord.from_dict(i.to_dict()) for i in state.instances],
+        "steps": [],
+        "workflow_sha256": None,
+        "log_offsets": {},
+        "exec_pid": None,
+        "failure": None,
+        "ended_reason": None,
+        "idle": None,
+        "data_at": None,
+        "idle_minutes": 0,  # in force on the VM until the new set is ready (release_policy after_ready)
+        "preset_id": None,
+        "preset_name": state.name,
+        "switch": replace(state, step=SwitchStep.deploying.value),
+        "agent_stops": False,
+        "no_agent": False,
+    }
+    assert set(changes) == REDEPLOYED_FIELDS
+    return replace(rec, **changes)
+
+
+def record_field_names() -> frozenset[str]:
+    return frozenset(f.name for f in fields(MachineRecord))
 
 
 def _get_identity_doc(sock_path: Path, path: str, timeout: float) -> dict[str, Any] | None:
     """The instance's JSON answer to one GET, or None when it answered something else (not this
     identity). An instance that does not answer within `timeout` raises TimeoutError, and an unreachable
     one OSError: neither is an answer, so neither may count as a mismatch."""
-    conn = UnixHTTPConnection(sock_path, timeout=timeout)
+    conn = UpstreamHTTPConnection(sock_path, timeout=timeout)
     try:
         conn.request("GET", path, headers={"Host": "localhost"})
         resp = conn.getresponse()
@@ -364,13 +502,60 @@ def _extract_instance_view_metrics(
 InstanceExtras = Callable[[MachineRecord, MachineInstanceRecord], tuple[ActionView | None, ComfyUiView | None]]
 
 
+def failed_switch(m: MachineRecord) -> SwitchState | None:
+    """The switch whose failure the machine is kept after (step failed), if any."""
+    return m.switch if m.switch is not None and m.switch.step == SWITCH_FAILED else None
+
+
+def kept_billing(phase: MachinePhase, auto_release_at: float | None) -> bool:
+    """A failed machine that nothing will release automatically: it bills until it is stopped or switched."""
+    return phase == MachinePhase.failed and auto_release_at is None
+
+
+def _failure_view(m: MachineRecord) -> FailureView | None:
+    if not m.failure:
+        return None
+    auto_at = m.failure.get("auto_release_at")
+    return FailureView(
+        message=m.failure["message"],
+        deterministic=bool(m.failure.get("deterministic", False)),
+        auto_release_at=auto_at,
+        # a switch's own failure: its step is failed (a switch in progress still shows the failure it started from)
+        kind=FailureKind.switch if failed_switch(m) is not None else FailureKind.deploy,
+        kept_billing=kept_billing(m.phase, auto_at),
+    )
+
+
+def _switching_view(m: MachineRecord) -> SwitchView | None:
+    state = m.switch
+    if state is None or not state.in_progress or m.phase != MachinePhase.deploying:
+        return None
+    return SwitchView(
+        from_models=list(state.from_models),
+        to_models=list(state.to_models),
+        step=SwitchStep(state.step),
+        started_at=state.started_at,
+        idle_minutes=state.idle_minutes,
+    )
+
+
+def _switch_defaults_view(m: MachineRecord) -> SwitchDefaultsView | None:
+    """A failed switch's request, which a retry starts from (MachineView.switch_defaults)."""
+    state = failed_switch(m)
+    if state is None or m.phase != MachinePhase.failed:
+        return None
+    return SwitchDefaultsView(name=state.name, idle_minutes=state.idle_minutes, models=[i.entry_id for i in state.instances])
+
+
 def build_machine_views(
     records: Sequence[MachineRecord],
     *,
     label_fn: Callable[[MachineRecord], str],
     extras_fn: InstanceExtras,
+    switch_fn: Callable[[MachineRecord], ActionView],
 ) -> list[MachineView]:
-    """Project persistent MachineRecords into contract-validated MachineViews."""
+    """Project persistent MachineRecords into contract-validated MachineViews; `switch_fn` is the business
+    layer's 更换模型 decision for a record."""
     out: list[MachineView] = []
     for m in records:
         names = {i.entry_id: i.name for i in m.instances}
@@ -436,7 +621,7 @@ def build_machine_views(
                 spend_view = SpendView(
                     value=val, includes_others=m.includes_others, final=False
                 )
-        failure_view = FailureView.model_validate(m.failure) if m.failure else None
+        failure_view = _failure_view(m)
         ended_view = EndedView(reason=m.ended_reason) if m.ended_reason else None
         out.append(
             MachineView(
@@ -463,6 +648,9 @@ def build_machine_views(
                 release_error=m.release_error,
                 ended=ended_view,
                 takeover=m.takeover.view() if m.takeover is not None else None,
+                switch=switch_fn(m),
+                switching=_switching_view(m),
+                switch_defaults=_switch_defaults_view(m),
             )
         )
     return out

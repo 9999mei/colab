@@ -76,6 +76,29 @@
         }
       },
       {
+        "id": "qwen3.8-27b-uc-512k",
+        "name": "Qwen3.8-27B 无审查版（512K）",
+        "kind": "llm",
+        "engine": "vllm",
+        "served_name": "qwen3.8-27b-512k",
+        "route_prefix": "/v1",
+        "vram_gib": 55.0,
+        "disk_gib": 31.0,
+        "note": "512K 上下文",
+        "usage": {
+          "machines": [],
+          "presets": []
+        },
+        "edit": {
+          "allowed": true,
+          "reason": null
+        },
+        "delete": {
+          "allowed": true,
+          "reason": null
+        }
+      },
+      {
         "id": "qwen3.8-27b-official-1m",
         "name": "Qwen3.8-27B 官方版",
         "kind": "llm",
@@ -395,7 +418,13 @@
       "failure": null,
       "release_error": null,
       "ended": null,
-      "takeover": null
+      "takeover": null,
+      "switch": {
+        "allowed": true,
+        "reason": null
+      },
+      "switching": null,
+      "switch_defaults": null
     },
     {
       "id": "p2-m1",
@@ -473,7 +502,13 @@
       "failure": null,
       "release_error": null,
       "ended": null,
-      "takeover": null
+      "takeover": null,
+      "switch": {
+        "allowed": false,
+        "reason": "代理心跳已过期，无法停止旧模型"
+      },
+      "switching": null,
+      "switch_defaults": null
     },
     {
       "id": "p3-m1",
@@ -551,7 +586,97 @@
       "failure": null,
       "release_error": null,
       "ended": null,
-      "takeover": null
+      "takeover": null,
+      "switch": {
+        "allowed": true,
+        "reason": null
+      },
+      "switching": null,
+      "switch_defaults": null
+    },
+    {
+      "id": "adhoc-m1-sw01",
+      "label": "机器 1 · G4 · a1***",
+      "preset_id": null,
+      "preset_name": "对话（更换未进行）",
+      "index": 0,
+      "account": "a1user@example.test",
+      "gpu": "G4",
+      "session_name": "cm-p1-m1-a1b2c3d4",
+      "phase": "running",
+      "alert": {
+        "kind": "switch_aborted",
+        "message": "更换模型未进行：旧模型 120 秒内未停止（最后一次读取：状态文件属于部署 d1e2a3b4c5f60718，阶段 ready）；原部署保持不变"
+      },
+      "allocating": null,
+      "steps": [],
+      "instances": [
+        {
+          "entry_id": "qwen3.8-27b-uc-1m",
+          "name": "Qwen3.8-27B 无审查版",
+          "kind": "llm",
+          "served_name": "qwen3.8-27b",
+          "state": "ready",
+          "progress": null,
+          "error": null,
+          "compute_backend": null,
+          "images_done": null,
+          "running": null,
+          "pending": null,
+          "generate": null,
+          "comfy_ui": null
+        },
+        {
+          "entry_id": "qwen3-8b-fp8",
+          "name": "Qwen3-8B FP8",
+          "kind": "llm",
+          "served_name": "qwen3-8b",
+          "state": "ready",
+          "progress": null,
+          "error": null,
+          "compute_backend": null,
+          "images_done": null,
+          "running": null,
+          "pending": null,
+          "generate": null,
+          "comfy_ui": null
+        }
+      ],
+      "resources": {
+        "vram_used_gib": 82.4,
+        "vram_total_gib": 96.0,
+        "ram_used_gib": 41.2,
+        "ram_total_gib": 180.0,
+        "disk_used_gib": 56.8,
+        "disk_total_gib": 235.0,
+        "cpu_percent": 18.0,
+        "cpu_cores": 12,
+        "at": 1795420795.0
+      },
+      "idle": {
+        "minutes": 30,
+        "idle_seconds": 720.0,
+        "release_at": 1795421880.0,
+        "busy": false
+      },
+      "started_at": 1795414680.0,
+      "data_at": 1795420795.0,
+      "ended_at": null,
+      "spend": {
+        "value": 14.81,
+        "includes_others": false,
+        "final": false
+      },
+      "failure": null,
+      "release_error": null,
+      "ended": null,
+      "takeover": null,
+      "switch": {
+        "allowed": true,
+        "reason": null
+      },
+      "switching": null,
+      "switch_defaults": null
     }
   ],
   "gateway": {
@@ -595,5 +720,23 @@
       "message": "机器 2 任务丢失（心跳过期 >90s），请停止并释放",
       "anchor": "#m-p2-m1"
     }
-  ]
+  ],
+  "local_comfy": {
+    "enabled": false,
+    "url": "http://127.0.0.1:8188",
+    "status": "disabled",
+    "reason": null,
+    "running": null,
+    "pending": null,
+    "gpu": null,
+    "vram_gib": null,
+    "models": [],
+    "runtime": {
+      "available": true,
+      "controls": true,
+      "running": false,
+      "pid": null,
+      "reason": null
+    }
+  }
 }

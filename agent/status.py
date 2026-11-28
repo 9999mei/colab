@@ -17,6 +17,7 @@ _PHASE_RANK: dict[str, int] = {
     "ready": 1,
     "failed": 2,
     "releasing": 3,
+    "stopped": 4,
 }
 
 
@@ -70,10 +71,11 @@ class StatusStore:
             new_phase = self._state["phase"]
             if new_phase not in STATUS_PHASES:
                 raise ValueError(f"invalid status phase: {new_phase!r}")
-            # Never regress from releasing back to an earlier phase, or from failed to preparing.
+            # Never regress from releasing or stopped back to an earlier phase, or from failed to preparing.
             if _PHASE_RANK[new_phase] < _PHASE_RANK[prev_phase] and prev_phase in {
                 "failed",
                 "releasing",
+                "stopped",
             }:
                 self._state["phase"] = prev_phase
             now = float(self._clock())

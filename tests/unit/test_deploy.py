@@ -20,6 +20,7 @@ from manager.accounts import AccountManager
 from manager.catalog import CatalogStore, GpuSpec
 from manager.colab_lib import AuthExpiredError, CcuSnapshot, CredentialsUnreachableError, ServerAssignment
 from manager.contract import (
+    ActionView,
     AllocationWaitReason,
     ApiError,
     AuthStatus,
@@ -36,6 +37,7 @@ from manager.contract import (
 from manager.deploy import DeployManager, HEARTBEAT_STALE_S, PersistedRecordError, Taken
 from manager.deploy_models import MachineRecord, TakeoverFacts
 from manager.generate import NO_ENTRY_WORKFLOW, GenerateService
+from manager.local_comfy import LocalComfy
 from manager.routes import not_ready_text
 from manager.monitor import Monitor
 from manager.oauth import OAuthManager
@@ -47,6 +49,7 @@ from tests.fixtures.catalog import write_catalog_copy
 from tests.fixtures.colab_new_outputs import recorded_new
 from tests.fixtures.colab_new_outputs import recorded_new
 from tests.fixtures.fakes import CommandResult, FakeClock, FakeRunner, fresh_vm_answer, make_test_config
+from tests.fixtures.local_pc import PcRuntime
 
 
 class _FakePopen:
@@ -269,6 +272,11 @@ def _vm_status(dep_id: str, entry_id: str, *, updated_at: float, phase: str = "r
 
 def _no_extras(_rec: Any, _inst: Any) -> tuple[None, None]:
     return None, None
+
+
+def _any_switch(_rec: Any) -> ActionView:
+    """The 更换模型 decision where a test is not about it (manager/switch.py decides it in the app)."""
+    return ActionView(allowed=False, reason="—")
 
 
 def _try_lock(lock: Any) -> bool:
@@ -1218,7 +1226,7 @@ class TestDeploy(unittest.TestCase):
             seen: list[Any] = []
 
             def at_the_wait(_stop: threading.Event, _seconds: float) -> None:
-                view = next(v for v in env.deploy.build_machine_views(lambda _m, _i: (None, None)) if v.id == mid)
+                view = next(v for v in env.deploy.build_machine_views(switch_fn=_any_switch, extras_fn=lambda _m, _i: (None, None)) if v.id == mid)
                 seen.append((view.phase, view.allocating.wait_reason if view.allocating else None))
                 env.deploy.stop_machine(mid, reason="user_stop", async_run=False)
 
@@ -1677,7 +1685,7 @@ class TestDeploy(unittest.TestCase):
                 assignments=[ServerAssignment("m-s-1", "G4", "GPU", "STANDARD", "t", "u"), other],
             )
             env.deploy.observe_ccu("a1@example.test", CcuSnapshot(92.5, 8.71, 2, ("G4",), ()))
-            v_run = env.deploy.build_machine_views(_no_extras)[0]
+            v_run = env.deploy.build_machine_views(switch_fn=_any_switch, extras_fn=_no_extras)[0]
             self.assertIsNotNone(v_run.spend)
             assert v_run.spend is not None
             self.assertAlmostEqual(v_run.spend.value, 7.5)
@@ -1689,7 +1697,7 @@ class TestDeploy(unittest.TestCase):
             env.deploy.observe_ccu("a1@example.test", CcuSnapshot(88.0, 2.0, 1, ("G4",), ()))
             # Subsequent ccu drop (from the other machine) MUST NOT alter frozen spend!
             env.deploy.observe_ccu("a1@example.test", CcuSnapshot(70.0, 2.0, 1, ("G4",), ()))
-            v_end = env.deploy.build_machine_views(_no_extras)[0]
+            v_end = env.deploy.build_machine_views(switch_fn=_any_switch, extras_fn=_no_extras)[0]
             assert v_end.spend is not None
             self.assertAlmostEqual(v_end.spend.value, 12.0)
             self.assertTrue(v_end.spend.final)
@@ -1864,7 +1872,7 @@ class TestDeploy(unittest.TestCase):
 
             # When endpoint disappears after VM self-release, ended.reason keeps deterministic_failure (NB-6).
             env.deploy.observe_assignments("a1@example.test", [])
-            mv = env.deploy.build_machine_views(_no_extras)[0]
+            mv = env.deploy.build_machine_views(switch_fn=_any_switch, extras_fn=_no_extras)[0]
             self.assertEqual(mv.phase, MachinePhase.ended)
             assert mv.ended is not None
             self.assertEqual(mv.ended.reason, "deterministic_failure")
@@ -1883,7 +1891,7 @@ class TestDeploy(unittest.TestCase):
             )
             mid = env.deploy.start_preset(pid)[0]
             # NB-2: while allocating, spend MUST be None.
-            self.assertIsNone(env.deploy.build_machine_views(_no_extras)[0].spend)
+            self.assertIsNone(env.deploy.build_machine_views(switch_fn=_any_switch, extras_fn=_no_extras)[0].spend)
 
             rec = env.deploy.get_record(mid)
             assign = ServerAssignment("m-s-f1", "G4", "GPU", "STANDARD", "t", "u")
@@ -1905,7 +1913,7 @@ class TestDeploy(unittest.TestCase):
                 release_error=None,
             )
             env.deploy.observe_probe(mid, det1)
-            mv1 = env.deploy.build_machine_views(_no_extras)[0]
+            mv1 = env.deploy.build_machine_views(switch_fn=_any_switch, extras_fn=_no_extras)[0]
             assert mv1.failure is not None
             self.assertEqual(mv1.failure.auto_release_at, t0 + 30.0)
 
@@ -1924,7 +1932,7 @@ class TestDeploy(unittest.TestCase):
                 release_error=None,
             )
             env.deploy.observe_probe(mid, det2)
-            mv2 = env.deploy.build_machine_views(_no_extras)[0]
+            mv2 = env.deploy.build_machine_views(switch_fn=_any_switch, extras_fn=_no_extras)[0]
             assert mv2.failure is not None
             self.assertEqual(mv2.failure.auto_release_at, t0 + 30.0)
 
@@ -1943,7 +1951,7 @@ class TestDeploy(unittest.TestCase):
                 release_error=None,
             )
             env.deploy.observe_probe(mid, nondet)
-            mv3 = env.deploy.build_machine_views(_no_extras)[0]
+            mv3 = env.deploy.build_machine_views(switch_fn=_any_switch, extras_fn=_no_extras)[0]
             assert mv3.failure is not None
             self.assertEqual(mv3.failure.auto_release_at, t0 + 30 * 60.0)
 
@@ -1962,7 +1970,7 @@ class TestDeploy(unittest.TestCase):
                 release_error=None,
             )
             env.deploy.observe_probe(mid, n_zero)
-            mv4 = env.deploy.build_machine_views(_no_extras)[0]
+            mv4 = env.deploy.build_machine_views(switch_fn=_any_switch, extras_fn=_no_extras)[0]
             assert mv4.failure is not None
             self.assertIsNone(mv4.failure.auto_release_at)
 
@@ -2124,7 +2132,7 @@ class TestDeploy(unittest.TestCase):
             self.assertEqual(verified_comfy, [(rec.deployment_id, entry_id)])
             # Reload from persisted JSON store to verify view survived persistence.
             env2 = _Env(base)
-            mv = env2.deploy.build_machine_views(_no_extras)[0]
+            mv = env2.deploy.build_machine_views(switch_fn=_any_switch, extras_fn=_no_extras)[0]
             self.assertEqual(mv.instances[0].compute_backend, "cuda")
             self.assertEqual(mv.instances[0].images_done, 5)
             labels = {s.key: s.label for s in mv.steps}
@@ -2913,10 +2921,11 @@ class TestDeploy(unittest.TestCase):
             )
             env.deploy._bootstrap_vm(mid)
             self.assertEqual(env.deploy.get_record(mid).workflow_sha256, {})
-            service = GenerateService(deploy=env.deploy, project_root=env.cfg.project_root)
+            local = LocalComfy(store=JsonStore(Path(td) / "local_comfy.json"), catalog_store=env.cat_store, project_root=env.cfg.project_root, runtime=PcRuntime())
+            service = GenerateService(deploy=env.deploy, project_root=env.cfg.project_root, local=local)
 
             def generate_reason() -> str | None:
-                return env.deploy.build_machine_views(lambda r, i: (service.instance_action(r, i), None))[0].instances[0].generate.reason
+                return env.deploy.build_machine_views(switch_fn=_any_switch, extras_fn=lambda r, i: (service.instance_action(r, i), None))[0].instances[0].generate.reason
 
             self.assertEqual(generate_reason(), not_ready_text(RouteState.deploying))  # still deploying: not "old"
             with env.deploy._lock:
@@ -2927,7 +2936,7 @@ class TestDeploy(unittest.TestCase):
                 m.instances[0].sock_path = str(Path(td) / "fwd.sock")
             env.deploy.refresh_routes()
             self.assertEqual(generate_reason(), NO_ENTRY_WORKFLOW)
-            view = env.deploy.build_machine_views(lambda r, i: (service.instance_action(r, i), None))[0]
+            view = env.deploy.build_machine_views(switch_fn=_any_switch, extras_fn=lambda r, i: (service.instance_action(r, i), None))[0]
             self.assertEqual(view.label, "机器 1 · G4 · a***")
 
     def test_route_publication_is_observed_inside_the_lock_in_order(self) -> None:
@@ -3055,7 +3064,7 @@ class TestTakeOver(unittest.TestCase):
             self.assertEqual((rec.alloc_pid, rec.alloc_before_endpoints, rec.allocating), (None, None, None))
             self.assertEqual(rec.plan["gpu"], {"id": "A100", "vram_gib": 80.0})
             self.assertTrue(env.deploy.is_bootstrapping(mid))  # the monitor leaves it to its bootstrap
-            [view] = env.deploy.build_machine_views(lambda _r, _i: (None, None))
+            [view] = env.deploy.build_machine_views(switch_fn=_any_switch, extras_fn=lambda _r, _i: (None, None))
             self.assertEqual(view.takeover.model_dump(), {"gpu_name": "NVIDIA A100-SXM4-80GB", "vram_gib": 80.0,
                                                           "ram_gib": 167.0, "disk_free_gib": 230.04,
                                                           "inspected_at": 1_700_000_000.0})

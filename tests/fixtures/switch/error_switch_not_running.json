@@ -1,0 +1,10 @@
+{
+  "status": 409,
+  "body": {
+    "error": {
+      "code": "not_running",
+      "message": "部署中，完成后才能更换模型",
+      "details": null
+    }
+  }
+}

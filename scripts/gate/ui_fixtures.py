@@ -25,6 +25,7 @@ from manager.contract import (
     DiskFitView,
     EndedView,
     EngineName,
+    FailureKind,
     FailureView,
     FitReason,
     FitReasonCode,
@@ -54,6 +55,9 @@ from manager.contract import (
     StateView,
     StepState,
     StepView,
+    SwitchDefaultsView,
+    SwitchStep,
+    SwitchView,
     ThresholdAction,
     TodoKind,
     TodoView,
@@ -62,13 +66,28 @@ from manager.contract import (
 )
 from manager.accounts import mask_email
 from manager.app import account_anchor, unmanaged_todo_message
-from manager.deploy import unbuildable_plan_message
-from manager.deploy_models import machine_label
+from manager.deploy import (
+    NO_AGENT_ON_VM,
+    SWITCH_KEPT,
+    SWITCH_KEPT_AGENT,
+    switch_aborted_message,
+    unbuildable_plan_message,
+)
+from manager.deploy_models import kept_billing, machine_label
 from manager.generate import NO_ENTRY_WORKFLOW, OLD_DEPLOYMENT, WORKFLOW_UPDATED
 from manager.routes import derive_route_state, not_ready_text
+from manager import switch as switch_rules
 from manager.takeover import offered
 from scripts.gate import api_fixtures
-from scripts.gate.api_fixtures import ACCOUNT_1, ACCOUNT_2, TAKEN_MACHINE_ID, TAKEOVER_NAME, WEB_A100, WEB_CPU
+from scripts.gate.api_fixtures import (
+    ACCOUNT_1,
+    ACCOUNT_2,
+    SWITCH_NAME,
+    TAKEN_MACHINE_ID,
+    TAKEOVER_NAME,
+    WEB_A100,
+    WEB_CPU,
+)
 
 # Deterministic synthetic timestamp (2026-11-23T08:00:00Z) for reproducible fixtures.
 _T0 = 1795420800.0
@@ -81,9 +100,26 @@ _LOCAL_URL = "http://127.0.0.1:8000"
 _KEY_MASKED = "sk-colab-••••••••••••••••3f9a"
 
 
+def _state(**fields: Any) -> StateView:
+    """A state view; unless the fixture says otherwise the local ComfyUI is not enabled (its default)."""
+    return StateView(**{"local_comfy": api_fixtures.local_views()["disabled"], **fields})
+
+
 def _machine_view(**fields: Any) -> MachineView:
-    """A machine view with its label made by the same rule the manager uses."""
+    """A machine view with its label made by the same rule the manager uses; unless the fixture says otherwise
+    it was deployed by this version with a fresh heartbeat, so its phase alone decides 更换模型."""
+    reason = switch_rules.phase_reason(fields["phase"])
+    fields.setdefault("switch", ActionView(allowed=reason is None, reason=reason))
     return MachineView(label=machine_label(fields["index"], fields["gpu"], fields["account"]), **fields)
+
+
+def _failure(
+    message: str, phase: MachinePhase, *, deterministic: bool = False, auto_release_at: float | None = None,
+    kind: FailureKind = FailureKind.deploy,
+) -> FailureView:
+    """A failure view whose kept_billing follows the manager's rule for the machine's phase."""
+    return FailureView(message=message, deterministic=deterministic, auto_release_at=auto_release_at, kind=kind,
+                       kept_billing=kept_billing(phase, auto_release_at))
 
 
 _SAMPLE_LISTENER_PORT = 51234
@@ -141,6 +177,8 @@ def _sample_model(
 def _sample_catalog(error: CatalogErrorView | None = None, *, in_use: bool = True) -> CatalogView:
     rows = [
         ("qwen3.8-27b-uc-1m", "Qwen3.8-27B 无审查版", ModelKind.llm, EngineName.vllm, "qwen3.8-27b", 65, 31, "1M 上下文"),
+        ("qwen3.8-27b-uc-512k", "Qwen3.8-27B 无审查版（512K）", ModelKind.llm, EngineName.vllm, "qwen3.8-27b-512k", 55, 31,
+         "512K 上下文"),
         ("qwen3.8-27b-official-1m", "Qwen3.8-27B 官方版", ModelKind.llm, EngineName.vllm, "qwen3.8-27b-official", 65, 31, "1M 上下文"),
         ("qwen3-8b-fp8", "Qwen3-8B FP8", ModelKind.llm, EngineName.vllm, "qwen3-8b", 18, 10, "官方 FP8 小模型"),
         ("qwen-image-2.1-uc", "Qwen-Image 2.1 无审查完整版", ModelKind.image, EngineName.comfyui, "qwen-image-2.1", 20, 66,
@@ -373,6 +411,7 @@ def _running_machine(
     ended_at: float | None = None,
     cpu_percent: float | None = 18.0,
     cpu_cores: int | None = 12,
+    switch: ActionView | None = None,
 ) -> MachineView:
     inst_state = (
         InstanceState.unknown
@@ -428,6 +467,7 @@ def _running_machine(
         spend=SpendView(value=14.81, includes_others=includes_others, final=final_spend),
         release_error=release_error,
         ended=ended,
+        **({"switch": switch} if switch is not None else {}),
     )
 
 
@@ -471,7 +511,7 @@ def build_all_fixtures() -> dict[str, StateView]:
     fixtures: dict[str, StateView] = {}
 
     # 1. empty
-    fixtures["empty"] = StateView(
+    fixtures["empty"] = _state(
         page_access=_PAGE_OFF,
         catalog=_sample_catalog(in_use=False),
         accounts=[],
@@ -487,7 +527,7 @@ def build_all_fixtures() -> dict[str, StateView]:
     )
 
     # 2. alloc (503 retry waiting)
-    fixtures["alloc"] = StateView(
+    fixtures["alloc"] = _state(
         page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a1_rate=0.0, a2_machines=0, a2_rate=0.0),
@@ -517,7 +557,7 @@ def build_all_fixtures() -> dict[str, StateView]:
     )
 
     # 3. deploy (step progress)
-    fixtures["deploy"] = StateView(
+    fixtures["deploy"] = _state(
         page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a2_machines=0, a2_rate=0.0),
@@ -605,6 +645,8 @@ def build_all_fixtures() -> dict[str, StateView]:
                 state=InstanceState.ready,
                 compute_backend="cuda",
                 images_done=2,
+                running=1,
+                pending=2,
             )
         ],
         resources=ResourcesView(
@@ -618,12 +660,12 @@ def build_all_fixtures() -> dict[str, StateView]:
             cpu_cores=12,
             at=_T0 - 4.0,
         ),
-        idle=IdleView(minutes=60, idle_seconds=180.0, release_at=_T0 + 3420.0, busy=False),
+        idle=IdleView(minutes=60, idle_seconds=0.0, release_at=None, busy=True),
         started_at=_T0 - 2280.0,
         data_at=_T0 - 4.0,
         spend=SpendView(value=4.12, includes_others=False, final=False),
     )
-    fixtures["run"] = StateView(
+    fixtures["run"] = _state(
         page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a1_machines=1, a2_machines=1),
@@ -646,7 +688,7 @@ def build_all_fixtures() -> dict[str, StateView]:
     )
 
     # 5. refuse
-    fixtures["refuse"] = StateView(
+    fixtures["refuse"] = _state(
         page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a1_machines=0, a1_rate=0.0, a2_machines=0, a2_rate=0.0),
@@ -661,7 +703,7 @@ def build_all_fixtures() -> dict[str, StateView]:
     )
 
     # 6. low balance (remind + release)
-    fixtures["low"] = StateView(
+    fixtures["low"] = _state(
         page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(
@@ -697,7 +739,7 @@ def build_all_fixtures() -> dict[str, StateView]:
     )
 
     # 7. auth expired
-    fixtures["auth"] = StateView(
+    fixtures["auth"] = _state(
         page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(
@@ -732,7 +774,7 @@ def build_all_fixtures() -> dict[str, StateView]:
     )
 
     # 8. release_failed
-    fixtures["relfail"] = StateView(
+    fixtures["relfail"] = _state(
         page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a2_machines=0, a2_rate=0.0),
@@ -773,7 +815,7 @@ def build_all_fixtures() -> dict[str, StateView]:
             ]
         )
     )
-    fixtures["catalog"] = StateView(
+    fixtures["catalog"] = _state(
         page_access=_PAGE_OFF,
         catalog=cat_err,
         accounts=_sample_accounts(a2_machines=0, a2_rate=0.0),
@@ -790,7 +832,7 @@ def build_all_fixtures() -> dict[str, StateView]:
     )
 
     # 10. unmanaged machines (§11-2)
-    fixtures["unmanaged"] = StateView(
+    fixtures["unmanaged"] = _state(
         page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a1_machines=0, a2_machines=0, a2_rate=0.0),
@@ -804,7 +846,7 @@ def build_all_fixtures() -> dict[str, StateView]:
 
     # 10b. the A100 just taken over: its record deploying with the measured hardware; the CPU runtime is
     # still unmanaged
-    fixtures["takeover_running"] = StateView(
+    fixtures["takeover_running"] = _state(
         page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a1_machines=1, a2_machines=0, a2_rate=0.0),
@@ -817,7 +859,7 @@ def build_all_fixtures() -> dict[str, StateView]:
     )
 
     # 11. ended with final spend + includes_others + no-data_at ended_at-only ad-hoc sample
-    fixtures["ended"] = StateView(
+    fixtures["ended"] = _state(
         page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a1_machines=0, a1_rate=0.0, a2_machines=0, a2_rate=0.0),
@@ -862,7 +904,7 @@ def build_all_fixtures() -> dict[str, StateView]:
     )
 
     # 12. deploy failed (deterministic & non-deterministic) + alloc_failed (§11-2, N9)
-    fixtures["failed"] = StateView(
+    fixtures["failed"] = _state(
         page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a2_machines=0, a2_rate=0.0),
@@ -877,10 +919,8 @@ def build_all_fixtures() -> dict[str, StateView]:
                 gpu="G4",
                 session_name="cm-p1-m1-det00001",
                 phase=MachinePhase.failed,
-                failure=FailureView(
-                    message="磁盘剩余 40 GB 小于所需 53 GB",
-                    deterministic=True,
-                    auto_release_at=_T0 + 25.0,
+                failure=_failure(
+                    "磁盘剩余 40 GB 小于所需 53 GB", MachinePhase.failed, deterministic=True, auto_release_at=_T0 + 25.0
                 ),
             ),
             _machine_view(
@@ -892,11 +932,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 gpu="G4",
                 session_name="cm-p1-m2-nondet02",
                 phase=MachinePhase.failed,
-                failure=FailureView(
-                    message="vLLM 启动超时，30 分钟内未就绪",
-                    deterministic=False,
-                    auto_release_at=_T0 + 1800.0,
-                ),
+                failure=_failure("vLLM 启动超时，30 分钟内未就绪", MachinePhase.failed, auto_release_at=_T0 + 1800.0),
             ),
             _machine_view(
                 id="p2-m1",
@@ -908,7 +944,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                 session_name="cm-p2-m1-alloc003",
                 phase=MachinePhase.alloc_failed,
                 ended_at=_T0 - 120.0,
-                failure=FailureView(message="412 TooManyAssignments：该账号会话数达上限"),
+                failure=_failure("412 TooManyAssignments：该账号会话数达上限", MachinePhase.alloc_failed),
             ),
         ],
         gateway=_gateway(
@@ -932,7 +968,7 @@ def build_all_fixtures() -> dict[str, StateView]:
     )
 
     # 13. alerts: forward_reconnecting + task_lost + vm_unreachable (§11-2)
-    fixtures["alerts"] = StateView(
+    fixtures["alerts"] = _state(
         page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(),
@@ -952,6 +988,7 @@ def build_all_fixtures() -> dict[str, StateView]:
                     kind=MachineAlert.task_lost,
                     message="VM 代理心跳超时超过 90 秒，不自动重拉，请停止并释放",
                 ),
+                switch=ActionView(allowed=False, reason=switch_rules.STALE),
             ),
             _running_machine(
                 machine_id="p3-m1",
@@ -959,6 +996,17 @@ def build_all_fixtures() -> dict[str, StateView]:
                 alert=MachineAlertView(
                     kind=MachineAlert.vm_unreachable,
                     message="探测 VM 状态暂时失败，稍后重试",
+                ),
+            ),
+            _running_machine(
+                machine_id="adhoc-m1-sw01",
+                preset_id=None,
+                preset_name="对话（更换未进行）",
+                alert=MachineAlertView(
+                    kind=MachineAlert.switch_aborted,
+                    message=switch_aborted_message(
+                        f"旧模型 {switch_rules.SWITCH_STOP_WAIT_S:.0f} 秒内未停止（最后一次读取：状态文件属于部署 d1e2a3b4c5f60718，阶段 ready）"
+                    ),
                 ),
             ),
         ],
@@ -1007,7 +1055,7 @@ def build_all_fixtures() -> dict[str, StateView]:
         deploy=PresetDeployActionView(allowed=False, reason="所有机器都在运行中", starts=[]),
         edit=ActionView(allowed=False, reason="有未结束的机器，先停止"),
     )
-    fixtures["image_deploy"] = StateView(
+    fixtures["image_deploy"] = _state(
         page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a1_machines=1, a2_machines=0),
@@ -1119,7 +1167,7 @@ def build_all_fixtures() -> dict[str, StateView]:
         deploy=PresetDeployActionView(allowed=False, reason="预设中所有机器均在运行", starts=[]),
         edit=ActionView(allowed=False, reason="运行中预设不可编辑"),
     )
-    fixtures["image_run"] = StateView(
+    fixtures["image_run"] = _state(
         page_access=_PAGE_OFF,
         catalog=cat,
         accounts=_sample_accounts(a1_machines=2, a2_machines=1),
@@ -1289,7 +1337,9 @@ def build_all_fixtures() -> dict[str, StateView]:
     )
 
     fixtures.update(_generate_states(fixtures["image_run"]))
+    fixtures.update(_local_states(fixtures["gen_ready"]))
     fixtures.update(_page_access_states(fixtures["run"]))
+    fixtures.update(_switch_states(fixtures["run"]))
     fixtures["alloc_network"] = _waiting_for(fixtures["alloc"], AllocationWaitReason.network)
     fixtures["alloc_stopped"] = _stopped_while_requested(fixtures["alloc"])
     fixtures["alloc_stopped_unconfirmed"] = _stopped_while_requested(fixtures["alloc"], unconfirmed=True)
@@ -1304,13 +1354,13 @@ def _stopped_while_requested(alloc: StateView, *, unconfirmed: bool = False) -> 
     state = alloc.model_copy(deep=True)
     machine = state.machines[0]
     machine.phase = MachinePhase.releasing
+    machine.switch = ActionView(allowed=False, reason=switch_rules.RELEASING)
     if unconfirmed:
         machine.allocating = None
-        machine.failure = FailureView(
-            message="用户取消申请；结束时无法查询账号（('Connection aborted.', ConnectionResetError(54, "
+        machine.failure = _failure(
+            "用户取消申请；结束时无法查询账号（('Connection aborted.', ConnectionResetError(54, "
             "'Connection reset by peer'))），账号下可能有一台未受管理的机器",
-            deterministic=False,
-            auto_release_at=None,
+            MachinePhase.releasing,
         )
     state.presets = [_preset_running(PresetStatus.releasing)]
     state.gateway = _gateway([_route("qwen3.8-27b", RouteState.releasing), _route("qwen3-8b", RouteState.releasing)])
@@ -1324,6 +1374,109 @@ def _waiting_for(alloc: StateView, reason: AllocationWaitReason) -> StateView:
     assert machine.allocating is not None
     machine.allocating = machine.allocating.model_copy(update={"wait_reason": reason})
     return state
+
+
+# 更换模型 of the `run` machines: p1-m1 to SWITCH_TO under SWITCH_NAME (api_fixtures switch_fit_ok), the image
+# machine to the video model.
+_CHAT_FROM = ["Qwen3.8-27B 无审查版", "Qwen3-8B FP8"]
+_CHAT_TO = ["Qwen3.8-27B 无审查版（512K）", "Qwen3-8B FP8"]
+
+
+def _switched_chat(chat: MachineView) -> None:
+    """p1-m1 once its switch moved to the new deployment: detached from its preset under the dialog's name, the
+    new instances, idle release 0 until they are ready; the VM, its spend and its last measurement kept."""
+    chat.preset_id = None
+    chat.preset_name = SWITCH_NAME
+    chat.instances = [
+        _instance_view(entry_id="qwen3.8-27b-uc-512k", name=_CHAT_TO[0], kind=ModelKind.llm,
+                       served_name="qwen3.8-27b-512k", state=InstanceState.downloading),
+        _instance_view(entry_id="qwen3-8b-fp8", name=_CHAT_TO[1], kind=ModelKind.llm,
+                       served_name="qwen3-8b", state=InstanceState.pending),
+    ]
+    chat.idle = IdleView(minutes=0, idle_seconds=None, release_at=None, busy=False)
+
+
+def _switch_states(run: StateView) -> dict[str, StateView]:
+    """更换模型 (README §3): `switching` — p1-m1 deploying its new models, the image machine still stopping its
+    old one; `switch_failed` — p1-m1's new agent ran and a model failed, the image machine's new deployment
+    failed before its agent ran; both kept billing, each may switch again or be stopped."""
+    switching = run.model_copy(deep=True)
+    chat, image = switching.machines
+    _switched_chat(chat)
+    chat.phase = MachinePhase.deploying
+    chat.switch = ActionView(allowed=False, reason=switch_rules.SWITCHING)
+    chat.switching = SwitchView(from_models=_CHAT_FROM, to_models=_CHAT_TO, step=SwitchStep.deploying,
+                                started_at=_T0 - 95.0, idle_minutes=30)
+    chat.steps = [
+        StepView(key="install:vllm", label="安装 vLLM", state=StepState.done),
+        StepView(key="download:qwen3.8-27b-uc-512k", label="下载 Qwen3.8-27B 无审查版（512K）", state=StepState.current,
+                 progress="已下载 8.1 / 31.0 GB（26%）"),
+        StepView(key="download:qwen3-8b-fp8", label="下载 Qwen3-8B FP8", state=StepState.pending),
+        StepView(key="start:qwen3.8-27b-uc-512k", label="启动 Qwen3.8-27B 无审查版（512K）", state=StepState.pending),
+        StepView(key="start:qwen3-8b-fp8", label="启动 Qwen3-8B FP8", state=StepState.pending),
+    ]
+    not_ready = not_ready_text(RouteState.deploying)
+    image.phase = MachinePhase.deploying
+    image.switch = ActionView(allowed=False, reason=switch_rules.SWITCHING)
+    image.switching = SwitchView(from_models=["Qwen-Image 2.1 无审查完整版"], to_models=["MiniMax H3 视频"],
+                                 step=SwitchStep.stopping, started_at=_T0 - 8.0, idle_minutes=60)
+    for inst in image.instances:
+        inst.generate = ActionView(allowed=False, reason=not_ready)
+        inst.comfy_ui = ComfyUiView(port=_SAMPLE_LISTENER_PORT, allowed=False, reason=not_ready)
+    switching.presets = [_preset_running(PresetStatus.undeployed), _preset_refused()]
+    switching.gateway = _gateway([
+        _route("qwen3.8-27b-512k", RouteState.deploying),
+        _route("qwen3-8b", RouteState.deploying),
+        _route("qwen-image-2.1", RouteState.deploying, "adhoc-m1-9f2a", "机器 1 · G4 · a2***", kind=ModelKind.image),
+        _route("qwen3.8-27b", RouteState.not_running, None, None),
+        _route("qwen3.8-27b-official", RouteState.not_running, None, None),
+    ])
+
+    failed = run.model_copy(deep=True)
+    chat, image = failed.machines
+    _switched_chat(chat)
+    chat.phase = MachinePhase.failed
+    crashed = "实例 qwen3.8-27b-uc-512k 进程提前退出（退出码 1）"
+    chat.instances[0].state = InstanceState.failed
+    chat.instances[0].error = crashed
+    chat.instances[1].state = InstanceState.ready
+    chat.steps = [
+        StepView(key="install:vllm", label="安装 vLLM", state=StepState.done),
+        StepView(key="download:qwen3.8-27b-uc-512k", label="下载 Qwen3.8-27B 无审查版（512K）", state=StepState.done),
+        StepView(key="download:qwen3-8b-fp8", label="下载 Qwen3-8B FP8", state=StepState.done),
+        StepView(key="start:qwen3.8-27b-uc-512k", label="启动 Qwen3.8-27B 无审查版（512K）", state=StepState.failed),
+        StepView(key="start:qwen3-8b-fp8", label="启动 Qwen3-8B FP8", state=StepState.pending),
+    ]
+    chat.failure = _failure(f"{crashed}（{SWITCH_KEPT_AGENT}）", MachinePhase.failed, kind=FailureKind.switch)
+    chat.switch_defaults = SwitchDefaultsView(name=SWITCH_NAME, idle_minutes=30,
+                                              models=["qwen3.8-27b-uc-512k", "qwen3-8b-fp8"])  # its switch's request
+    image.preset_name = "视频（更换后）"
+    image.phase = MachinePhase.failed
+    image.instances = [
+        _instance_view(entry_id="minimax-h3", name="MiniMax H3 视频", kind=ModelKind.video, served_name="minimax-h3",
+                       state=InstanceState.pending, generate=ActionView(allowed=False, reason=not_ready_text(RouteState.failed)),
+                       comfy_ui=ComfyUiView(port=None, allowed=False, reason=not_ready_text(RouteState.failed))),
+    ]
+    image.idle = IdleView(minutes=0, idle_seconds=None, release_at=None, busy=False)
+    image.failure = _failure(
+        "初始化 VM 失败：远端 agent 3 次启动均未运行，最后一次：120 秒内状态文件未出现"
+        f"（{NO_AGENT_ON_VM}，{SWITCH_KEPT}）",
+        MachinePhase.failed, kind=FailureKind.switch,
+    )
+    image.switch_defaults = SwitchDefaultsView(name="视频（更换后）", idle_minutes=60, models=["minimax-h3"])
+    failed.presets = [_preset_running(PresetStatus.undeployed), _preset_refused()]
+    failed.gateway = _gateway([
+        _route("qwen3.8-27b-512k", RouteState.failed),
+        _route("qwen3-8b", RouteState.failed),
+        _route("minimax-h3", RouteState.failed, "adhoc-m1-9f2a", "机器 1 · G4 · a2***", kind=ModelKind.video),
+        _route("qwen3.8-27b", RouteState.not_running, None, None),
+    ])
+    failed.todo = [
+        TodoView(kind=TodoKind.switch_failed, message=f"机器 1 更换模型失败：{m.failure.message}", anchor=f"#m-{m.id}")
+        for m in failed.machines
+        if m.failure is not None
+    ]
+    return {"switching": switching, "switch_failed": failed}
 
 
 def _page_access_states(run: StateView) -> dict[str, StateView]:
@@ -1367,7 +1520,7 @@ def _ended_old_plan_machine() -> MachineView:
         ended_at=_T0 - 380.0,
         spend=SpendView(value=0.02, includes_others=False, final=True),
         ended=EndedView(reason="deterministic_failure"),
-        failure=FailureView(message=OLD_PLAN_FAILURE, deterministic=True),
+        failure=_failure(OLD_PLAN_FAILURE, MachinePhase.ended, deterministic=True),
     )
 
 
@@ -1405,6 +1558,17 @@ def _generate_states(image_run: StateView) -> dict[str, StateView]:
     return {"gen_ready": ready, "gen_reasons": reasons, "gen_lost": lost}
 
 
+def _local_states(ready: StateView) -> dict[str, StateView]:
+    """生成 with the local ComfyUI in each state its view has (api_fixtures.local_views): the cloud machines of
+    `ready` stay listed beside it."""
+    out = {}
+    for name, view in api_fixtures.local_views().items():
+        state = ready.model_copy(deep=True)
+        state.local_comfy = view
+        out[f"local_{name}"] = state
+    return out
+
+
 def render_fixture(state: StateView) -> str:
     # Validate round-trip through StateView before emitting JSON.
     validated = StateView.model_validate(state.model_dump(mode="json"))
@@ -1424,6 +1588,8 @@ def _fixture_sets(project_root: Path) -> list[tuple[str, dict[str, str]]]:
         ("generate", {name: _render_payload(p) for name, p in api_fixtures.build_generate_fixtures(project_root, _T0).items()}),
         ("takeover", {name: _render_payload(p) for name, p in api_fixtures.build_takeover_fixtures(
             project_root, _T0, balance=_sample_accounts()[0].balance).items()}),
+        ("switch", {name: _render_payload(p) for name, p in api_fixtures.build_switch_fixtures(
+            project_root, balance=_sample_accounts()[0].balance).items()}),
     ]
 
 

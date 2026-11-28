@@ -8,6 +8,7 @@ import http.server
 import io
 import json
 import os
+import re
 import socket
 import tempfile
 import threading
@@ -28,6 +29,7 @@ from manager.catalog import CatalogStore
 from manager.colab_lib import AuthExpiredError, CcuSnapshot, ServerAssignment
 from manager.config import Config
 from manager.contract import (
+    FailureKind,
     AuthStatus,
     DeployResponse,
     ErrorResponse,
@@ -42,8 +44,10 @@ from manager.contract import (
     RouteState,
     StateView,
     TodoKind,
+    TodoView,
 )
 from manager.deploy import DeployManager
+from manager.deploy_models import SwitchState
 from manager.gateway import GatewayKeyStore, GatewayServer
 from manager.monitor import Monitor
 from manager.oauth import OAuthManager
@@ -54,9 +58,12 @@ from manager.server import ManagerServer, ROUTES, STATIC_FILES
 from manager.ssh_link import SshLink
 from manager.store import JsonStore
 from manager.vm import VmStatus
-from tests.fixtures.catalog import write_catalog_copy
-from tests.fixtures.fakes import CommandResult, FakeRunner, fresh_vm_answer, start_unix_http_server
+from tests.fixtures.catalog import PROJECT_ROOT, write_catalog_copy
+from tests.fixtures.fake_comfy_http import comfy_handler
+from tests.fixtures.fake_instance import FakeInstance
+from tests.fixtures.fakes import CommandResult, FakeRunner, fresh_vm_answer, start_tcp_http_server, start_unix_http_server
 from tests.fixtures.lan import WS_HEADERS, RawClient, private_ip
+from tests.fixtures.local_pc import USER_PC_CHOICES, USER_PC_FILES, LocalPc, PcRuntime
 from tests.fixtures.web_machine import probe_inspection_output
 
 # The LAN address the app is told it has (a private one, so the page's LAN URL is offered); the LAN flow tests
@@ -248,6 +255,7 @@ def _build_app(
         "self_check_fn": lambda: None,
         "export_keyring_fn": lambda: None,
         "async_stop": False,
+        "local_runtime": PcRuntime(),  # never the project's own runtime on this machine
     }
     if test_llm_fn is not None:
         kwargs["test_llm_fn"] = test_llm_fn
@@ -379,13 +387,19 @@ class TestManagerServer(unittest.TestCase):
             finally:
                 srv.stop()
 
+    def test_every_asset_the_index_page_loads_is_registered_and_exists(self) -> None:
+        web = PROJECT_ROOT / "manager" / "web"
+        loaded = set(re.findall(r'(?:src|href)="(/[^"#?]*)"', (web / "index.html").read_text(encoding="utf-8")))
+        self.assertEqual(sorted(loaded - set(STATIC_FILES)), [])  # a script or style the server would answer with 404
+        self.assertEqual([path for path, (filename, _) in STATIC_FILES.items() if not (web / filename).is_file()], [])
+
     def test_all_api_routes_mounted_and_state_validates(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             app, srv, _ = _build_app(Path(td))
             srv.start()
             try:
                 p = srv.bound_port
-                self.assertEqual(len(ROUTES), 38)
+                self.assertEqual(len(ROUTES), 51)
 
                 # Static index.html + ping
                 st_idx, html = self._req(p, "GET", "/")
@@ -449,6 +463,7 @@ class TestManagerServer(unittest.TestCase):
                 self.assertEqual(len(state.presets), 1)
                 self.assertEqual(len(state.machines), 1)
                 self.assertEqual(state.gateway.lan_url, f"http://{LAN_IP}:{app.config.gateway_port}")
+                self.assertEqual((state.local_comfy.enabled, state.local_comfy.status, state.local_comfy.models), (False, "disabled", []))
 
                 st_log, b_log = self._req(p, "GET", f"/api/machines/{mid}/log?after=0")
                 self.assertEqual(st_log, 200)
@@ -902,6 +917,57 @@ class TestManagerServer(unittest.TestCase):
             finally:
                 srv.stop()
 
+    def test_switch_routes_answer_with_the_switch_rule_and_the_request_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app, srv, _ = _build_app(Path(td))
+            srv.start()
+            try:
+                p = srv.bound_port
+                _seed_account(app, "a1@example.test")
+                draft = {"name": "日常对话", "idle_minutes": 30,
+                         "machines": [{"account": "a1@example.test", "gpu": "G4", "models": ["qwen3-8b-fp8"]}]}
+                pid = json.loads(self._req(p, "POST", "/api/presets", body=draft)[1])["id"]
+                mid = json.loads(self._req(p, "POST", f"/api/presets/{pid}/deploy", body={})[1])["machine_ids"][0]
+                state = StateView.model_validate_json(self._req(p, "GET", "/api/state")[1])
+                self.assertEqual(state.machines[0].switch.model_dump(), {"allowed": False, "reason": "部署中，完成后才能更换模型"})
+
+                order = {"name": "生图", "idle_minutes": 15, "models": ["qwen-image-2.1-uc"]}
+                for path in (f"/api/machines/{mid}/switch/check", f"/api/machines/{mid}/switch"):
+                    with self.subTest(path):
+                        st, raw = self._req(p, "POST", path, body=order)
+                        self.assertEqual((st, *self._error(raw)), (409, "not_running", "部署中，完成后才能更换模型"))
+                        st, raw = self._req(p, "POST", path.replace(mid, "ghost"), body=order)
+                        self.assertEqual((st, self._error(raw)[0]), (404, "not_found"))
+                        st, raw = self._req(p, "POST", path, body={**order, "models": []})
+                        self.assertEqual((st, self._error(raw)[0]), (400, "invalid_request"))
+                        st, raw = self._req(p, "POST", path, body=json.dumps(order).encode(), json_header=False,
+                                            headers={"Content-Type": "text/plain"})
+                        self.assertEqual((st, self._error(raw)[0]), (415, "unsupported_media_type"))
+                        st, raw = self._req(p, "POST", path, body=order, headers={"Origin": "http://evil.example"})
+                        self.assertEqual((st, self._error(raw)[0]), (403, "forbidden_origin"))
+
+                # A failed switch's kept machine is a to-do until the user acts.
+                with app.deploy._lock:
+                    m = app.deploy._machines[mid]
+                    m.phase = MachinePhase.failed
+                    m.failure = {"message": "更换失败的原因", "deterministic": False, "auto_release_at": None}
+                    m.switch = SwitchState(
+                        from_deployment_id="dep-old", from_phase=MachinePhase.running, from_failed_switch=False,
+                        from_models=(), to_models=(), deployment_id=m.deployment_id, plan={},
+                        instances=tuple(m.instances), name="生图", idle_minutes=15, step="failed", started_at=0.0,
+                    )
+                state = StateView.model_validate_json(self._req(p, "GET", "/api/state")[1])
+                failure = state.machines[0].failure
+                self.assertEqual((failure.kind, failure.kept_billing), (FailureKind.switch, True))
+                # what a retry starts from: the failed switch's own request
+                self.assertEqual(state.machines[0].switch_defaults.model_dump(),
+                                 {"name": "生图", "idle_minutes": 15, "models": ["qwen3-8b-fp8"]})
+                self.assertIn(TodoView(kind=TodoKind.switch_failed, message="机器 1 更换模型失败：更换失败的原因",
+                                       anchor=f"#m-{mid}"), state.todo)
+                self.assertNotIn(TodoKind.deploy_failed, [t.kind for t in state.todo])
+            finally:
+                srv.stop()
+
     def test_takeover_refusals(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             expired = [False]
@@ -1275,6 +1341,144 @@ class TestManagerServer(unittest.TestCase):
                 app.listeners.stop()
                 fake.server.shutdown()
                 fake.server.server_close()
+
+    def test_the_local_comfyui_is_set_up_and_generated_on_through_the_same_endpoints(self) -> None:
+        pc, instance, seen = LocalPc(USER_PC_FILES), FakeInstance(), []
+        qwen_graph = {"router": {"class_type": "QwenImageRouter", "inputs": {"prompt": "旧的", "images": "", "ref_mode": "edit", "mask": "", "aspect_ratio": "16:9", "upscale_4k": False, "enhance": False, "steps": 0, "seed": -1}}}
+        instance.add(
+            {"id": "job-1", "status": "completed", "priority": 1, "preview_output": {"filename": "t2i_00001_.png", "subfolder": "QwenImage", "type": "output"}},
+            prompt=qwen_graph, extra_data={"colab_page": True, "colab_source": "job-0"},
+            outputs={"router": {"qwen_image_route": [{"mode": "t2i", "seed": 7, "width": 2720, "height": 1536}]}},
+        )
+        instance.add({"id": "job-2", "status": "completed", "priority": 1}, prompt=qwen_graph, extra_data={}, outputs={})
+        comfy = start_tcp_http_server(comfy_handler(pc, instance, seen))
+        with tempfile.TemporaryDirectory() as td:
+            app, srv, _ = _build_app(Path(td))
+            srv.start()
+            try:
+                p = srv.bound_port
+                page = {"Origin": f"http://127.0.0.1:{p}"}
+                base = "/api/generate/local/qwen-image-2.1-uc"
+                settings = {"enabled": True, "url": comfy.upstream.url, "weights": USER_PC_CHOICES}
+
+                # Settings: off until saved; a test stores nothing; a save looks at the ComfyUI before it answers.
+                st, raw = self._req(p, "GET", "/api/local-comfy")
+                self.assertEqual((st, json.loads(raw)["status"]), (200, "disabled"))
+                st, raw = self._req(p, "POST", "/api/local-comfy/test", body={"url": comfy.upstream.url})
+                self.assertEqual((st, json.loads(raw)), (200, {"ok": True, "reason": None, "gpu": "NVIDIA GeForce RTX 3090", "vram_gib": 24.0}))
+                self.assertFalse(app.config.local_comfy_path.exists())
+                st, raw = self._req(p, "PUT", "/api/local-comfy", body=settings)
+                view = json.loads(raw)
+                self.assertEqual((st, view["status"], view["url"], view["gpu"]), (200, "connected", comfy.upstream.url, "NVIDIA GeForce RTX 3090"))
+                self.assertEqual([(m["entry_id"], m["generate"]["allowed"]) for m in view["models"]], [("qwen-image-2.1-uc", True), ("minimax-h3", False)])
+                self.assertEqual(json.loads(app.config.local_comfy_path.read_text(encoding="utf-8"))["weights"], USER_PC_CHOICES)
+                state = StateView.model_validate_json(self._req(p, "GET", "/api/state")[1])
+                self.assertEqual(state.local_comfy.model_dump(mode="json"), view)  # the state carries the same view
+                st, raw = self._req(p, "PUT", "/api/local-comfy", body={**settings, "url": "http://8.8.8.8:8188"})
+                self.assertEqual((st, json.loads(raw)["error"]["code"]), (400, "invalid_request"))
+                st, _ = self._req(p, "PUT", "/api/local-comfy", body={"enabled": "yes", "url": comfy.upstream.url})
+                self.assertEqual(st, 400)  # enabled is a boolean, and nothing else
+
+                # The endpoints of a model on the local ComfyUI.
+                st, raw = self._req(p, "GET", base + "/schema")
+                schema = json.loads(raw)
+                self.assertEqual((st, schema["entry_class"], schema["max_upload_bytes"]), (200, "QwenImageRouter", None))
+                params = {x["name"]: ([] if x["type"] == "media" else x["default"]) for x in schema["params"]}
+                st, raw = self._req(p, "POST", base + "/preview", body={"params": {**params, "images": ["a.png"], "mask": ["m.png"]}, "media_sizes": {"images": [[1664, 1248]]}})
+                self.assertEqual((st, json.loads(raw)["summary"]), (200, "局部重绘 · 画面 2368×1760 跟随图1"))
+                st, raw = self._req(p, "POST", base + "/preview", body={"params": {**params, "images": ["a.png"], "ref_mode": "reference", "mask": ["m.png"]}})
+                self.assertEqual((st, json.loads(raw)["mode"], json.loads(raw)["ignored"]), (200, "reference", ["mask"]))  # dropped, not refused
+                st, raw = self._req(p, "POST", base + "/preview", body={"params": {**params, "images": ["a.png"], "mask": ["m.png", "n.png"]}})
+                self.assertEqual((st, json.loads(raw)["error"]["code"]), (400, "invalid_request"))
+                st, raw = self._req(p, "POST", base + "/jobs", body={"client_id": "tab-1", "params": {**params, "enhance": True}})
+                self.assertEqual(st, 400)  # the enhancer files are not on this PC
+                self.assertIn("本机缺少权重", json.loads(raw)["error"]["message"])
+                st, raw = self._req(p, "POST", base + "/jobs", body={"client_id": "tab-1", "params": params, "source_id": "job-1"})
+                self.assertEqual((st, json.loads(raw)), (200, {"prompt_id": "p-9", "number": 4}))
+                graph, client_id, extra = instance.submitted[-1]
+                self.assertEqual((client_id, extra), ("tab-1", {"colab_page": True, "colab_source": "job-1"}))
+                self.assertEqual(graph["unet"]["inputs"]["unet_name"], "qwen-image-2.1-UC-int8_convrot.safetensors")  # the user's file, in the graph the ComfyUI got
+                st, _ = self._req(p, "POST", base + "/jobs", body={"client_id": "tab-1", "params": params, "source_id": "has space"})
+                self.assertEqual(st, 400)
+
+                st, raw = self._req(p, "GET", base + "/jobs")
+                self.assertEqual([(j["id"], j["mode"], j["source_id"]) for j in json.loads(raw)["jobs"]], [("job-1", "t2i", "job-0"), ("job-2", "t2i", None)])
+                st, raw = self._req(p, "GET", base + "/jobs/job-1")
+                detail = json.loads(raw)
+                self.assertEqual((st, detail["seed"], detail["submitter"], detail["reusable"]["allowed"], detail["output"]["spec"]), (200, 7, "page", True, "QwenImage/t2i_00001_.png [output]"))
+                st, raw = self._req(p, "GET", base + "/jobs/nope")
+                self.assertEqual((st, json.loads(raw)["error"]["code"]), (404, "not_found"))
+                st, raw = self._req(p, "POST", base + "/jobs/job-1/cancel", body={})
+                self.assertEqual((st, json.loads(raw)), (200, {"cancelled": True}))
+                st, raw = self._req(p, "POST", base + "/jobs/delete", body={"ids": ["job-2"]})
+                self.assertEqual((st, json.loads(raw), instance.deleted), (200, {"deleted": 1, "files_deleted": 0, "records_only": False, "reason": None}, ["job-2"]))
+                self.assertEqual([x[3] for x in seen if x[1] == "/colab/history/delete"], [b'{"ids": ["job-2"]}'])  # through the ComfyUI's route
+                for bad in ({"ids": []}, {"ids": ["bad id"]}, {"ids": ["a"] * 201}, {}):
+                    st, raw = self._req(p, "POST", base + "/jobs/delete", body=bad)
+                    self.assertEqual((st, json.loads(raw)["error"]["code"]), (400, "invalid_request"), bad)
+                instance.files_route = False  # a local ComfyUI not restarted since its colab_routers got the routes
+                st, raw = self._req(p, "POST", base + "/jobs/clear", body={})
+                self.assertEqual((st, json.loads(raw)["records_only"], instance.calls[-2:]), (200, True, ["clear_with_outputs", "clear_history"]))
+                st, raw = self._req(p, "GET", "/api/generate/local/qwen3-8b-fp8/schema")
+                self.assertEqual((st, json.loads(raw)["error"]["code"]), (404, "not_found"))
+
+                # The project's runtime is not set up here: a start or a stop is refused with why; freeing the memory
+                # reaches the ComfyUI at the address.
+                for action in ("start", "stop"):
+                    st, raw = self._req(p, "POST", f"/api/local-comfy/{action}", body={})
+                    self.assertEqual((st, json.loads(raw)["error"]["message"]), (409, "本机运行时未安装：先运行 python3 scripts/local_comfy.py setup"))
+                st, raw = self._req(p, "POST", "/api/local-comfy/free", body={})
+                self.assertEqual((st, raw), (204, b""))
+                self.assertEqual([x[3] for x in seen if x[1] == "/free"], [b'{"unload_models": true, "free_memory": true}'])
+
+                # Upload, media, and the event stream reach the ComfyUI with the page's own Host and Origin.
+                body = b"--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"x.png\"\r\n\r\nPNG\r\n--B--\r\n"
+                mp = {"Content-Type": "multipart/form-data; boundary=B"}
+                st, _ = self._req(p, "POST", base + "/upload", body=body, headers=mp, json_header=False)
+                self.assertEqual(st, 403)  # a page request: Origin is required
+                st, raw = self._req(p, "POST", base + "/upload", body=body, headers={**mp, **page}, json_header=False)
+                self.assertEqual((st, json.loads(raw)["name"]), (200, "x.png"))
+                upload = [x for x in seen if x[1] == "/upload/image"][-1]
+                self.assertEqual((upload[3], upload[2]["Host"], upload[2]["Origin"]), (body, f"127.0.0.1:{p}", page["Origin"]))
+                st, raw = self._req(p, "GET", base + "/media?filename=t2i_00001_.png&subfolder=QwenImage&type=output", headers={"Sec-Fetch-Site": "same-origin"})
+                self.assertEqual((st, raw), (200, b"PNGDATA"))
+                self.assertEqual([x[1] for x in seen if x[1].startswith("/view")][-1], "/view?filename=t2i_00001_.png&subfolder=QwenImage&type=output")
+                with socket.create_connection(("127.0.0.1", p), timeout=5) as raw_sock:
+                    raw_sock.sendall(
+                        (
+                            f"GET {base}/ws?clientId=tab-1 HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nOrigin: http://127.0.0.1:{p}\r\n"
+                            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                            "Sec-WebSocket-Version: 13\r\n\r\n"
+                        ).encode()
+                    )
+                    self.assertTrue(raw_sock.recv(4096).startswith(b"HTTP/1.1 101"))
+
+                # The write routes keep the request rule: a page from another origin is refused, a matching one
+                # (or no Origin at all) is served, and a body that is not JSON is refused before anything is read.
+                foreign = {"Origin": "http://evil.example"}
+                for method, path, body in (
+                    ("PUT", "/api/local-comfy", settings),
+                    ("POST", "/api/local-comfy/test", {"url": comfy.upstream.url}),
+                    ("POST", base + "/preview", {"params": params}),
+                    ("POST", base + "/jobs", {"client_id": "tab-1", "params": params}),
+                    ("POST", base + "/jobs/job-1/cancel", {}),
+                    ("POST", base + "/jobs/delete", {"ids": ["job-1"]}),
+                    ("POST", base + "/jobs/clear", {}),
+                ):
+                    with self.subTest(route=f"{method} {path}"):
+                        st, raw = self._req(p, method, path, body=body, headers=foreign)
+                        self.assertEqual((st, json.loads(raw)["error"]["code"]), (403, "forbidden_origin"))
+                        st, _ = self._req(p, method, path, body=body, headers=page)
+                        self.assertEqual(st, 200)
+                for action in ("start", "stop", "free"):
+                    st, raw = self._req(p, "POST", f"/api/local-comfy/{action}", body={}, headers=foreign)
+                    self.assertEqual((st, json.loads(raw)["error"]["code"]), (403, "forbidden_origin"), action)
+                st, raw = self._req(p, "POST", base + "/jobs/clear", body=b"{}", json_header=False, headers={"Content-Type": "text/plain"})
+                self.assertEqual((st, json.loads(raw)["error"]["code"]), (415, "unsupported_media_type"))
+            finally:
+                srv.stop()
+                app.local_comfy.stop()
+                comfy.close()
 
     def test_update_idle_and_catalog_reload_error_todo(self) -> None:
         with tempfile.TemporaryDirectory() as td:

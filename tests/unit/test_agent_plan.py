@@ -21,8 +21,12 @@ from tests.fixtures.fakes import FakeClock
 
 class _FakeSequentialEngine(Engine):
     name = "vllm"
+    # its processes are stand-ins: none is looked up or signalled as a real process
+    getpgid_fn = staticmethod(lambda _pid: 0)
+    waitid_fn = staticmethod(lambda *_a: object())
 
     def __init__(self, events: list[str], healthy_after_polls: int = 2) -> None:
+        super().__init__()
         self.events = events
         self.healthy_after_polls = healthy_after_polls
         self.health_calls: dict[str, int] = {}
@@ -42,7 +46,8 @@ class _FakeSequentialEngine(Engine):
 
     def start(self, inst: InstancePlan, model_dir: Path, log_path: Path, popen_fn):
         self.events.append(f"start:{inst.entry_id}")
-        return type("_Proc", (), {"poll": lambda self: None, "returncode": None})()
+        return type("_Proc", (), {"pid": 4243, "poll": lambda self: None, "returncode": None,
+                                  "send_signal": lambda self, _sig: None, "wait": lambda self, timeout=None: 0})()
 
     def probe_health(self, inst: InstancePlan) -> str | None:
         n = self.health_calls.get(inst.entry_id, 0) + 1

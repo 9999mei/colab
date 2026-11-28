@@ -1,4 +1,4 @@
-"""Unit tests for pure-stdlib WebSocket raw-byte bidirectional splice over AF_UNIX (B3)."""
+"""Unit tests for pure-stdlib WebSocket raw-byte bidirectional splice over AF_UNIX and TCP (B3)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ from typing import Any
 from manager.proxy import (
     MAX_WS_HEADER_BYTES,
     ProxyRequest,
+    TcpUpstream,
+    Upstream,
     UpstreamProtocolError,
     UpstreamUnreachableError,
     forward_websocket,
@@ -54,13 +56,19 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 class _UnixUpstream:
-    """Minimal raw AF_UNIX server running a custom per-connection handler in a thread."""
+    """Minimal raw server running a custom per-connection handler in a thread: on an AF_UNIX socket at
+    `sock_path`, or, without one, on a free port of 127.0.0.1 (`upstream` is then its TcpUpstream)."""
 
-    def __init__(self, sock_path: Path, handler_fn: Any) -> None:
-        self.sock_path = sock_path
+    def __init__(self, sock_path: Path | None, handler_fn: Any) -> None:
         self._handler_fn = handler_fn
-        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._srv.bind(str(sock_path))
+        if sock_path is None:
+            self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._srv.bind(("127.0.0.1", 0))
+            self.upstream: Upstream = TcpUpstream("127.0.0.1", self._srv.getsockname()[1])
+        else:
+            self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._srv.bind(str(sock_path))
+            self.upstream = sock_path
         self._srv.listen(4)
         self._srv.settimeout(0.2)
         self._stop = threading.Event()
@@ -96,7 +104,7 @@ class _UnixUpstream:
 
 
 def _start_proxy_server(
-    sock_path: Path,
+    sock_path: Upstream,
     *,
     select_timeout: float = 60.0,
     statuses: list[int] | None = None,
@@ -181,53 +189,58 @@ class TestProxyWebSocket(unittest.TestCase):
             conn.sendall(echo_reply)
 
         with tempfile.TemporaryDirectory() as td:
-            sock_path = Path(td) / "up.sock"
-            up = _UnixUpstream(sock_path, _upstream)
-            statuses: list[int] = []
-            httpd, port, _ = _start_proxy_server(sock_path, statuses=statuses)
-            try:
-                cli = socket.create_connection(("127.0.0.1", port), timeout=3.0)
-                try:
-                    ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
-                    req_raw = (
-                        "GET /ws?clientId=abc HTTP/1.1\r\n"
-                        f"Host: 127.0.0.1:{port}\r\n"
-                        "Upgrade: websocket\r\n"
-                        "Connection: Upgrade\r\n"
-                        f"Sec-WebSocket-Key: {ws_key}\r\n"
-                        "Sec-WebSocket-Version: 13\r\n"
-                        "Authorization: Bearer secret-token\r\n"
-                        "X-Api-Key: secret-key\r\n\r\n"
-                    ).encode("ascii")
-                    cli.sendall(req_raw)
-                    # B3: Client waits for server-first frame BEFORE sending anything (rfile.peek would deadlock!).
-                    head, trailing = _read_http_head(cli)
-                    self.assertIn(b"101 Switching Protocols", head)
-                    first_data = trailing
-                    while len(first_data) < len(server_first_frame):
-                        first_data += cli.recv(4096)
-                    self.assertEqual(first_data, server_first_frame)
+            for transport, sock_path in (("unix", Path(td) / "up.sock"), ("tcp", None)):
+                with self.subTest(transport=transport):
+                    up = _UnixUpstream(sock_path, _upstream)
+                    statuses: list[int] = []
+                    httpd, port, _ = _start_proxy_server(up.upstream, statuses=statuses)
+                    try:
+                        cli = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+                        try:
+                            ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+                            req_raw = (
+                                "GET /ws?clientId=abc HTTP/1.1\r\n"
+                                f"Host: 127.0.0.1:{port}\r\n"
+                                f"Origin: http://127.0.0.1:{port}\r\n"
+                                "Upgrade: websocket\r\n"
+                                "Connection: Upgrade\r\n"
+                                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                                "Sec-WebSocket-Version: 13\r\n"
+                                "Authorization: Bearer secret-token\r\n"
+                                "X-Api-Key: secret-key\r\n\r\n"
+                            ).encode("ascii")
+                            cli.sendall(req_raw)
+                            # B3: Client waits for server-first frame BEFORE sending anything (rfile.peek would deadlock!).
+                            head, trailing = _read_http_head(cli)
+                            self.assertIn(b"101 Switching Protocols", head)
+                            first_data = trailing
+                            while len(first_data) < len(server_first_frame):
+                                first_data += cli.recv(4096)
+                            self.assertEqual(first_data, server_first_frame)
 
-                    cli.sendall(client_frame)
-                    reply = b""
-                    while len(reply) < len(echo_reply):
-                        reply += cli.recv(4096)
-                    self.assertEqual(reply, echo_reply)
-                finally:
-                    cli.close()
+                            cli.sendall(client_frame)
+                            reply = b""
+                            while len(reply) < len(echo_reply):
+                                reply += cli.recv(4096)
+                            self.assertEqual(reply, echo_reply)
+                        finally:
+                            cli.close()
 
-                # Auth headers stripped; WS handshake headers preserved.
-                up_head = received_req["head"].decode("iso-8859-1")
-                self.assertIn("GET /ws?clientId=abc HTTP/1.1", up_head)
-                self.assertIn("Upgrade: websocket", up_head)
-                self.assertIn("Sec-WebSocket-Key:", up_head)
-                self.assertNotIn("secret-token", up_head)
-                self.assertNotIn("secret-key", up_head)
-                self.assertEqual(received_req["client_frame"], client_frame)
-            finally:
-                httpd.shutdown()
-                httpd.server_close()
-                up.close()
+                        # Auth headers stripped; WS handshake headers preserved; the page's Host and Origin
+                        # reach ComfyUI as sent (its origin check compares the two).
+                        up_head = received_req["head"].decode("iso-8859-1")
+                        self.assertIn("GET /ws?clientId=abc HTTP/1.1", up_head)
+                        self.assertIn("Upgrade: websocket", up_head)
+                        self.assertIn("Sec-WebSocket-Key:", up_head)
+                        self.assertIn(f"Host: 127.0.0.1:{port}", up_head)
+                        self.assertIn(f"Origin: http://127.0.0.1:{port}", up_head)
+                        self.assertNotIn("secret-token", up_head)
+                        self.assertNotIn("secret-key", up_head)
+                        self.assertEqual(received_req["client_frame"], client_frame)
+                    finally:
+                        httpd.shutdown()
+                        httpd.server_close()
+                        up.close()
 
     def test_buffered_early_client_frame_forwarded_intact(self) -> None:
         early = _encode_ws_frame(b"early-client-frame")

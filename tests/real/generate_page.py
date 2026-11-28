@@ -1,10 +1,10 @@
 """One generation driven through the 生成 page in a real browser against a real manager (zero-unit real tests).
 
-Opens the page at `page_url`, selects the instance, fills the prompt, uploads a reference image through the
-page's own file input, submits with 生成, and waits until the result area shows 完成 with the image loaded
-from the manager's media address. The page's event stream is observed from inside the page (a wrapper on
-WebSocket installed before the page loads), so the check proves the stream delivered ComfyUI's events, not
-only that the job list caught up. Selectors and the result probe are the screenshot tool's
+Opens the page at `page_url` on the 云 GPU side, picks the instance from the model menu, fills the composer's
+prompt, uploads a reference image through the page's own file input, submits with 生成, and waits until the
+结果 view shows 完成 with the image loaded from the manager's media address. The page's event stream is
+observed from inside the page (a wrapper on WebSocket installed before the page loads), so the check proves
+the stream delivered ComfyUI's events, not only that the job list caught up. Selectors and the result probe are the screenshot tool's
 (scripts/gate/ui_shots_generate.py). Failures raise AssertionError with what was seen.
 """
 
@@ -16,7 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from scripts.gate.ui_shots import DESKTOP_WIDTH, _CdpClient
-from scripts.gate.ui_shots_generate import _RESULT_JS, PARAMS, RECENT, ROWS, SUBMIT
+from scripts.gate.ui_shots_generate import _RESULT_JS, MODEL_BTN, PARAMS, PROMPT, RECENT, ROWS, SUBMIT
+
+# The 生成 page keeps its connection side per tab; a cloud instance is listed on the 云 GPU side.
+_CLOUD_SIDE = 'sessionStorage.setItem("colab.generate.conn", "cloud");'
 
 # Records the page's WebSocket URLs and the type of every JSON frame they deliver.
 _WS_OBSERVER = """(() => {
@@ -47,33 +50,47 @@ def run_generation(
     timeout_s: float = 600.0,
 ) -> dict[str, Any]:
     """The finished result as the page shows it, plus `ws` (URLs and frame types the page's stream received)."""
-    observer = cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": _WS_OBSERVER})["identifier"]
+    observer = cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": _CLOUD_SIDE + _WS_OBSERVER})["identifier"]
     try:
         # No sessionStorage reset here: the page may already have opened its stream under the stored id, and a
         # submit under a new id would name a stream that does not exist.
         cdp.navigate_and_wait_ready(f"{page_url}/?visit=lan-generate#tab=generate", DESKTOP_WIDTH)
-        cdp.wait_until(f"document.querySelectorAll({json.dumps(ROWS)}).length > 0", desc="生成 model rows")
-        cdp.eval_js(
-            f"[...document.querySelectorAll({json.dumps(ROWS)})].find((r) => r.querySelector('code').textContent === {json.dumps(served_name)}).click()"
+        cdp.wait_until(f"Boolean(document.querySelector({json.dumps(MODEL_BTN)}))", desc="生成 model button")
+        cdp.eval_js(f"document.querySelector({json.dumps(MODEL_BTN)}).click()")
+        cdp.wait_until(f"document.querySelectorAll({json.dumps(ROWS)}).length > 0", desc="生成 model menu rows")
+        picked = cdp.eval_js(
+            f"""(() => {{
+              const row = [...document.querySelectorAll({json.dumps(ROWS)})]
+                .find((r) => (r.querySelector("code") || {{}}).textContent === {json.dumps(served_name)});
+              if (row) row.click();
+              return Boolean(row);
+            }})()"""
         )
-        cdp.wait_until(f"Boolean(document.querySelector({json.dumps(SUBMIT)}))", desc="生成 parameter form")
+        if not picked:
+            raise AssertionError(f"the 生成 model menu has no row for {served_name!r}")
+        cdp.wait_until(
+            f"Boolean(document.querySelector({json.dumps(SUBMIT)}) && document.querySelector({json.dumps(PROMPT)}))",
+            desc="生成 composer",
+        )
         cdp.eval_js(
             f"""(() => {{
-              const t = document.querySelector({json.dumps(PARAMS + ' textarea[id$="-prompt"]')});
+              const t = document.querySelector({json.dumps(PROMPT)});
               t.value = {json.dumps(prompt)};
               t.dispatchEvent(new Event("input", {{ bubbles: true }}));
             }})()"""
         )
         root = cdp.call("DOM.getDocument", {"depth": 0})["root"]["nodeId"]
-        node = cdp.call("DOM.querySelector", {"nodeId": root, "selector": f'{PARAMS} input[type="file"][data-add="{media_param}"]'})
+        selector = f'{PARAMS} .g-att-tray[data-media="{media_param}"] input[type="file"]'
+        node = cdp.call("DOM.querySelector", {"nodeId": root, "selector": selector})
         if not node.get("nodeId"):
-            raise AssertionError(f"the 生成 form has no file input for {media_param!r}")
+            raise AssertionError(f"the 生成 composer has no file input for {media_param!r}")
         cdp.call("DOM.setFileInputFiles", {"nodeId": node["nodeId"], "files": [str(image)]})
         cdp.wait_until(
             f"""(() => {{
               const p = document.querySelector({json.dumps(PARAMS)});
-              const names = [...p.querySelectorAll(".media-name, .media-chip")].map((e) => e.textContent);
-              return names.some((n) => n.includes({json.dumps(image.name)})) && !p.textContent.includes("上传中") &&
+              const chips = [...p.querySelectorAll(".g-att")];
+              return chips.some((c) => (c.dataset.tip || "").includes({json.dumps(image.name)})) &&
+                     !p.querySelector(".g-att.is-uploading") &&
                      !document.querySelector({json.dumps(SUBMIT)}).disabled;
             }})()""",
             timeout=60.0,

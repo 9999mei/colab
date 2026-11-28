@@ -107,6 +107,10 @@ class Config:
         return self.config_dir / "gateway.key"
 
     @property
+    def local_comfy_path(self) -> Path:
+        return self.config_dir / "local_comfy.json"
+
+    @property
     def pid_path(self) -> Path:
         return self.cache_dir / "manager.pid"
 

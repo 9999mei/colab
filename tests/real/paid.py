@@ -4,14 +4,15 @@
   PaidSession        the ceiling watchdog, release on every exit path, and the proof that nothing is left
   start_manager      the manager started the way production starts it (manager/__main__.py)
   deploy_and_wait    one deployment and no retry: stops at the first failure with what failed first
+  switch_and_wait    更换模型 of a running machine through the page's API, until it runs the new set
 
 Release (PaidSession.__exit__) runs on a normal end, a failed check, Ctrl-C, SIGTERM and SIGHUP (turned
 into exceptions; after the first one every further interrupt is ignored until the release is done), and
 when the watchdog stops the run. In order: stop every machine of this run through the product's own stop
 path (for a machine still allocating, its cancel path ends `colab new`); wait until no `colab new` of this
-run remains; then list the account and unassign whatever is there until it has stayed empty for a settle
-window, which catches an assignment the server completes after its client was stopped. Only then is the
-proof printed. Reporting is best-effort (`say`): a closed terminal cannot stop the release.
+run remains (a run that allocates without a manager names its session first: started_allocation); then list
+the account and unassign whatever is there until it has stayed empty for a settle window, which catches an
+assignment the server completes after its client was stopped. Only then is the proof printed. Reporting is best-effort (`say`): a closed terminal cannot stop the release.
 
 The one path that cannot release: an abrupt kill of the run (SIGKILL, power loss) while a machine is
 allocating or being uploaded to, before its agent runs. The VM then has no idle release and stays billed
@@ -336,6 +337,7 @@ class PaidSession:
         self._rate = 0.0  # the highest rate reported since this run's assignment appeared
         self._assigned_at: float | None = None
         self._last_quiet = 0.0
+        self._own_allocations: list[str] = []  # sessions this run allocates itself, without a manager
 
     def log(self, message: str) -> None:
         say(self.mask(f"[{self.label}] {message}"))
@@ -346,6 +348,12 @@ class PaidSession:
     def attach(self, app: Any) -> None:
         """The manager this run deploys with; on exit its machines are stopped through its own stop path."""
         self.app = app
+
+    def started_allocation(self, session_name: str) -> None:
+        """Before an allocation this run starts itself (manager.allocation with no manager attached): on exit its
+        `colab new` is waited for (killed when it does not end) and the long settle window applies, as for a
+        manager's deployment, so an assignment the server completes late is released before the proof."""
+        self._own_allocations.append(session_name)
 
     # ------------------------------------------------------------------ start
 
@@ -500,7 +508,7 @@ class PaidSession:
         if self._thread is not None:
             self._thread.join(self.timing.read_timeout_s + 5)
         try:
-            started = self._stop_machines()
+            started = self._stop_machines() or bool(self._own_allocations)
             self._wait_allocation_children()
         except Exception as exc:  # noqa: BLE001 - the account is emptied regardless, with the long window
             self.log(f"stopping the run's machines did not complete: {exc}")
@@ -508,7 +516,8 @@ class PaidSession:
         return self._settle(self.timing.settle_s if started else self.timing.quiet_settle_s)
 
     def _session_names(self) -> list[str]:
-        return [r.session_name for r in self.app.deploy.list_records()] if self.app is not None else []
+        managed = [r.session_name for r in self.app.deploy.list_records()] if self.app is not None else []
+        return managed + self._own_allocations
 
     def _stop_machines(self) -> bool:
         """Every machine of this run, through the product's stop path. True once this run started a
@@ -749,6 +758,55 @@ def take_over_and_wait(
     session.log(f"took over {endpoint} as machine {mid} ({seen.accelerator}: {', '.join(models)})")
     return follow_until_running(session, app, mport, mid, seen.accelerator, max_alloc_attempts=None,
                                 boot_allowance_s=boot_allowance_s, poll_s=poll_s, running_within_s=running_within_s)
+
+
+def switch_and_wait(
+    session: PaidSession, mport: int, mid: str, *, name: str, models: list[str], idle_minutes: int,
+    within_s: float, poll_s: float = 5.0,
+) -> None:
+    """更换模型 of a running machine through the page's API: offered (MachineView.switch), checked on its measured
+    figure, switched; then followed until the same machine runs exactly `models` with the switch over (within
+    `within_s`). An abandoned or failed switch raises with what the row shows."""
+    h = page_headers(mport)
+
+    def machine() -> Any:
+        st, raw = http_req("127.0.0.1", mport, "GET", "/api/state", headers=h)
+        if st != 200:
+            raise AssertionError(session.mask(f"state: HTTP {st}: {error_text(raw)}"))
+        return next(x for x in StateView.model_validate_json(raw).machines if x.id == mid)
+
+    m = machine()
+    if not m.switch.allowed:
+        raise AssertionError(session.mask(f"machine {mid} is not offered 更换模型: {m.switch.reason}"))
+    order = {"name": name, "idle_minutes": idle_minutes, "models": models}
+    st, raw = http_req("127.0.0.1", mport, "POST", f"/api/machines/{mid}/switch/check", headers=h, body=order)
+    if st != 200:
+        raise AssertionError(session.mask(f"switch check: HTTP {st}: {error_text(raw)}"))
+    fit = FitView.model_validate_json(raw)
+    if not fit.ok:
+        raise AssertionError(session.mask(f"switch check refused: {[r.message for r in fit.reasons]}"))
+    st, raw = http_req("127.0.0.1", mport, "POST", f"/api/machines/{mid}/switch", headers=h, body=order)
+    if st != 200:
+        raise AssertionError(session.mask(f"switch: HTTP {st}: {error_text(raw)}"))
+    session.log(f"switching machine {mid}: {[i.entry_id for i in m.instances]} -> {models}")
+    t0, last = time.monotonic(), ""
+    while True:
+        m = machine()
+        step = m.switching.step.value if m.switching is not None else None
+        summary = f"{m.phase.value} switching={step} steps={[(s.key, s.state.value) for s in m.steps]}"
+        if summary != last:
+            session.log(f"+{time.monotonic() - t0:4.0f}s {summary}")
+            last = summary
+        if m.alert is not None and m.alert.kind.value == "switch_aborted":
+            raise AssertionError(session.mask(f"switch abandoned: {m.alert.message}"))
+        if m.phase in (MachinePhase.failed, MachinePhase.ended, MachinePhase.release_failed):
+            raise AssertionError(session.mask(_first_failure(m, [])))
+        if m.phase == MachinePhase.running and m.switching is None and [i.entry_id for i in m.instances] == models:
+            session.log(f"switched after {time.monotonic() - t0:.0f}s; idle release {m.idle.minutes if m.idle else None} min")
+            return
+        if time.monotonic() - t0 > within_s:
+            raise AssertionError(session.mask(f"not switched within {within_s:.0f}s; last: {summary}"))
+        time.sleep(poll_s)  # polling the page's state until the switch moves
 
 
 def wait_for_account_facts(session: PaidSession, mport: int, preset_id: str, *, wait_s: float = FACTS_WAIT_S) -> None:

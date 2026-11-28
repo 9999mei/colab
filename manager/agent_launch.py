@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agent.proc_exit import describe_exit
+from manager import procs
 from manager.vm import VmStatus
 
 AGENT_SHOW_S = 120.0
@@ -52,6 +53,18 @@ class CannotLook(Exception):
 
 
 _SEEN, _ABSENT, _BLIND, _STOPPED = "seen", "absent", "blind", "stopped"
+
+
+@dataclass(frozen=True)
+class RecordedLaunch:
+    """A launch recorded before a manager restart, known only by its pid: running while that pid is still a
+    `colab exec` of this session (procs.is_matching_process; a pid reused by anything else is not it)."""
+
+    pid: int
+    session_name: str
+
+    def poll(self) -> int | None:
+        return None if procs.is_matching_process(self.pid, ["exec", self.session_name]) else 0
 
 
 def launch_agent(
@@ -96,6 +109,32 @@ def launch_agent(
         error = f"{why}；启动输出最后一行：{_last_line(exec_log, offset)}"
         log_fn(f"第 {n} 次启动后 agent 未运行：{error}")
     return LaunchResult(error=f"远端 agent {LAUNCH_ATTEMPTS} 次启动均未运行，最后一次：{error}（完整输出：{exec_log}）")
+
+
+def await_recorded_launch(
+    *,
+    deployment_id: str,
+    launch: RecordedLaunch,
+    probe_fn: Callable[[], VmStatus],
+    log_fn: Callable[[str], None],
+    wait_fn: Callable[[float], bool],
+    clock_fn: Callable[[], float],
+) -> bool | None:
+    """After a manager restart, the launch recorded before it: looked for as a launch is (_await_agent, one
+    AGENT_SHOW_S window from now) and never launched again here. True once the agent's status file shows this
+    deployment; False when it did not show (a look found none and the launch ended or the window passed, or
+    nothing could be looked at); None when the machine was stopped meanwhile."""
+    log_fn(f"管理器重启前已启动过远端 agent（启动进程 {launch.pid}），先等待它写出状态文件（最多 {AGENT_SHOW_S:.0f} 秒）")
+    kind, why = _await_agent(
+        deployment_id, launch, probe_fn=probe_fn, wait_fn=wait_fn, clock_fn=clock_fn, give_up_at=clock_fn() + AGENT_SHOW_S
+    )
+    if kind == _STOPPED:
+        return None
+    if kind == _SEEN:
+        log_fn("重启前启动的远端 agent 已运行，不再启动")
+        return True
+    log_fn(f"重启前启动的远端 agent 未运行：{why}；结束那次启动后重新部署")
+    return False
 
 
 def _await_agent(

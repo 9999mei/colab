@@ -2,7 +2,8 @@
 
 Location (inside the ignored .pp/): `.pp/comfy-cpu/ComfyUI` is a checkout of the catalog runtime's
 pinned commit, `.pp/comfy-cpu/venv` its Python environment. `setup` builds both from the runtime in
-models.json, the one source of repo, commit, Python version, and packages:
+models.json, the one source of repo, commit, Python version, and packages (the steps it shares with the GPU
+environment of scripts/local_comfy.py are in scripts/gate/comfy_env.py):
 
     PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 scripts/gate/comfy_cpu.py setup
 
@@ -13,8 +14,6 @@ any Python it downloads, and temporary files stay under .pp/ as well.
 from __future__ import annotations
 
 import argparse
-import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -22,17 +21,20 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from scripts.gate import comfy_env  # noqa: E402
+from scripts.gate.comfy_env import SetupError  # noqa: E402
+
 COMFY_CPU_ROOT = PROJECT_ROOT / ".pp" / "comfy-cpu"
+PLACE = comfy_env.Place(COMFY_CPU_ROOT, "comfy_cpu")
 SETUP_COMMAND = 'PATH="$PWD/.pp/tmp/venv/bin:$PATH" python3 scripts/gate/comfy_cpu.py setup'
-_OUTPUT_TAIL_LINES = 40
 
 
 def comfy_dir() -> Path:
-    return COMFY_CPU_ROOT / "ComfyUI"
+    return PLACE.comfy_dir
 
 
 def python() -> Path:
-    return COMFY_CPU_ROOT / "venv" / "bin" / "python"
+    return PLACE.python
 
 
 def missing() -> str | None:
@@ -42,100 +44,27 @@ def missing() -> str | None:
     return f"本地 CPU ComfyUI 不存在（{COMFY_CPU_ROOT}）：先在项目根目录运行 {SETUP_COMMAND}"
 
 
-class SetupError(Exception):
-    pass
-
-
-def _env() -> dict[str, str]:
-    tmp = PROJECT_ROOT / ".pp" / "tmp" / "comfy-cpu-tmp"
-    tmp.mkdir(parents=True, exist_ok=True)
-    return {
-        **os.environ,
-        "TMPDIR": str(tmp),
-        "UV_CACHE_DIR": str(PROJECT_ROOT / ".pp" / "tmp" / "uv-cache"),
-        "UV_PYTHON_INSTALL_DIR": str(COMFY_CPU_ROOT / "python"),
-    }
-
-
-def _run(step: str, argv: list[str], *, cwd: Path | None = None) -> str:
-    print(f"[comfy_cpu] {step}: {' '.join(argv)}", flush=True)
-    proc = subprocess.run(argv, cwd=cwd, env=_env(), capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        output = (proc.stdout + proc.stderr).strip().splitlines()[-_OUTPUT_TAIL_LINES:]
-        raise SetupError(
-            f"步骤失败：{step}（退出码 {proc.returncode}）\n命令：{' '.join(argv)}\n输出：\n" + "\n".join(output)
-        )
-    return proc.stdout
-
-
-def _uv() -> str:
-    script = PROJECT_ROOT / "scripts" / "colab_env.sh"
-    found = _run("locate uv", ["bash", str(script), "uv"]).strip()
-    if not found:
-        raise SetupError(f"{script} uv 没有返回 uv 的路径")
-    return found
-
-
-def _runtime(name: str | None):
-    from manager.catalog import load_catalog
-
-    runtimes = load_catalog(PROJECT_ROOT / "models.json", PROJECT_ROOT).runtimes
-    if name is not None:
-        if name not in runtimes:
-            raise SetupError(f"models.json 中没有运行时 {name!r}（现有：{', '.join(runtimes)}）")
-        return runtimes[name]
-    if len(runtimes) != 1:
-        raise SetupError(f"models.json 有 {len(runtimes)} 个运行时（{', '.join(runtimes)}），请用 --runtime 指定")
-    return next(iter(runtimes.values()))
-
-
-def _checkout(repo: str, ref: str) -> None:
-    target = comfy_dir()
-    target.mkdir(parents=True, exist_ok=True)
-    if not (target / ".git").is_dir():
-        _run("git init", ["git", "-c", "init.defaultBranch=main", "init", "-q", str(target)])
-    head = subprocess.run(
-        ["git", "-C", str(target), "rev-parse", "HEAD"], capture_output=True, text=True, check=False
-    ).stdout.strip()
-    if head == ref:
-        print(f"[comfy_cpu] checkout: already at {ref}", flush=True)
-        return
-    _run("git fetch", ["git", "-C", str(target), "fetch", "-q", "--depth", "1", repo, ref])
-    _run("git checkout", ["git", "-C", str(target), "checkout", "-q", "--detach", "FETCH_HEAD"])
-
-
-def _venv(uv: str, version: str) -> None:
-    if python().is_file():
-        have = _run(
-            "venv python version",
-            [str(python()), "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
-        ).strip()
-        if have == version:
-            print(f"[comfy_cpu] venv: Python {have} present", flush=True)
-            return
-        raise SetupError(f"{python().parent.parent} 是 Python {have}，运行时要求 {version}：删除该目录后重试")
-    _run("create venv", [uv, "venv", "-q", "--python", version, str(python().parent.parent)])
-
-
 def setup(runtime_name: str | None) -> None:
-    runtime = _runtime(runtime_name)
-    print(f"[comfy_cpu] runtime {runtime.name}: {runtime.repo} @ {runtime.ref}, Python {runtime.python}", flush=True)
-    uv = _uv()
-    _checkout(runtime.repo, runtime.ref)
-    _venv(uv, runtime.python)
+    runtime = comfy_env.runtime(runtime_name)
+    comfy_env.say(PLACE, f"runtime {runtime.name}: {runtime.repo} @ {runtime.ref}, Python {runtime.python}")
+    uv = comfy_env.locate_uv(PLACE)
+    comfy_env.checkout(PLACE, runtime.repo, runtime.ref)
+    comfy_env.ensure_venv(PLACE, uv, runtime.python)
     py = str(python())
     # PyPI carries the CPU-capable wheels for this machine; the runtime's CUDA index is for the VM.
-    _run("install torch packages", [uv, "pip", "install", "-q", "--python", py, *runtime.torch_packages])
-    _run(
+    comfy_env.run(PLACE, "install torch packages", [uv, "pip", "install", "-q", "--python", py, *runtime.torch_packages])
+    comfy_env.run(
+        PLACE,
         "install ComfyUI requirements",
         [uv, "pip", "install", "-q", "--python", py, "-r", str(comfy_dir() / "requirements.txt")],
     )
     if runtime.extra_packages:
-        _run("install extra packages", [uv, "pip", "install", "-q", "--python", py, *runtime.extra_packages])
+        comfy_env.run(PLACE, "install extra packages", [uv, "pip", "install", "-q", "--python", py, *runtime.extra_packages])
     work = COMFY_CPU_ROOT / "check"
     for sub in ("user", "input", "output", "temp"):
         (work / sub).mkdir(parents=True, exist_ok=True)
-    _run(
+    comfy_env.run(
+        PLACE,
         "start ComfyUI --cpu once",
         [
             py,
@@ -154,7 +83,7 @@ def setup(runtime_name: str | None) -> None:
         ],
         cwd=comfy_dir(),
     )
-    print(f"[comfy_cpu] ready: {comfy_dir()} with {python()}", flush=True)
+    comfy_env.say(PLACE, f"ready: {comfy_dir()} with {python()}")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -1,0 +1,42 @@
+{
+  "job": {
+    "id": "6a1f0c2e-0000-4000-8000-000000000016",
+    "status": "completed",
+    "ahead": null,
+    "create_time": 1795419300.0,
+    "start_time": 1795419301.0,
+    "end_time": 1795419372.0,
+    "error": null,
+    "media": {
+      "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=t2i_00001_.png&subfolder=QwenImage&type=output",
+      "kind": "image"
+    },
+    "mode": "t2i",
+    "mode_label": "文生图",
+    "source_id": null
+  },
+  "params": {
+    "prompt": "清晨的山谷，薄雾，远处有一座木屋",
+    "images": [],
+    "ref_mode": "edit",
+    "mask": [],
+    "aspect_ratio": "16:9",
+    "upscale_4k": false,
+    "enhance": false,
+    "steps": 0,
+    "seed": -1
+  },
+  "reusable": {
+    "allowed": true,
+    "reason": null
+  },
+  "seed": 4242,
+  "width": 2720,
+  "height": 1536,
+  "steps": 25,
+  "submitter": "page",
+  "output": {
+    "spec": "QwenImage/t2i_00001_.png [output]",
+    "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=t2i_00001_.png&subfolder=QwenImage&type=output"
+  }
+}

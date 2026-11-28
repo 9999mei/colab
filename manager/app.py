@@ -35,7 +35,9 @@ from manager.contract import (
     DeployRequest,
     DeployResponse,
     ErrorCode,
+    FailureKind,
     FitView,
+    GENERATE_KINDS,
     InspectionView,
     GatewayKeyView,
     GatewayTestRequest,
@@ -47,6 +49,7 @@ from manager.contract import (
     LogView,
     MachineAlert,
     MachinePhase,
+    MachineSwitchRequest,
     MachineView,
     ModelKind,
     OAuthStartRequest,
@@ -78,7 +81,9 @@ from manager.contract import (
 from manager.deploy import DeployManager, MachineRecord, Taken
 from manager.deploy_models import MachineInstanceRecord, TakeoverFacts
 from manager.gateway import GatewayKeyStore, GatewayServer
-from manager.generate import GENERATE_KINDS, GenerateService
+from manager.generate import GenerateService
+from manager.local_comfy import LocalComfy
+from manager.local_runtime import LocalRuntime
 from manager.hf_resolve import Resolver
 from manager.monitor import Monitor
 from manager.oauth import OAuthManager
@@ -86,6 +91,7 @@ from manager.page_access import PageAccess, SettingNotSaved
 from manager.presets import PresetManager, PresetRecord, same_draft
 from manager.ssh_link import SshLink
 from manager.store import JsonStore
+from manager.switch import SwitchService
 from manager.takeover import TakeoverService
 
 
@@ -152,6 +158,7 @@ class ManagerApp:
         clock_fn: Callable[[], float] = time.time,
         async_stop: bool = True,
         resolver: Resolver | None = None,
+        local_runtime: LocalRuntime | None = None,
     ) -> None:
         self.config = config
         self.catalog_store = catalog_store
@@ -181,7 +188,11 @@ class ManagerApp:
             resolver=resolver or Resolver(),
             project_root=config.project_root,
         )
-        self.generate = GenerateService(deploy=deploy, project_root=config.project_root)
+        self.local_comfy = LocalComfy(
+            store=JsonStore(config.local_comfy_path), catalog_store=catalog_store, project_root=config.project_root,
+            runtime=local_runtime or LocalRuntime(config.project_root),
+        )
+        self.generate = GenerateService(deploy=deploy, project_root=config.project_root, local=self.local_comfy)
         self.page_access = PageAccess(store)
         # Wired here, in the app's own construction, so every way of building the app (from_config,
         # the real-test harness, the screenshot tool's live server) gets the same listeners.
@@ -197,6 +208,7 @@ class ManagerApp:
             is_being_released=deploy.is_being_released,
             log_fn=lambda msg: print(f"[takeover] {msg}", file=sys.stderr),
         )
+        self.switches = SwitchService(deploy=deploy, accounts=accounts, catalog_store=catalog_store, ssh=ssh, clock_fn=clock_fn)
 
     @classmethod
     def from_config(
@@ -267,13 +279,16 @@ class ManagerApp:
     def startup(self, *, start_gateway: bool = True, start_monitor: bool = True) -> None:
         """Run startup self-check, load catalog, import keyring once, adopt state, start services."""
         self.page_access.load()
+        self.local_comfy.load()
         self._self_check_fn()
         self.catalog_store.reload()
         self.accounts.import_keyring_once(export_fn=self._export_keyring_fn)
         self.takeovers.sweep()  # before any request: what an inspection interrupted by a crash left
         self.deploy.startup_adopt()
+        self.switches.resume()  # the switches startup_adopt left to it
         self.listeners.start()
         self.deploy.refresh_routes()
+        self.local_comfy.start()
         if start_gateway:
             self.gateway.start()
         if start_monitor:
@@ -283,6 +298,7 @@ class ManagerApp:
         self.monitor.stop()
         self.gateway.stop()
         self.listeners.stop()
+        self.local_comfy.stop()
 
     # ---------- Read views ----------
 
@@ -317,7 +333,7 @@ class ManagerApp:
             active_counts=active_counts,
             has_any_machines=self.deploy.has_non_terminal_for_account,
         )
-        machine_views = self.deploy.build_machine_views(self._instance_extras)
+        machine_views = self.deploy.build_machine_views(self._instance_extras, self.switches.action)
 
         # Index active machine IDs per (preset_id, machine_index).
         active_id_by_slot: dict[tuple[str, int], str] = {}
@@ -425,6 +441,7 @@ class ManagerApp:
             page_access=self.page_access.view(lan_ip),
             unmanaged=unmanaged_views,
             todo=todos,
+            local_comfy=self.local_comfy.view(),
         )
 
     def _build_todos(
@@ -486,6 +503,10 @@ class ManagerApp:
                         message=f"{label} 部署进程已失去响应，请释放避免空转计费",
                         anchor=anchor,
                     )
+                )
+            elif m.phase == MachinePhase.failed and m.failure is not None and m.failure.kind == FailureKind.switch:
+                todos.append(
+                    TodoView(kind=TodoKind.switch_failed, message=f"{label} 更换模型失败：{m.failure.message}", anchor=anchor)
                 )
             elif m.phase == MachinePhase.failed:
                 reason = m.failure.message if m.failure else "部署失败"
@@ -622,6 +643,14 @@ class ManagerApp:
 
     def update_idle(self, machine_id: str, req: IdleUpdateRequest) -> None:
         self.deploy.update_idle(machine_id, req.idle_minutes)
+
+    def check_switch(self, machine_id: str, req: MachineSwitchRequest) -> FitView:
+        """更换模型's fit on the machine's measured figure (manager/switch.py)."""
+        return self.switches.check(machine_id, req)
+
+    def switch_models(self, machine_id: str, req: MachineSwitchRequest) -> DeployResponse:
+        """Start replacing the machine's models on the same VM; the page has confirmed lost jobs first."""
+        return self.switches.switch(machine_id, req)
 
     def set_page_access(self, req: PageAccessRequest, keep: socket.socket | None = None) -> PageAccessView:
         """局域网访问管理页; `keep` is the switching request's own connection (closed after its answer)."""

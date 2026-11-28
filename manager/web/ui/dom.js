@@ -2,7 +2,8 @@
  * h(tag, props, ...kids): props "class", "text", "dataset" (null / false entries skipped, since dataset turns null
  * into the string "null"), live properties (value, checked, disabled, readOnly, controls, muted), anything else as an
  * attribute (true → empty attribute; null / false → omitted). Kids may be nested arrays; null / false are skipped,
- * strings become text nodes. Must load before ui/*.js.
+ * strings become text nodes. place / reuse keep the nodes of a list that did not change (a redraw then neither
+ * reloads their pictures nor starts their animations over). Must load before ui/*.js.
  */
 (() => {
   "use strict";
@@ -27,5 +28,22 @@
     return el;
   }
 
-  window.ColabDom = Object.freeze({ h });
+  /** Puts `nodes` into `parent` in this order, moving only the nodes not already in place (a moved node starts its CSS
+   *  animations over), and removes the children after them. */
+  function place(parent, nodes) {
+    nodes.forEach((n, i) => {
+      if (parent.children[i] !== n) parent.insertBefore(n, parent.children[i] || null);
+    });
+    while (parent.children.length > nodes.length) parent.lastElementChild.remove();
+  }
+
+  /** `prev` when it was built for the same `look` (a string), else a new node from build(), marked with its look. */
+  function reuse(prev, look, build) {
+    if (prev && prev._look === look) return prev;
+    const node = build();
+    node._look = look;
+    return node;
+  }
+
+  window.ColabDom = Object.freeze({ h, place, reuse });
 })();

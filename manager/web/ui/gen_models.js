@@ -1,109 +1,92 @@
-/* Colab GPU Manager — 生成 model panel (pure UI; classic script, namespace window.ColabUI.genModels).
- * UI standard: design/ui-v3-b-workbench.html (model panel) + mapping §4.5 #1–#2. Lists every image / video
- * instance (InstanceView), shows why one is not offered for 生成 (`generate.reason`), and offers 打开 ComfyUI for
- * the selected instance from `comfy_ui` (the backend gives the port; the caller gives the page's own protocol and hostname).
- * Label tables and formatters come from the caller: labels.instanceState (INSTANCE_STATE_META), labels.mediaDone
- * (formatMediaDone).
+/* Colab GPU Manager — 生成 top bar: connection pill and model menu (pure UI; classic script, namespace
+ * window.ColabUI.genModels). UI standard: design/ui-v5-b-composer.html (顶部连接胶囊, 模型下拉).
+ * The pill holds the 本机 | 云 GPU switch, the connection status (with its reason on hover, 重试 when the local
+ * ComfyUI is unreachable, and the power switch of the project's local runtime), and the model button; on the right, 打开 ComfyUI (disabled with its reason when it
+ * cannot be opened) and 本机设置. Every text and state comes from the caller.
  */
 (() => {
   "use strict";
 
   const { h } = window.ColabDom;
+  const { icon, iconButton, tag, spinner } = window.ColabUI.genIcons;
 
-  const EXT_ICON =
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>';
-
-  // logic 4.5: what the user must know before editing in the native interface.
-  const COMFY_NOTE =
-    "在 ComfyUI 里保存的工作流存在这台 VM 上，机器释放后一并删除；空闲计时只算排队和执行中的任务，只在界面里编辑不算在用；" +
-    "改内置工作流请另存为新名字：API 客户端从同一个工作流库读取内置工作流，覆盖后会读到改过的版本，直到重新部署（「生成」页不受影响）。";
-
-  const keyOf = (item) => `${item.machine_id}/${item.instance.entry_id}`;
-
-  /** 打开 ComfyUI for one instance: a link while the listener forwards, otherwise disabled with the backend reason. */
-  function comfyEntry(comfy, page) {
-    if (comfy.allowed && comfy.port != null) {
-      const a = h("a", { class: "btn btn-sm", href: `${page.protocol}//${page.hostname}:${comfy.port}/`, target: "_blank", rel: "noopener noreferrer" }, "打开 ComfyUI ");
-      a.insertAdjacentHTML("beforeend", EXT_ICON);
-      return a;
-    }
-    return h(
-      "span",
-      { class: "ext-entry" },
-      h("button", { type: "button", class: "btn btn-sm", disabled: true, title: comfy.reason || null, text: "打开 ComfyUI" }),
-      comfy.reason ? h("span", { class: "ext-reason", text: comfy.reason }) : null
-    );
-  }
-
-  function instanceRow(item, selected, radioName, labels) {
-    const inst = item.instance;
-    const meta = labels.instanceState[inst.state] || { text: String(inst.state), cls: "tag-muted" };
-    const stateText = inst.progress ? `${meta.text} ${inst.progress}` : meta.text;
-    const offered = inst.generate.allowed;
-    const queue = inst.running != null && inst.pending != null ? h("span", { class: "num", text: `执行 ${inst.running} · 排队 ${inst.pending}` }) : null;
-    const sub = [item.machine_label, inst.images_done != null ? labels.mediaDone(inst) : null].filter(Boolean).join(" · ");
-    return h(
-      "label",
-      { class: offered ? "model-pick" : "model-pick is-off" },
-      h(
-        "span",
-        { class: "model-pick-left" },
-        h("input", { type: "radio", name: radioName, value: keyOf(item), checked: selected }),
-        h(
-          "span",
-          null,
-          h("strong", { text: inst.name }),
-          " ",
-          h("code", { text: inst.served_name }),
-          sub ? h("span", { class: "status-sub", text: sub }) : null,
-          !offered && inst.generate.reason ? h("span", { class: "status-sub", text: inst.generate.reason }) : null
-        )
-      ),
-      h("span", { class: "inst-pick-side" }, h("span", { class: `tag ${meta.cls}` }, h("i", { class: "dot" }), stateText), queue)
-    );
-  }
-
-  let radioSeq = 0;
+  const CONNS = [
+    ["local", "monitor", "本机", "本机 ComfyUI · 这台电脑上运行的 ComfyUI"],
+    ["cloud", "cloud", "云 GPU", "云 GPU · 已部署的 Colab 实例"],
+  ];
 
   /**
-   * Renders the 模型 panel into `container`.
-   * data: {items: [{machine_id, machine_label, instance: InstanceView}], selectedKey: "machine/entry" | null,
-   *        page: {protocol, hostname} of the manager page itself, labels}
-   * cb:   {onSelect(key)}
+   * Draws the top bar into `container` (skipped when nothing changed, so focus and the popover anchor survive polls).
+   * data: {conn, status: {text, tone, live, tip, addr, mono (an address, not a name), queue, retry, power: {on (it runs: the
+   *        switch stops it), busy, tip} | null}, model: {name, served, tag: {text, tone}} | null, loading (model tag still
+   *        unknown), comfy: {href} | {reason}}
+   * cb: {onConn(conn), onModelMenu(anchorEl), onRetry(), onPower(), onSettings()}
+   * Returns the model button (the model menu's anchor) or null.
    */
-  function renderPanel(container, data, cb) {
-    const radioName = `gen-inst-${++radioSeq}`;
-    const selected = data.items.find((it) => keyOf(it) === data.selectedKey) || null;
-    const list = h("div", { class: "model-pick-list" }, data.items.map((it) => instanceRow(it, it === selected, radioName, data.labels)));
-    list.addEventListener("change", (ev) => {
-      if (ev.target.name === radioName) cb.onSelect(ev.target.value);
-    });
-    const panel = h(
-      "div",
-      { class: "panel" },
-      h("div", { class: "panel-head" }, h("h2", { text: "模型" }), selected ? comfyEntry(selected.instance.comfy_ui, data.page) : null),
-      h("div", { class: "panel-pad" }, selected ? h("p", { class: "note gen-comfy-note", text: COMFY_NOTE }) : null, list)
+  function renderTop(container, data, cb) {
+    const key = JSON.stringify(data);
+    if (container._key === key) return container.querySelector(".g-model-btn");
+    container._key = key;
+
+    const seg = h("div", { class: "g-seg", role: "tablist", "aria-label": "连接方式" }, CONNS.map(([k, ic, label, tip]) => {
+      const b = h("button", { type: "button", class: data.conn === k ? "g-seg-btn is-active" : "g-seg-btn", role: "tab", "aria-selected": String(data.conn === k), "data-tip": tip, "data-tip-pos": "bottom" }, icon(ic), label);
+      b.addEventListener("click", () => cb.onConn(k));
+      return b;
+    }));
+    const st = data.status;
+    const statusTag = tag(st.text, st.tone, { live: st.live, attrs: st.tip ? { tabindex: "0", "data-tip": st.tip, "data-tip-pos": "bottom" } : {} });
+    const retry = st.retry ? iconButton({ icon: "rotate", tip: "重试连接 · 立即测试本机 ComfyUI 的地址", size: "sm", pos: "bottom", onClick: () => cb.onRetry() }) : null;
+    const pw = st.power;
+    const power = pw
+      ? iconButton({ icon: pw.busy ? spinner() : icon("power"), tip: pw.tip, size: "sm", pos: "bottom", cls: pw.on ? "g-power is-on" : "g-power", disabled: pw.busy, attrs: { "data-power": pw.on ? "on" : "off" }, onClick: () => cb.onPower() })
+      : null;
+    const status = h("span", { class: "g-conn-status" }, statusTag, power, st.addr ? h(st.mono ? "code" : "span", { class: "g-addr", text: st.addr }) : null, st.queue ? h("span", { class: "g-queue g-num", text: st.queue }) : null, retry);
+
+    let modelBtn = null;
+    if (data.model) {
+      const m = data.model;
+      // the tooltip names the model in full: the pill may cut its name short
+      const mtag = data.loading ? h("span", { class: "g-skel g-skel-tag", "aria-label": "正在读取" }) : tag(m.tag.text, m.tag.tone, { sm: true });
+      modelBtn = h("button", { type: "button", class: "g-model-btn", "aria-haspopup": "listbox", "aria-expanded": "false", "aria-label": `模型：${m.name}`, "data-tip": `切换模型 · ${m.name}（${m.served}）`, "data-tip-pos": "bottom" },
+        h("span", { class: "g-model-name", text: m.name }), mtag, icon("chevron"));
+      modelBtn.addEventListener("click", () => cb.onModelMenu(modelBtn));
+    }
+    const pill = h("div", { class: "g-conn-pill" }, seg, status, modelBtn ? h("span", { class: "g-vsep", "aria-hidden": "true" }) : null, modelBtn);
+
+    const comfy = data.comfy.href
+      ? iconButton({ icon: "ext", tip: `打开 ComfyUI · ${data.comfy.href}`, pos: "bottom", href: data.comfy.href, attrs: { "data-comfy": "" } })
+      : iconButton({ icon: "ext", tip: `打开 ComfyUI · ${data.comfy.reason}`, pos: "bottom", disabled: true, attrs: { "data-comfy": "" } });
+    const settings = iconButton({ icon: "settings", tip: "本机 ComfyUI 设置", pos: "bottom", onClick: () => cb.onSettings() });
+
+    container.replaceChildren(
+      h("div", { class: "g-top-l" }, h("h1", { text: "生成" })),
+      h("div", { class: "g-top-c" }, pill),
+      h("div", { class: "g-top-r" }, comfy, settings)
     );
-    container.replaceChildren(panel);
+    return modelBtn;
   }
 
-  /** The page state with no image / video instance at all. cb: {onDeploy(), onPresets()} */
-  function renderEmpty(container, cb) {
-    const deploy = h("button", { type: "button", class: "btn btn-primary btn-sm", text: "部署设备" });
-    const presets = h("button", { type: "button", class: "btn btn-sm", text: "去预设" });
-    deploy.addEventListener("click", () => cb.onDeploy());
-    presets.addEventListener("click", () => cb.onPresets());
-    container.replaceChildren(
-      h(
-        "div",
-        { class: "panel empty-box" },
-        h("p", null, h("strong", { text: "没有可用的图像 / 视频模型。" })),
-        h("p", { text: "部署一台带图像或视频模型的机器，就绪后在这里直接生成。" }),
-        h("div", { class: "actions actions-center" }, deploy, presets)
-      )
+  /**
+   * The model menu (popover content).
+   * data: {head, headNote, rows: [{key, name, served, sub, tag: {text, tone, live}, queue, why, selected, offered}], note}
+   * cb: {onPick(key)}
+   */
+  function modelMenu(data, cb) {
+    const rows = data.rows.map((r) => {
+      const b = h("button", { type: "button", class: ["g-mrow", r.selected ? "is-sel" : "", r.offered ? "" : "is-off"].filter(Boolean).join(" "), role: "option", "aria-selected": String(r.selected), dataset: { model: r.key } },
+        h("span", null, h("b", { text: r.name }), h("code", { text: r.served }), r.sub ? h("span", { class: "g-mrow-sub", text: r.sub }) : null, r.why ? h("span", { class: "g-mrow-why", text: r.why }) : null),
+        h("span", { class: "g-mrow-side" }, tag(r.tag.text, r.tag.tone, { sm: true, live: r.tag.live }), r.queue ? h("span", { class: "g-num", text: r.queue }) : null, r.selected ? icon("check") : null)
+      );
+      b.addEventListener("click", () => cb.onPick(r.key));
+      return b;
+    });
+    return h("div", null,
+      h("div", { class: "g-pop-head" }, h("b", { text: data.head }), data.headNote ? h("span", { class: "g-muted", text: data.headNote }) : null),
+      rows.length ? h("div", { class: "g-mlist", role: "listbox", "aria-label": "模型" }, rows) : h("p", { class: "g-pop-text", text: data.empty }),
+      data.note ? h("p", { class: "g-pop-note", text: data.note }) : null
     );
   }
 
   const UI = (window.ColabUI = window.ColabUI || {});
-  UI.genModels = Object.freeze({ renderPanel, renderEmpty, keyOf });
+  UI.genModels = Object.freeze({ renderTop, modelMenu });
 })();

@@ -1,0 +1,47 @@
+{
+  "job": {
+    "id": "6a1f0c2e-0000-4000-8000-000000000015",
+    "status": "completed",
+    "ahead": null,
+    "create_time": 1795419700.0,
+    "start_time": 1795419701.0,
+    "end_time": 1795419789.0,
+    "error": null,
+    "media": {
+      "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=edit_00001_.png&subfolder=QwenImage&type=output",
+      "kind": "image"
+    },
+    "mode": "edit",
+    "mode_label": "编辑",
+    "source_id": "6a1f0c2e-0000-4000-8000-000000000016"
+  },
+  "params": {
+    "prompt": "把天空改成晚霞",
+    "images": [
+      {
+        "spec": "QwenImage/t2i_00001_.png [output]",
+        "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=t2i_00001_.png&subfolder=QwenImage&type=output"
+      }
+    ],
+    "ref_mode": "edit",
+    "mask": [],
+    "aspect_ratio": "16:9",
+    "upscale_4k": false,
+    "enhance": false,
+    "steps": 0,
+    "seed": -1
+  },
+  "reusable": {
+    "allowed": true,
+    "reason": null
+  },
+  "seed": 31337,
+  "width": 2720,
+  "height": 1536,
+  "steps": 25,
+  "submitter": "page",
+  "output": {
+    "spec": "QwenImage/edit_00001_.png [output]",
+    "url": "/api/generate/local/qwen-image-2.1-uc/media?filename=edit_00001_.png&subfolder=QwenImage&type=output"
+  }
+}

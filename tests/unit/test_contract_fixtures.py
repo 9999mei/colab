@@ -15,6 +15,7 @@ from agent import protocol
 from agent.status import StatusStore
 from manager import vm
 from manager.contract import (
+    ActionView,
     CatalogCheckView,
     CatalogModelDetailView,
     CatalogOptionsView,
@@ -23,10 +24,15 @@ from manager.contract import (
     ErrorResponse,
     FitView,
     InspectionView,
+    GenerateCancelView,
+    GenerateDeleteView,
+    GenerateJobDetailView,
     GenerateJobsView,
+    GeneratePreviewView,
     GenerateSubmitView,
     IdleView,
     InstanceState,
+    LocalComfyTestView,
     MachineAlert,
     MachinePhase,
     PresetStatus,
@@ -45,6 +51,8 @@ STATES_DIR = PROJECT_ROOT / "tests" / "fixtures" / "states"
 FIXTURE_MODELS = {
     "options": CatalogOptionsView, "model_": CatalogModelDetailView, "check_": CatalogCheckView,
     "error_": ErrorResponse, "schema_": WorkflowSchemaView, "jobs_": GenerateJobsView, "submit": GenerateSubmitView,
+    "job_": GenerateJobDetailView, "preview_": GeneratePreviewView, "cancel": GenerateCancelView, "local_test": LocalComfyTestView,
+    "delete": GenerateDeleteView, "clear": GenerateDeleteView,
 }
 
 
@@ -59,24 +67,30 @@ class TestContractFixtures(unittest.TestCase):
                 with self.subTest(fixture=f"{folder}/{path.name}"):
                     model.model_validate_json(path.read_text(encoding="utf-8"))
                     checked += 1
-        self.assertGreaterEqual(checked, 18)
+        self.assertGreaterEqual(checked, 40)
 
-    def test_takeover_fixtures_validate_against_the_contract_with_the_managers_status(self) -> None:
-        models = {"inspect_": InspectionView, "fit_": FitView, "taken": DeployResponse}
+    def test_takeover_and_switch_fixtures_validate_against_the_contract_with_the_managers_status(self) -> None:
+        folders = {
+            "takeover": {"inspect_": InspectionView, "fit_": FitView, "taken": DeployResponse},
+            "switch": {"switch_fit_": FitView},
+        }
         stems = []
-        for path in sorted((PROJECT_ROOT / "tests" / "fixtures" / "takeover").glob("*.json")):
-            doc = json.loads(path.read_text(encoding="utf-8"))
-            stems.append(path.stem)
-            with self.subTest(fixture=path.name):
-                if path.stem.startswith("error_"):
-                    error = ErrorResponse.model_validate(doc["body"]).error
-                    self.assertEqual(doc["status"], ERROR_STATUS[error.code])
-                    continue
-                model = next(m for prefix, m in models.items() if path.stem.startswith(prefix))
-                model.model_validate(doc["body"])
-                self.assertEqual(doc["status"], 200)
+        for folder, models in folders.items():
+            for path in sorted((PROJECT_ROOT / "tests" / "fixtures" / folder).glob("*.json")):
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                stems.append(path.stem)
+                with self.subTest(fixture=f"{folder}/{path.name}"):
+                    if path.stem.startswith("error_"):
+                        error = ErrorResponse.model_validate(doc["body"]).error
+                        self.assertEqual(doc["status"], ERROR_STATUS[error.code])
+                        continue
+                    model = next(m for prefix, m in models.items() if path.stem.startswith(prefix))
+                    model.model_validate(doc["body"])
+                    self.assertEqual(doc["status"], 200)
         self.assertIn("inspect_ok", stems)
         self.assertIn("error_inspection_required", stems)
+        self.assertIn("switch_fit_ok", stems)
+        self.assertIn("error_switch_refused", stems)
 
     def test_fixture_server_catalog_and_generate_endpoints(self) -> None:
         states = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in STATES_DIR.glob("*.json")}
@@ -148,6 +162,95 @@ class TestContractFixtures(unittest.TestCase):
                 self.assertEqual(done["status"], "completed")
                 self.assertTrue(done["media"]["url"].startswith(base + "/media?"))
                 self.assertEqual(call("GET", "/api/generate/p-vid-m1/minimax-h3/jobs")[1]["jobs"][0]["id"], "job-4")  # per instance
+        finally:
+            srv.stop()
+
+    def test_fixture_server_local_connection_and_the_new_generate_endpoints(self) -> None:
+        states = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in STATES_DIR.glob("*.json")}
+        srv = _FixtureServer(PROJECT_ROOT / "manager" / "web", states)
+        port = srv.start()
+        local = "/api/generate/local/qwen-image-2.1-uc"
+
+        def call(method: str, path: str, body: Any = None) -> tuple[int, Any]:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request(method, path, body=json.dumps(body).encode() if body is not None else None, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                data = resp.read()
+                return resp.status, json.loads(data) if data and "json" in (resp.getheader("Content-Type") or "") else data
+            finally:
+                conn.close()
+
+        def requires(schema: dict[str, Any]) -> dict[str, list[Any]]:
+            return {p["name"]: [r["reason"] for r in p["requires"]] for p in schema["params"] if p["requires"]}
+
+        try:
+            srv.current_name = "local_ready"
+            self.assertEqual(call("GET", "/api/local-comfy"), (200, states["local_ready"]["local_comfy"]))
+            self.assertEqual(call("PUT", "/api/local-comfy", {"enabled": True, "url": "http://127.0.0.1:8188", "weights": {}}), (200, states["local_ready"]["local_comfy"]))
+            for bad in ("http://8.8.8.8:8188", "https://nope", "http://172.32.0.1:8188"):
+                st, err = call("PUT", "/api/local-comfy", {"enabled": True, "url": bad, "weights": {}})
+                self.assertEqual((st, err["error"]["code"]), (400, "invalid_request"), bad)
+            self.assertEqual(call("POST", "/api/local-comfy/test", {"url": "http://192.168.1.2:8188"})[1]["gpu"], "NVIDIA GeForce RTX 3090")
+            self.assertEqual(call("POST", "/api/local-comfy/test", {"url": "http://example.com"})[0], 400)
+
+            # the user's PC: the model is offered, its enhancer and 4K are not, and the schema says why
+            st, schema = call("GET", local + "/schema")
+            self.assertEqual(st, 200)
+            self.assertEqual(sorted(k for k, v in requires(schema).items() if any(v)), ["enhance", "upscale_4k"])
+            self.assertEqual(call("POST", local + "/jobs", {"client_id": "t2", "params": {"upscale_4k": True, "images": []}})[0], 400)
+            self.assertEqual(call("POST", local + "/jobs", {"client_id": "t2", "params": {"enhance": True, "images": ["a.png"]}})[0], 400)
+            self.assertEqual(call("POST", local + "/jobs", {"client_id": "t2", "params": {"upscale_4k": False, "images": []}})[1]["prompt_id"], "6a1f0c2e-fixture")
+            self.assertEqual(call("GET", local + "/jobs")[1]["jobs"][0]["status"], "pending")  # the list follows the scripted run, as on an instance
+            srv.api.reset()
+            jobs = call("GET", local + "/jobs")[1]["jobs"]
+            self.assertEqual([(j["status"], j["mode"]) for j in jobs[:4]], [("in_progress", None), ("pending", None), ("completed", "inpaint"), ("failed", "edit")])
+
+            # previews, by what the params hold
+            def preview(params: dict[str, Any], sizes: dict[str, Any] | None = None) -> tuple[int, Any]:
+                return call("POST", local + "/preview", {"params": params, "media_sizes": sizes or {}})
+
+            self.assertEqual(preview({"images": []})[1]["mode"], "t2i")
+            self.assertEqual(preview({"images": ["a.png"]})[1]["width"], None)
+            self.assertEqual(preview({"images": ["a.png"]}, {"images": [[1664, 1248]]})[1]["mode"], "edit")
+            self.assertEqual(preview({"images": ["a.png"], "mask": ["m.png"]}, {"images": [[1664, 1248]]})[1]["mode"], "inpaint")
+            self.assertEqual(preview({"images": ["a.png"], "ref_mode": "reference", "mask": ["m.png"]})[1]["ignored"], ["mask"])
+            self.assertEqual(preview({"images": ["a.png"], "mask": ["m.png", "n.png"]})[0], 400)
+
+            # records
+            running, finished = "6a1f0c2e-0000-4000-8000-000000000010", "6a1f0c2e-0000-4000-8000-000000000012"
+            st, detail = call("GET", f"{local}/jobs/{finished}")
+            self.assertEqual((st, detail["job"]["mode"], detail["reusable"]["allowed"], detail["params"]["mask"][0]["spec"]), (200, "inpaint", True, "mask-6a1f0c2e.png"))
+            self.assertEqual(call("GET", f"{local}/jobs/6a1f0c2e-0000-4000-8000-0000000000ff")[0], 404)
+            self.assertEqual(call("GET", f"{local}/jobs/bad%20id")[0], 400)
+            self.assertEqual(call("POST", f"{local}/jobs/{running}/cancel", {})[1], {"cancelled": True})
+            self.assertEqual(call("POST", f"{local}/jobs/{finished}/cancel", {})[1], {"cancelled": False})
+            # deleted with the files the records saved on the local ComfyUI; the records only on a cloud fixture instance
+            self.assertEqual(call("POST", f"{local}/jobs/delete", {"ids": [finished]}), (200, {"deleted": 2, "files_deleted": 2, "records_only": False, "reason": None}))
+            self.assertEqual(call("POST", f"{local}/jobs/delete", {"ids": []})[0], 400)
+            self.assertEqual(call("POST", f"{local}/jobs/clear", {})[1]["deleted"], 6)  # the other finished ones, smoke test included
+            st, view = call("POST", "/api/generate/p-img-m1/qwen-image-2.1-uc/jobs/clear", {})
+            self.assertEqual((st, view["records_only"], view["deleted"]), (200, True, None))
+
+            # every other state of the connection
+            srv.current_name = "local_full"
+            self.assertEqual(any(any(v) for v in requires(call("GET", local + "/schema")[1]).values()), False)  # nothing is missing
+            srv.current_name = "local_missing"
+            st, err = call("GET", local + "/schema")
+            self.assertEqual((st, err["error"]["code"]), (409, "not_offered"))
+            self.assertIn("VAE需要", err["error"]["message"])
+            self.assertEqual(call("GET", local + "/jobs")[0], 200)  # its history can still be read
+            srv.current_name = "local_unreachable"
+            self.assertEqual(call("POST", "/api/local-comfy/test", {"url": "http://127.0.0.1:8188"})[1]["ok"], False)
+            st, err = call("GET", local + "/jobs")
+            self.assertEqual((st, err["error"]["code"]), (409, "not_offered"))
+            self.assertIn("无法连接", err["error"]["message"])
+            srv.current_name = "local_connecting"
+            self.assertEqual(call("GET", local + "/schema")[0], 409)
+            srv.current_name = "local_disabled"
+            self.assertEqual(call("GET", local + "/schema")[1]["error"]["message"], "本机 ComfyUI 未启用")
+            srv.current_name = "local_ready"
+            self.assertEqual(call("GET", "/api/generate/local/nope/schema")[0], 404)
         finally:
             srv.stop()
 
@@ -352,6 +455,7 @@ class TestContractFixtures(unittest.TestCase):
             session_name="cm-adhoc-m1-abcd1234",
             phase=MachinePhase.ended,
             ended_at=1_700_000_123.0,
+            switch=ActionView(allowed=False, reason="机器已结束"),
         )
         self.assertIsNone(mv.preset_id)
         self.assertEqual(mv.ended_at, 1_700_000_123.0)

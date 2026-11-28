@@ -15,7 +15,10 @@
       "tooltip": "参考图编辑时可以用 <image1> … <image10> 指代第几张图",
       "advanced": false,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "images",
@@ -26,13 +29,64 @@
       "max": null,
       "step": null,
       "multiline": false,
-      "tooltip": "不放图 = 文生图；放图 = 参考图编辑，第 1 张是要编辑的图，最多 10 张",
+      "tooltip": "不放图 = 文生图；放图后按「参考方式」使用，第 1 张是要编辑的图，最多 10 张",
       "advanced": false,
       "options": null,
       "media": {
         "kind": "image",
-        "max": 10
-      }
+        "max": 10,
+        "base": null
+      },
+      "requires": [],
+      "seed": false,
+      "steps": false
+    },
+    {
+      "name": "ref_mode",
+      "label": "参考方式",
+      "type": "enum",
+      "default": "edit",
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "编辑：画面与尺寸跟随第 1 张图，可配遮罩只改局部；参考生成：所有图只作人物 / 风格 / 物体参考，按「画幅」生成新画面",
+      "advanced": false,
+      "options": [
+        {
+          "value": "edit",
+          "label": "编辑第 1 张图"
+        },
+        {
+          "value": "reference",
+          "label": "参考生成新图"
+        }
+      ],
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
+    },
+    {
+      "name": "mask",
+      "label": "遮罩",
+      "type": "media",
+      "default": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "multiline": false,
+      "tooltip": "在第 1 张参考图上涂抹要重绘的区域（白 = 重绘），其余保持原样；只用于「编辑第 1 张图」",
+      "advanced": false,
+      "options": null,
+      "media": {
+        "kind": "mask",
+        "max": 1,
+        "base": "images"
+      },
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "aspect_ratio",
@@ -43,7 +97,7 @@
       "max": null,
       "step": null,
       "multiline": false,
-      "tooltip": "文生图的画幅（原生 2K）；参考图编辑时画面跟随第 1 张图",
+      "tooltip": "文生图与「参考生成新图」的画幅（原生 2K）；编辑时画面跟随第 1 张图",
       "advanced": false,
       "options": [
         {
@@ -75,7 +129,10 @@
           "label": "2:3"
         }
       ],
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "upscale_4k",
@@ -89,13 +146,26 @@
       "tooltip": "生成后用 SeedVR2 放大 2 倍到约 4K",
       "advanced": false,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [
+        {
+          "roles": [
+            "upscale_unet",
+            "upscale_vae"
+          ],
+          "media_param": null,
+          "media_present": null,
+          "reason": null
+        }
+      ],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "enhance",
       "label": "提示词增强",
       "type": "bool",
-      "default": true,
+      "default": false,
       "min": null,
       "max": null,
       "step": null,
@@ -103,7 +173,27 @@
       "tooltip": "先由 Qwen 3.5 提示词增强模型改写提示词（带思考），画面更完整但更慢",
       "advanced": false,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [
+        {
+          "roles": [
+            "pe_t2i"
+          ],
+          "media_param": "images",
+          "media_present": false,
+          "reason": null
+        },
+        {
+          "roles": [
+            "pe_i2i"
+          ],
+          "media_param": "images",
+          "media_present": true,
+          "reason": null
+        }
+      ],
+      "seed": false,
+      "steps": false
     },
     {
       "name": "steps",
@@ -117,7 +207,10 @@
       "tooltip": "0 = 自动（25 步，与官方模板一致）",
       "advanced": true,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": false,
+      "steps": true
     },
     {
       "name": "seed",
@@ -131,7 +224,10 @@
       "tooltip": "-1 = 每次随机",
       "advanced": true,
       "options": null,
-      "media": null
+      "media": null,
+      "requires": [],
+      "seed": true,
+      "steps": false
     }
   ],
   "stages": [
@@ -157,9 +253,14 @@
     "unet": 3,
     "cache": 3,
     "empty": 3,
+    "latent_base": 3,
+    "inp_enc": 3,
+    "inp_latent": 3,
     "latent": 3,
     "sample": 3,
     "decode": 4,
+    "inp_comp": 4,
+    "decoded": 4,
     "up_vae": 5,
     "up_unet": 5,
     "up_resize": 5,

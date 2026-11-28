@@ -45,7 +45,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--image", dest="images", action="append", help="repeatable; reference edit, image 1 is edited")
     p.add_argument("--aspect", dest="aspect_ratio")
     p.add_argument("--upscale-4k", dest="upscale_4k", action="store_true", help="SeedVR2 2x after generation")
-    p.add_argument("--no-enhance", dest="enhance", action="store_false", help="send the prompt as typed")
+    p.add_argument("--enhance", dest="enhance", action="store_true", help="rewrite the prompt with the prompt enhancer first (the workflow's default is off)")
     p.add_argument("--steps", type=int)
     p.add_argument("--seed", type=int)
     p.add_argument("--out", help=f"output folder (default: {QwenImageClient.default_out_dir})")

@@ -7,12 +7,17 @@ inside a real PaidSession: the machine is listed as unmanaged and offered; inspe
 connection by its own script; checked and taken over on the measured figure; bootstrapped by the manager's own
 worker (the machine's session record, its connection, the leftover step, the upload, the launch) until its
 agent's status shows; its instance forwarded and identity-checked; then it answers on the LAN through the gateway
-(the language-model run's model steps, llm_steps); then the session stops it through the manager and proves the
-account empty.
+(the language-model run's model steps, llm_steps); then its models are switched through the page's API (更换模型,
+paid.switch_and_wait: the old agent asked to stop and reporting it, the old forward cancelled and its launch
+ended, the agent directory cleared, the new set uploaded and launched on the same connection with the chosen idle
+release in its plan (release_policy after_ready: the agent puts it in force once ready, the manager writes none),
+forwarded and identity-checked) and the new model answers through the gateway in place of the old one; then the
+session stops it through the manager and proves the account empty.
 
 Only the outermost external effects are stand-ins, all of them ones the project already has:
   - the instance: the language-model stand-in (tests/real/llm_answers.py) on the socket the manager's forward
-    opens; it answers /v1/models as vLLM does, so the manager's identity check runs as on a machine. (The CPU
+    opens; it answers /v1/models as vLLM does, so the manager's identity check runs as on a machine (after the
+    switch, as the switched-to model: _SwitchedInstance). (The CPU
     ComfyUI cannot stand in here: the identity check of a ComfyUI instance requires the VM's own user directory
     in its command line, which a local ComfyUI cannot carry.)
   - the VM over SSH: FakeRunner answered by _WebMachineVm below (the inspection script's output on logic §3's
@@ -31,6 +36,7 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -42,10 +48,11 @@ from unittest import mock
 
 from agent import protocol
 from manager import colab_lib, netinfo
+from manager.catalog import load_catalog
 from manager.colab_lib import ServerAssignment
 from tests.fixtures.fakes import CommandResult, FakeColabAccount, FakeRunner, UnixHttpTestServer, start_unix_http_server
 from tests.fixtures.web_machine import probe_inspection_output
-from tests.real import isolated_real_dir, llm_answers, make_isolated_config, paid, register_account
+from tests.real import PROJECT_ROOT, isolated_real_dir, llm_answers, make_isolated_config, paid, register_account
 from tests.real import test_real_llm_gpu as llm_checks
 from tests.real.paid import PaidSession, start_manager, stop_manager
 from tests.real.test_real_paid_steps_cpu import ZERO, _ScriptedVm
@@ -55,6 +62,24 @@ ACCOUNT = "takeover-steps@example.test"
 # fail the run in seconds, not after the plan's deadline the paid run waits for.
 RUNNING_WITHIN_S = 30.0
 WEB = ServerAssignment("m-zero-web", "A100", "GPU", "STANDARD", "t", "u")
+# 更换模型 to the 512K variant (55 GB of the measured 80): the old agent stops within one heartbeat here, the new
+# set runs after the monitor's next probes; a switch that never finishes must fail in seconds.
+SWITCH_TO, SWITCHED_SERVED = "qwen3.8-27b-uc-512k", "qwen3.8-27b-512k"
+SWITCHED_WITHIN_S = 60.0
+SWITCHED_MAX_LEN = load_catalog(PROJECT_ROOT / "models.json", PROJECT_ROOT).models[SWITCH_TO].engine_args["max_model_len"]
+
+
+class _SwitchedInstance(llm_answers.Instance):
+    """The stand-in as the switched-to model: /v1/models names it (the manager's identity check of the new
+    forward and the gateway's model list); every other answer as the stand-in's."""
+
+    def do_GET(self) -> None:
+        if self.path == "/v1/models":
+            doc = {"object": "list", "data": [{"id": SWITCHED_SERVED, "object": "model", "owned_by": "vllm",
+                                               "max_model_len": SWITCHED_MAX_LEN}]}
+            self._send("models", "application/json", json.dumps(doc).encode())
+        else:
+            super().do_GET()
 
 
 @dataclass
@@ -67,6 +92,7 @@ class _WebMachineVm(_ScriptedVm):
     plan: dict[str, Any] | None = None
     launched: bool = False
     instances: list[UnixHttpTestServer] = field(default_factory=list)
+    forwards: dict[str, UnixHttpTestServer] = field(default_factory=dict)  # by socket, while forwarded
 
     def answer(self, call: Any) -> CommandResult:
         argv, cmd = call.argv, call.argv[-1]
@@ -79,15 +105,35 @@ class _WebMachineVm(_ScriptedVm):
         if "-O" in argv and "forward" in argv:
             sock = argv[argv.index("-L") + 1].split(":127.0.0.1:", 1)[0]
             llm_answers.Instance.seen = []
-            self.instances.append(start_unix_http_server(Path(sock), llm_answers.Instance))
+            assert self.plan is not None
+            served = self.plan["instances"][0]["served_name"]
+            server = start_unix_http_server(Path(sock), _SwitchedInstance if served == SWITCHED_SERVED else llm_answers.Instance)
+            self.instances.append(server)
+            self.forwards[sock] = server
             self.verbs.append("forward")
             return CommandResult()
+        if "-O" in argv and "cancel" in argv:  # the old forward, at a switch
+            sock = argv[argv.index("-L") + 1].split(":127.0.0.1:", 1)[0]
+            self.forwards.pop(sock).close()
+            self.verbs.append("cancel")
+            return CommandResult()
+        if f"{protocol.AGENT_DIR}/{protocol.STOP_REQUEST_FILENAME}" in cmd:  # the switch's stop request
+            self.verbs.append("stop-request")
+            asked = shlex.split(cmd)[-1]
+            assert self.plan is not None and asked == self.plan["deployment_id"], (asked, self.plan)
+            self.status = {**self.status, "phase": "stopped",
+                           "instances": [{**i, "state": "stopped"} for i in self.status["instances"]]}
+            return CommandResult(stdout='{"written": true}\n')
         if "/proc/meminfo" in cmd:  # the inspection script (manager/vm_inspect.py)
             self.verbs.append("inspect")
             return CommandResult(stdout=probe_inspection_output())
         if f"{protocol.AGENT_DIR}/{protocol.PLAN_FILENAME}" in cmd and "/proc/locks" in cmd:  # the leftover step
             self.verbs.append("clear")
-            return CommandResult(stdout='{"result": "absent"}\n')
+            if self.plan is None:
+                return CommandResult(stdout='{"result": "absent"}\n')
+            assert self.status.get("phase") == "stopped", "the leftover step under a running agent"
+            self.launched = False  # the directory is emptied: no status file until the next launch
+            return CommandResult(stdout='{"result": "cleared", "removed": ["plan.json", "status.json", "stop-request"]}\n')
         if isinstance(call.input_data, bytes):  # the bundle
             self.verbs.append("upload")
             with tarfile.open(fileobj=io.BytesIO(call.input_data)) as tar:
@@ -100,7 +146,8 @@ class _WebMachineVm(_ScriptedVm):
         return super().answer(call)
 
     def launch(self) -> None:
-        """The agent runs: its status names the uploaded plan's deployment, each instance ready."""
+        """The agent runs: its status names the uploaded plan's deployment, each instance ready, the plan's idle
+        release in force (an after_ready plan's agent puts it in force once its instances are ready)."""
         assert self.plan is not None, "a launch before the upload"
         self.status = {
             "deployment_id": self.plan["deployment_id"],
@@ -173,11 +220,36 @@ class TestRealTakeoverStepsCpu(unittest.TestCase):
                     lan_ip = netinfo.detect_lan_ip() or "127.0.0.1"
                     llm_checks.llm_steps(session, srv.bound_port, app.gateway.bound_port, app.key_store.current_key(), lan_ip)
                     self.assertIn("/v1/chat/completions chat", llm_answers.Instance.seen)
+
+                    # 更换模型: the same machine, its spend and connection kept, runs the new model instead.
+                    before = app.deploy.get_record(mid)
+                    vm.verbs.clear()
+                    paid.switch_and_wait(session, srv.bound_port, mid, name="网页 A100 · 512K", models=[SWITCH_TO],
+                                         idle_minutes=15, within_s=SWITCHED_WITHIN_S, poll_s=0.5)
+                    after = app.deploy.get_record(mid)
+                    self.assertEqual((after.endpoint, after.session_name, after.start_balance, after.takeover),
+                                     (before.endpoint, before.session_name, before.start_balance, before.takeover))
+                    self.assertNotEqual(after.deployment_id, before.deployment_id)
+                    self.assertEqual((after.preset_name, after.idle_minutes, after.switch), ("网页 A100 · 512K", 15, None))
+                    self.assertEqual(vm.verbs[:2], ["stop-request", "cancel"])
+                    self.assertNotIn("open", vm.verbs)  # the machine's one SSH session, kept
+                    self.assertEqual([v for v in vm.verbs if v in ("clear", "upload", "forward")],
+                                     ["clear", "upload", "forward"])
+                    self.assertEqual((vm.plan["idle_minutes"], vm.plan["release_policy"]), (15, "after_ready"))
+                    self.assertEqual(len(launches), 2)
+                    self.assertIsNotNone(launches[0].wait(timeout=10))  # the old launch was ended at the switch
+                    key, gport = app.key_store.current_key(), app.gateway.bound_port
+                    st, raw = paid.http_req(lan_ip, gport, "GET", "/v1/models", headers={"Authorization": f"Bearer {key}"})
+                    self.assertEqual((st, [m["id"] for m in json.loads(raw)["data"]]), (200, [SWITCHED_SERVED]))
+                    st, raw = paid.http_req(lan_ip, gport, "POST", "/v1/chat/completions",
+                                            headers={"Authorization": f"Bearer {key}"},
+                                            body={"model": llm_checks.SERVED, "messages": [{"role": "user", "content": "hi"}]})
+                    self.assertEqual((st, b"not_deployed" in raw), (503, True), raw)  # the old model runs nowhere now
                 finally:
                     stop_manager(app, srv)
             # The session's exit ran: the stop through the manager, the settle window, the PROOF line.
             self.assertEqual(account.unassigned, [WEB.endpoint])
-            self.assertIsNotNone(launches[0].wait(timeout=10))  # the launch was ended by the stop
+            self.assertIsNotNone(launches[-1].wait(timeout=10))  # the launch was ended by the stop
             self.assertEqual(vm.unscripted, [], "SSH commands this scripted VM does not answer")
 
 

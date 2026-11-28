@@ -1,0 +1,26 @@
+{
+  "models": [
+    "qwen3.8-27b-uc-1m",
+    "qwen3-8b-fp8"
+  ],
+  "status": 200,
+  "body": {
+    "ok": true,
+    "reasons": [],
+    "machines": [
+      {
+        "ok": true,
+        "vram": {
+          "need": 83.0,
+          "have": 96.0
+        },
+        "disk": {
+          "need": 53.0,
+          "have": 178.2,
+          "estimated": false
+        },
+        "reasons": []
+      }
+    ]
+  }
+}

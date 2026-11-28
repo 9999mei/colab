@@ -141,6 +141,25 @@ class TestPaidSession(unittest.TestCase):
         self.assertEqual(colab.unassigned, ["m-s-orphan"])
         self.assertLess(out.getvalue().index("unassigned m-s-orphan"), out.getvalue().index("PROOF"))
 
+    def test_an_allocation_the_run_started_itself_is_waited_for_and_gets_the_long_window(self) -> None:
+        """No manager attached (tests/real/test_real_switch_cpu.py): the run names its session before `colab new`."""
+        name = f"cm-paid-{os.getpid()}-own"
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "new", "-s", name],
+                                 start_new_session=True)  # as manager.allocation starts `colab new`
+        self.addCleanup(child.kill)
+        colab = self._patched(FakeColabAccount([100.0], assigned=False))
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(AssertionError):
+            with self._session(timing=Timing(**{**FAST.__dict__, "check_s": 60.0})) as session:
+                session.started_allocation(name)
+                colab.late = (time.monotonic() + 0.2, _assignment("m-s-own"))  # the quiet window is 0.05 s
+                raise AssertionError("a check failed while its own `colab new` ran")
+        self.assertIsNotNone(child.poll(), "its `colab new` was not waited for and ended")
+        self.assertEqual(colab.unassigned, ["m-s-own"])
+        text = out.getvalue()
+        self.assertLess(text.index("unassigned m-s-own"), text.index("PROOF"))
+        self.assertIn(f"for {FAST.settle_s:g} s", text)
+
     def test_a_stop_during_the_wait_between_allocation_attempts_ends_in_the_proof(self) -> None:
         """No `colab new` runs while the manager waits to retry; its stop cancels the wait, and the long
         window and the proof follow."""
@@ -398,7 +417,8 @@ class _Manager:
                 return machine
             elapsed -= seconds
         if self.alloc_failure is not None:
-            machine["phase"], machine["failure"] = "alloc_failed", {"message": self.alloc_failure}
+            machine["phase"], machine["failure"] = "alloc_failed", {"message": self.alloc_failure, "kind": "deploy",
+                                                                    "kept_billing": False}
         elif elapsed < self.deploying_s:
             machine["phase"] = "deploying"
         elif self.ends_as is not None:
@@ -547,7 +567,8 @@ class TestDeployAndWait(unittest.TestCase):
 
     def test_a_deployment_whose_release_failed_ends_the_wait_with_both_reasons(self) -> None:
         # A launch that never ran is released at once; that release failing is the end, not more deploying.
-        ends = {"phase": "release_failed", "failure": {"message": "远端 agent 3 次启动均未运行", "deterministic": True},
+        ends = {"phase": "release_failed", "failure": {"message": "远端 agent 3 次启动均未运行", "deterministic": True,
+                                                       "kind": "deploy", "kept_billing": False},
                 "release_error": "会话 m-s-1 仍在服务器列表中，未确认释放"}
         manager = _Manager(facts_after_s=0.0, allocation=[(0.1, 1, None)], deploying_s=0.2, ends_as=ends)
         t0 = time.monotonic()

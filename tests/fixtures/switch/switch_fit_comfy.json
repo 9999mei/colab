@@ -1,0 +1,25 @@
+{
+  "models": [
+    "qwen-image-2.1-uc"
+  ],
+  "status": 200,
+  "body": {
+    "ok": true,
+    "reasons": [],
+    "machines": [
+      {
+        "ok": true,
+        "vram": {
+          "need": 20.0,
+          "have": 96.0
+        },
+        "disk": {
+          "need": 76.0,
+          "have": 161.0,
+          "estimated": false
+        },
+        "reasons": []
+      }
+    ]
+  }
+}

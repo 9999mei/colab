@@ -1,4 +1,5 @@
-"""VM remote operations (bundle upload, strict status probe, offset log read, idle-minutes write).
+"""VM remote operations (bundle upload, strict status probe, offset log read, idle-minutes write, stop request
+and its withdrawal).
 
 This module is the manager's single integration point importing `agent.protocol`.
 """
@@ -82,6 +83,9 @@ LOCK_HOLDER_SRC = "\n".join(
         "    return None",
     ]
 )
+# The plan a model switch deploys (更换模型): its agent releases nothing until every instance is ready, then puts the
+# plan's idle minutes in force itself (agent/protocol.py RELEASE_AFTER_READY).
+RELEASE_AFTER_READY = protocol.RELEASE_AFTER_READY
 # The one ComfyUI job rule (agent/protocol.py), re-exported so the manager reaches agent code only here.
 SMOKE_PREFIXES = protocol.SMOKE_PREFIXES
 is_smoke_job = protocol.is_smoke_job
@@ -412,13 +416,14 @@ def read_log(
         raise VmProtocolError(f"malformed read_log response: {exc}") from exc
 
 
-# Run on the VM: write idle-minutes only into a directory whose plan names this deployment, so nothing of a
-# deployment is ever written beside another deployment's state (clear_other_deployment's recognition depends
-# on it). Prints {"written": true} or {"written": false, "plan_deployment_id": <id or null>}.
-_REMOTE_WRITE_IDLE_SCRIPT = "\n".join(
+# Run on the VM: write one line into a file of the agent's directory, or remove that file ("-" as the text), only
+# when its plan names this deployment, so nothing of a deployment is ever written beside another deployment's
+# state (clear_other_deployment's recognition depends on it). Prints {"written": true} or {"written": false,
+# "plan_deployment_id": <id or null>}.
+_REMOTE_GUARDED_WRITE_SCRIPT = "\n".join(
     [
         "import json, os, sys",
-        "plan_path, dest, minutes, dep = sys.argv[1:5]",
+        "plan_path, dest, text, dep = sys.argv[1:5]",
         "try:",
         "    with open(plan_path) as f:",
         "        doc = json.load(f)",
@@ -428,17 +433,45 @@ _REMOTE_WRITE_IDLE_SCRIPT = "\n".join(
         "if owner != dep:",
         "    print(json.dumps({'written': False, 'plan_deployment_id': owner if isinstance(owner, str) else None}))",
         "    sys.exit(0)",
-        "tmp = dest + '.tmp'",
-        "with open(tmp, 'w') as f:",
-        "    f.write('%d\\n' % int(minutes))",
-        "os.replace(tmp, dest)",
+        "if text == '-':",
+        "    try:",
+        "        os.remove(dest)",
+        "    except FileNotFoundError:",
+        "        pass",
+        "else:",
+        "    tmp = dest + '.tmp'",
+        "    with open(tmp, 'w') as f:",
+        "        f.write(text + '\\n')",
+        "    os.replace(tmp, dest)",
         "print(json.dumps({'written': True}))",
     ]
 )
+_REMOVE = "-"  # the guarded script's text that removes the file instead
 
 
 class AgentNotUploaded(VmProtocolError):
     """The VM's agent directory does not (yet) hold this deployment's plan, so nothing of it is written there."""
+
+
+def _guarded_write(ssh: SshLink, target: MachineSshTarget, filename: str, text: str, deployment_id: str) -> None:
+    """Atomically write `text` as /content/colab-agent/<filename> on the VM (remove it for _REMOVE), only when the
+    plan there is this deployment's; otherwise AgentNotUploaded."""
+    dest = f"{protocol.AGENT_DIR}/{filename}"
+    plan = f"{protocol.AGENT_DIR}/{protocol.PLAN_FILENAME}"
+    cmd = (
+        f"python3 -c {shlex.quote(_REMOTE_GUARDED_WRITE_SCRIPT)} "
+        f"{shlex.quote(plan)} {shlex.quote(dest)} {shlex.quote(text)} {shlex.quote(deployment_id)}"
+    )
+    out = ssh.run(target, cmd, timeout=15.0)
+    try:
+        doc = json.loads(out)
+        written = doc["written"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise VmProtocolError(f"malformed write of {filename} response: {exc}; output: {out[:200]!r}") from exc
+    if written is not True:
+        raise AgentNotUploaded(
+            f"VM 上的代理目录还不是部署 {deployment_id} 的（plan.json 属于 {doc.get('plan_deployment_id')!r}）"
+        )
 
 
 def write_idle_minutes(ssh: SshLink, target: MachineSshTarget, minutes: int, deployment_id: str) -> None:
@@ -448,22 +481,21 @@ def write_idle_minutes(ssh: SshLink, target: MachineSshTarget, minutes: int, dep
         raise ValueError(
             f"idle_minutes must be one of {ALLOWED_IDLE_MINUTES}, got {minutes!r}"
         )
-    dest = f"{protocol.AGENT_DIR}/{protocol.IDLE_MINUTES_FILENAME}"
-    plan = f"{protocol.AGENT_DIR}/{protocol.PLAN_FILENAME}"
-    cmd = (
-        f"python3 -c {shlex.quote(_REMOTE_WRITE_IDLE_SCRIPT)} "
-        f"{shlex.quote(plan)} {shlex.quote(dest)} {int(minutes)} {shlex.quote(deployment_id)}"
-    )
-    out = ssh.run(target, cmd, timeout=15.0)
-    try:
-        doc = json.loads(out)
-        written = doc["written"]
-    except (json.JSONDecodeError, KeyError, TypeError) as exc:
-        raise VmProtocolError(f"malformed write_idle_minutes response: {exc}; output: {out[:200]!r}") from exc
-    if written is not True:
-        raise AgentNotUploaded(
-            f"VM 上的代理目录还不是部署 {deployment_id} 的（plan.json 属于 {doc.get('plan_deployment_id')!r}）"
-        )
+    _guarded_write(ssh, target, protocol.IDLE_MINUTES_FILENAME, str(int(minutes)), deployment_id)
+
+
+def request_agent_stop(ssh: SshLink, target: MachineSshTarget, deployment_id: str) -> None:
+    """Ask this deployment's agent to end its instances and return without releasing the machine (更换模型):
+    write its stop request (agent/protocol.py STOP_REQUEST_FILENAME), only when the plan there is this
+    deployment's; otherwise AgentNotUploaded. Writing it again is harmless; the agent answers with phase
+    "stopped" in its status file."""
+    _guarded_write(ssh, target, protocol.STOP_REQUEST_FILENAME, deployment_id, deployment_id)
+
+
+def withdraw_agent_stop(ssh: SshLink, target: MachineSshTarget, deployment_id: str) -> None:
+    """Remove this deployment's stop request (a switch that gave up waiting), only when the plan there is this
+    deployment's; otherwise AgentNotUploaded. An agent that read the request before it was removed still stops."""
+    _guarded_write(ssh, target, protocol.STOP_REQUEST_FILENAME, _REMOVE, deployment_id)
 
 
 # Run on the VM before a deployment's first launch: empty the agent's directory when what is there belongs to

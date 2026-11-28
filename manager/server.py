@@ -29,12 +29,17 @@ from manager.contract import (
     CatalogDeleteRequest,
     CatalogSaveRequest,
     DeployRequest,
-    GenerateSubmitRequest,
     ErrorCode,
     ErrorDetail,
     ErrorResponse,
     GatewayTestRequest,
+    GenerateIdsRequest,
+    GeneratePreviewRequest,
+    GenerateSubmitRequest,
     IdleUpdateRequest,
+    LocalComfyRequest,
+    MachineSwitchRequest,
+    LocalComfyTestRequest,
     OAuthStartRequest,
     PageAccessRequest,
     PresetCheckRequest,
@@ -44,7 +49,7 @@ from manager.contract import (
 )
 from manager.gateway import DROP_HEADERS, WS_DROP_HEADERS, bind_tcp_server
 from manager.local_listener import LocalHandler, LocalHTTPServer
-from manager.proxy import ProxyRequest, UpstreamUnreachableError
+from manager.proxy import ProxyRequest, Upstream, UpstreamUnreachableError
 
 _MAX_MGMT_BODY = 1024 * 1024
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -202,6 +207,16 @@ def _h_update_idle(
     return 200, {}
 
 
+def _h_check_switch(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]):
+    req = _parse_model(MachineSwitchRequest, b)
+    return 200, app.check_switch(p["id"], req)
+
+
+def _h_switch(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]):
+    req = _parse_model(MachineSwitchRequest, b)
+    return 200, app.switch_models(p["id"], req)
+
+
 def _h_release_unmanaged(
     app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]
 ):
@@ -283,17 +298,62 @@ def _h_catalog_delete(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str
     return 200, app.catalog.delete(p["id"], req.fingerprint)
 
 
+def _h_local_comfy(app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], _b: dict[str, Any]):
+    return 200, app.local_comfy.view()
+
+
+def _h_local_comfy_save(app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]):
+    return 200, app.local_comfy.save(_parse_model(LocalComfyRequest, b))
+
+
+def _h_local_comfy_test(app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]):
+    return 200, app.local_comfy.test(_parse_model(LocalComfyTestRequest, b).url)
+
+
+def _h_local_comfy_start(app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], _b: dict[str, Any]):
+    return 200, app.local_comfy.start_runtime()
+
+
+def _h_local_comfy_stop(app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], _b: dict[str, Any]):
+    return 200, app.local_comfy.stop_runtime()
+
+
+def _h_local_comfy_free(app: ManagerApp, _p: dict[str, str], _q: dict[str, list[str]], _b: dict[str, Any]):
+    app.local_comfy.free()
+    return 204, None
+
+
 def _h_generate_schema(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], _b: dict[str, Any]):
     return 200, app.generate.schema(p["m"], p["e"])
 
 
+def _h_generate_preview(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]):
+    return 200, app.generate.preview(p["m"], p["e"], _parse_model(GeneratePreviewRequest, b))
+
+
 def _h_generate_submit(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]):
     req = _parse_model(GenerateSubmitRequest, b)
-    return 200, app.generate.submit(p["m"], p["e"], req.client_id, req.params)
+    return 200, app.generate.submit(p["m"], p["e"], req.client_id, req.params, req.source_id)
 
 
 def _h_generate_jobs(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], _b: dict[str, Any]):
     return 200, app.generate.jobs(p["m"], p["e"])
+
+
+def _h_generate_job(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], _b: dict[str, Any]):
+    return 200, app.generate.job_detail(p["m"], p["e"], p["id"])
+
+
+def _h_generate_cancel(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], _b: dict[str, Any]):
+    return 200, app.generate.cancel(p["m"], p["e"], p["id"])
+
+
+def _h_generate_delete(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], b: dict[str, Any]):
+    return 200, app.generate.delete_jobs(p["m"], p["e"], _parse_model(GenerateIdsRequest, b).ids)
+
+
+def _h_generate_clear(app: ManagerApp, p: dict[str, str], _q: dict[str, list[str]], _b: dict[str, Any]):
+    return 200, app.generate.clear_jobs(p["m"], p["e"])
 
 
 def _instance_request(handler: http.server.BaseHTTPRequestHandler, target_path: str) -> ProxyRequest:
@@ -314,30 +374,30 @@ def _with_query(handler: http.server.BaseHTTPRequestHandler, path: str) -> str:
     return f"{path}?{query}" if query else path
 
 
-def _forward_http(sock: Path, handler: http.server.BaseHTTPRequestHandler, target_path: str) -> None:
+def _forward_http(upstream: Upstream, handler: http.server.BaseHTTPRequestHandler, target_path: str) -> None:
     try:
-        proxy.forward(sock, _instance_request(handler, target_path), handler, drop_headers=DROP_HEADERS)
+        proxy.forward(upstream, _instance_request(handler, target_path), handler, drop_headers=DROP_HEADERS)
     except UpstreamUnreachableError as exc:
         raise ApiError(ErrorCode.upstream, f"实例不可达：{exc}") from exc
 
 
 def _s_generate_upload(app: ManagerApp, p: dict[str, str], handler: http.server.BaseHTTPRequestHandler) -> None:
-    _forward_http(app.generate.stream_socket(p["m"], p["e"], offered=True), handler, "/upload/image")
+    _forward_http(app.generate.stream_upstream(p["m"], p["e"], offered=True), handler, "/upload/image")
 
 
 def _s_generate_media(app: ManagerApp, p: dict[str, str], handler: http.server.BaseHTTPRequestHandler) -> None:
     site = (handler.headers.get("Sec-Fetch-Site") or "").strip().lower()
     if site and site not in ("same-origin", "none"):
         raise ApiError(ErrorCode.forbidden_origin, f"拒绝跨站读取实例输出（Sec-Fetch-Site: {site}）")
-    _forward_http(app.generate.stream_socket(p["m"], p["e"], offered=False), handler, _with_query(handler, "/view"))
+    _forward_http(app.generate.stream_upstream(p["m"], p["e"], offered=False), handler, _with_query(handler, "/view"))
 
 
 def _s_generate_ws(app: ManagerApp, p: dict[str, str], handler: http.server.BaseHTTPRequestHandler) -> None:
     if (handler.headers.get("Upgrade") or "").strip().lower() != "websocket":
         raise ApiError(ErrorCode.invalid_request, "此接口只接受 WebSocket 升级请求")
-    sock = app.generate.stream_socket(p["m"], p["e"], offered=False)
+    upstream = app.generate.stream_upstream(p["m"], p["e"], offered=False)
     try:
-        proxy.forward_websocket(sock, _instance_request(handler, _with_query(handler, "/ws")), handler, drop_headers=WS_DROP_HEADERS)
+        proxy.forward_websocket(upstream, _instance_request(handler, _with_query(handler, "/ws")), handler, drop_headers=WS_DROP_HEADERS)
     except UpstreamUnreachableError as exc:
         raise ApiError(ErrorCode.upstream, f"实例不可达：{exc}") from exc
 
@@ -363,6 +423,8 @@ ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", re.compile(r"^/api/machines/(?P<id>[^/]+)/stop$"), _h_stop_machine, "machine_stop"),
     RouteSpec("DELETE", re.compile(r"^/api/machines/ended$"), _h_clear_ended_machines, "machines_clear_ended"),
     RouteSpec("PUT", re.compile(r"^/api/machines/(?P<id>[^/]+)/idle$"), _h_update_idle, "machine_idle"),
+    RouteSpec("POST", re.compile(r"^/api/machines/(?P<id>[^/]+)/switch/check$"), _h_check_switch, "machine_switch_check"),
+    RouteSpec("POST", re.compile(r"^/api/machines/(?P<id>[^/]+)/switch$"), _h_switch, "machine_switch"),
     RouteSpec("POST", re.compile(r"^/api/unmanaged/release$"), _h_release_unmanaged, "unmanaged_release"),
     RouteSpec("POST", re.compile(r"^/api/unmanaged/inspect$"), _h_inspect_unmanaged, "unmanaged_inspect"),
     RouteSpec("POST", re.compile(r"^/api/unmanaged/takeover/check$"), _h_check_takeover, "unmanaged_takeover_check"),
@@ -377,9 +439,20 @@ ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", re.compile(r"^/api/catalog/models$"), _h_catalog_create, "catalog_create"),
     RouteSpec("PUT", re.compile(r"^/api/catalog/models/(?P<id>[^/]+)$"), _h_catalog_update, "catalog_update"),
     RouteSpec("DELETE", re.compile(r"^/api/catalog/models/(?P<id>[^/]+)$"), _h_catalog_delete, "catalog_delete"),
+    RouteSpec("GET", re.compile(r"^/api/local-comfy$"), _h_local_comfy, "local_comfy"),
+    RouteSpec("PUT", re.compile(r"^/api/local-comfy$"), _h_local_comfy_save, "local_comfy_save"),
+    RouteSpec("POST", re.compile(r"^/api/local-comfy/test$"), _h_local_comfy_test, "local_comfy_test"),
+    RouteSpec("POST", re.compile(r"^/api/local-comfy/start$"), _h_local_comfy_start, "local_comfy_start"),
+    RouteSpec("POST", re.compile(r"^/api/local-comfy/stop$"), _h_local_comfy_stop, "local_comfy_stop"),
+    RouteSpec("POST", re.compile(r"^/api/local-comfy/free$"), _h_local_comfy_free, "local_comfy_free"),
     RouteSpec("GET", re.compile(_GENERATE + r"/schema$"), _h_generate_schema, "generate_schema"),
+    RouteSpec("POST", re.compile(_GENERATE + r"/preview$"), _h_generate_preview, "generate_preview"),
     RouteSpec("POST", re.compile(_GENERATE + r"/jobs$"), _h_generate_submit, "generate_submit"),
     RouteSpec("GET", re.compile(_GENERATE + r"/jobs$"), _h_generate_jobs, "generate_jobs"),
+    RouteSpec("GET", re.compile(_GENERATE + r"/jobs/(?P<id>[^/]+)$"), _h_generate_job, "generate_job"),
+    RouteSpec("POST", re.compile(_GENERATE + r"/jobs/delete$"), _h_generate_delete, "generate_jobs_delete"),
+    RouteSpec("POST", re.compile(_GENERATE + r"/jobs/clear$"), _h_generate_clear, "generate_jobs_clear"),
+    RouteSpec("POST", re.compile(_GENERATE + r"/jobs/(?P<id>[^/]+)/cancel$"), _h_generate_cancel, "generate_cancel"),
     RouteSpec(
         "POST", re.compile(_GENERATE + r"/upload$"), _s_generate_upload, "generate_upload", stream=True, origin_required=True
     ),
@@ -397,10 +470,20 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
     "/app.js": ("app.js", _JS),
     "/api.js": ("api.js", _JS),
     "/generate.js": ("generate.js", _JS),
+    "/generate_view.js": ("generate_view.js", _JS),
     "/catalog_edit.js": ("catalog_edit.js", _JS),
     "/ui/schema_form.js": ("ui/schema_form.js", _JS),
     "/ui/gen_result.js": ("ui/gen_result.js", _JS),
     "/ui/gen_models.js": ("ui/gen_models.js", _JS),
+    "/ui/gen_icons.js": ("ui/gen_icons.js", _JS),
+    "/ui/gen_float.js": ("ui/gen_float.js", _JS),
+    "/ui/gen_notify.js": ("ui/gen_notify.js", _JS),
+    "/ui/gen_attach.js": ("ui/gen_attach.js", _JS),
+    "/ui/gen_painter.js": ("ui/gen_painter.js", _JS),
+    "/ui/gen_history.js": ("ui/gen_history.js", _JS),
+    "/ui/gen_viewer.js": ("ui/gen_viewer.js", _JS),
+    "/ui/gen_settings.js": ("ui/gen_settings.js", _JS),
+    "/ui/switch_parts.js": ("ui/switch_parts.js", _JS),
     "/ui/dom.js": ("ui/dom.js", _JS),
     "/ui/catalog_common.js": ("ui/catalog_common.js", _JS),
     "/ui/catalog_cells.js": ("ui/catalog_cells.js", _JS),

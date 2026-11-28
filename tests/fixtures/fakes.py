@@ -1,4 +1,4 @@
-"""Shared fake runners, clocks, test configs, and Unix-socket HTTP servers."""
+"""Shared fake runners, clocks, test configs, and Unix-socket and TCP HTTP servers."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from manager.colab_lib import CcuSnapshot
 from manager.config import Config
+from manager.proxy import TcpUpstream
 
 
 @dataclass(frozen=True)
@@ -153,6 +154,31 @@ def start_unix_http_server(
     t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     t.start()
     return UnixHttpTestServer(sock_path=sock_path, server=srv, thread=t)
+
+
+class _TcpThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+@dataclass
+class TcpHttpTestServer:
+    upstream: TcpUpstream
+    server: _TcpThreadingHTTPServer
+    thread: threading.Thread
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+
+
+def start_tcp_http_server(handler_cls: type[http.server.BaseHTTPRequestHandler]) -> TcpHttpTestServer:
+    """Start a threaded HTTP server on a free port of 127.0.0.1: a ComfyUI of this PC."""
+    srv = _TcpThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    t.start()
+    return TcpHttpTestServer(upstream=TcpUpstream("127.0.0.1", srv.server_address[1]), server=srv, thread=t)
 
 
 SILENT_CEILING_S = 5.0

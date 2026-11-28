@@ -1,5 +1,5 @@
 {
-  "_note": "Plans built by the code before the runtime migration (A3 golden). Inputs: machine_id=golden-m1, deployment_id=golden0000000000, gpu=G4, one model, idle_minutes=30. Changed on purpose since: qwen-image-2.1-uc vram_gib 60 -> 20 (the smallest card it was verified on, an L4), so its share 0.625 -> 0.2083.",
+  "_note": "Plans built by the code before the runtime migration (A3 golden). Inputs: machine_id=golden-m1, deployment_id=golden0000000000, gpu=G4, one model, idle_minutes=30. Changed on purpose since: qwen-image-2.1-uc vram_gib 60 -> 20 (the smallest card it was verified on, an L4), so its share 0.625 -> 0.2083. Its prompt-enhancer files (pe_t2i, pe_i2i) are the Heretic int8_convrot files since 生成 v5, and its disk_gib 66 -> 68 (their size), so its disk_need_gib 74 -> 76.",
   "plans": {
     "qwen3.8-27b-uc-1m": {
       "deployment_id": "golden0000000000",
@@ -238,7 +238,7 @@
       "engines_disk_gib": {
         "comfyui": 8.0
       },
-      "disk_need_gib": 74.0,
+      "disk_need_gib": 76.0,
       "instances": [
         {
           "entry_id": "qwen-image-2.1-uc",
@@ -253,7 +253,7 @@
             "engine": "comfyui",
             "served_name": "qwen-image-2.1",
             "vram_gib": 20.0,
-            "disk_gib": 66.0,
+            "disk_gib": 68.0,
             "repo": null,
             "revision": null,
             "engine_args": {
@@ -306,21 +306,21 @@
                 },
                 {
                   "role": "pe_t2i",
-                  "repo": "Comfy-Org/Qwen-Image-2.1",
-                  "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
-                  "path": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors",
-                  "sha256": "9182abae56fe05459840a86d22abd21f972061c92fce032630af680c8c5178d3",
-                  "bytes": 9471072252,
-                  "target": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors"
+                  "repo": "kozak23/Qwen-Image-2.1-PE-I2I-T2I-Heretic-ARA-int8_convrot-ComfyUI",
+                  "revision": "02cba70444e1f5f95f4afa55d71041848dc96354",
+                  "path": "Qwen-Image-2.1-PE-T2I-Heretic-ARA-int8_convrot.safetensors",
+                  "sha256": "abd01948ab8315d5f224c30305bbfad1897776d65c0cf4f113c000d2e414e222",
+                  "bytes": 10487200100,
+                  "target": "text_encoders/Qwen-Image-2.1-PE-T2I-Heretic-ARA-int8_convrot.safetensors"
                 },
                 {
                   "role": "pe_i2i",
-                  "repo": "Comfy-Org/Qwen-Image-2.1",
-                  "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
-                  "path": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors",
-                  "sha256": "32707d01b427e488af252b95c551989aad59f9fec611a694f5db6bde7f0f1f6c",
-                  "bytes": 9471072252,
-                  "target": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors"
+                  "repo": "kozak23/Qwen-Image-2.1-PE-I2I-T2I-Heretic-ARA-int8_convrot-ComfyUI",
+                  "revision": "02cba70444e1f5f95f4afa55d71041848dc96354",
+                  "path": "Qwen-Image-2.1-PE-I2I-Heretic-ARA-int8_convrot.safetensors",
+                  "sha256": "7a136b374e9b10073845f1a589bb36d4775edabb59ed7a83a094d663130cee37",
+                  "bytes": 10487200100,
+                  "target": "text_encoders/Qwen-Image-2.1-PE-I2I-Heretic-ARA-int8_convrot.safetensors"
                 },
                 {
                   "role": "upscale_unet",

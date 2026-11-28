@@ -12,13 +12,18 @@ from typing import Any, Callable
 from agent.protocol import DETERMINISTIC_GRACE_S, UNASSIGN_RETRY_INTERVAL_S
 
 
+def write_idle_minutes_file(path: Path, minutes: int) -> None:
+    """Atomically write the idle-minutes file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(f"{max(0, int(minutes))}\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def init_idle_minutes_file(path: Path, initial_minutes: int) -> int:
     """Ensure idle-minutes exists (initialized from plan once); return authoritative file value."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(f"{max(0, int(initial_minutes))}\n", encoding="utf-8")
-        os.replace(tmp, path)
+        write_idle_minutes_file(path, initial_minutes)
     return read_idle_minutes(path, initial_minutes)
 
 

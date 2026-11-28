@@ -25,12 +25,12 @@ class TestQwenImageClient(unittest.TestCase):
         bare = vars(parser.parse_args(["--prompt", "hi", "--api-key", "k"]))
         self.assertEqual(set(bare), {"url", "api_key", "key_file", "prompt"})
         parsed = vars(parser.parse_args(
-            ["--prompt", "hi", "--image", "a.png", "--aspect", "3:2", "--upscale-4k", "--no-enhance", "--steps", "30", "--seed", "5"]
+            ["--prompt", "hi", "--image", "a.png", "--aspect", "3:2", "--upscale-4k", "--enhance", "--steps", "30", "--seed", "5"]
         ))
         params = {k: v for k, v in parsed.items() if k not in ("url", "api_key", "key_file", "out", "prompt")}
         self.assertEqual(
             params,
-            {"images": ["a.png"], "aspect_ratio": "3:2", "upscale_4k": True, "enhance": False, "steps": 30, "seed": 5},
+            {"images": ["a.png"], "aspect_ratio": "3:2", "upscale_4k": True, "enhance": True, "steps": 30, "seed": 5},
         )
         self.assertTrue(all(a.choices is None for a in parser._actions))
 

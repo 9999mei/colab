@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agent.protocol import BASE_PORT
+from agent.protocol import BASE_PORT, RELEASE_FROM_START, RELEASE_POLICIES
 
 
 class PlanError(ValueError):
@@ -43,6 +43,7 @@ class MachinePlan:
     engines_disk_gib: dict[str, float]
     disk_need_gib: float
     instances: tuple[InstancePlan, ...]
+    release_policy: str = RELEASE_FROM_START  # one of agent.protocol.RELEASE_POLICIES
 
     @property
     def is_cpu(self) -> bool:
@@ -80,6 +81,9 @@ def parse_plan(data: Any) -> MachinePlan:
         raise PlanError("plan.idle_minutes must be a non-negative integer")
     deploy_deadline_s = _require_pos_num(data, "deploy_deadline_s", "plan")
     disk_need_gib = _require_pos_num(data, "disk_need_gib", "plan")
+    release_policy = data.get("release_policy", RELEASE_FROM_START)
+    if release_policy not in RELEASE_POLICIES:
+        raise PlanError(f"plan.release_policy must be one of {RELEASE_POLICIES}, got {release_policy!r}")
 
     raw_gpu = data.get("gpu")
     if not isinstance(raw_gpu, dict):
@@ -139,6 +143,7 @@ def parse_plan(data: Any) -> MachinePlan:
         engines_disk_gib=engines_disk_gib,
         disk_need_gib=disk_need_gib,
         instances=tuple(instances),
+        release_policy=release_policy,
     )
 
 

@@ -1,0 +1,36 @@
+{
+  "job": {
+    "id": "6a1f0c2e-0000-4000-8000-000000000010",
+    "status": "in_progress",
+    "ahead": 0,
+    "create_time": 1795420760.0,
+    "start_time": null,
+    "end_time": null,
+    "error": null,
+    "media": null,
+    "mode": "t2i",
+    "mode_label": "文生图",
+    "source_id": null
+  },
+  "params": {
+    "prompt": "海边的灯塔，黄昏，油画质感",
+    "images": [],
+    "ref_mode": "edit",
+    "mask": [],
+    "aspect_ratio": "16:9",
+    "upscale_4k": false,
+    "enhance": false,
+    "steps": 0,
+    "seed": -1
+  },
+  "reusable": {
+    "allowed": false,
+    "reason": "任务还没有完成，完成后才能复用"
+  },
+  "seed": null,
+  "width": null,
+  "height": null,
+  "steps": null,
+  "submitter": "page",
+  "output": null
+}

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from manager import allocation, colab_cmd, colab_lib, vm
 from manager.contract import MachinePhase, StateView
-from manager.proxy import UnixHTTPConnection
+from manager.proxy import UpstreamHTTPConnection
 from manager.ssh_link import MachineSshTarget, MasterMissing, PrecheckProof, SshLink
 from tests.real import (
     PROJECT_ROOT,
@@ -169,7 +169,7 @@ def run_r1() -> int:
             )
             fwd_sock = cfg.forward_socket("r1m1", 0)
             ssh.forward(target, fwd_sock, 18080, timeout=15.0)
-            uconn = UnixHTTPConnection(fwd_sock, timeout=10.0)
+            uconn = UpstreamHTTPConnection(fwd_sock, timeout=10.0)
             try:
                 uconn.request("GET", "/", headers={"Host": "localhost"})
                 uresp = uconn.getresponse()

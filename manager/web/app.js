@@ -25,6 +25,13 @@
       submit: "确定接管",
       saving: "提交接管中…",
     },
+    switch: {
+      fitOk: "✓ 后端核算通过，可立即更换",
+      fitNo: "✗ 后端核算未通过，不能更换：",
+      incomplete: "请至少选择 1 个模型，后端将自动核算放置条件。",
+      submit: "确定更换",
+      saving: "提交更换中…",
+    },
     edit: {
       fitOk: "✓ 后端核算通过，可保存预设",
       fitNo: "✗ 存在放置问题（仍可保存预设，但不能部署）：",
@@ -87,7 +94,16 @@
     task_lost: { text: "任务丢失", cls: "tag-danger", danger: true },
     vm_unreachable: { text: "暂时失联", cls: "tag-warn", danger: false },
     status_unknown: { text: "状态未知", cls: "tag-warn", danger: true },
+    switch_aborted: { text: "更换未进行", cls: "tag-warn", danger: false },
   };
+
+  // A switch shows as 更换中 / 更换失败 in place of its deploying / failed phase (MachineView.switching, FailureView.kind).
+  const SWITCHING_META = { text: "更换中", cls: "tag-info" };
+  const SWITCH_FAILED_META = { text: "更换失败", cls: "tag-danger" };
+  // SwitchView.step → what the machine is doing (an unknown value shows as itself)
+  const SWITCH_STEP_LABELS = { stopping: "正在停止原模型（机器保留）", deploying: "正在部署新模型" };
+  const SWITCHING_IDLE_TEXT = "更换中：新模型全部就绪前不自动释放，就绪后由代理按所选时间空闲释放";
+  const SWITCH_KEPT_TEXT = "更换失败 · 机器保留，仍在计费";
 
   const INSTANCE_STATE_META = {
     pending: { text: "等待启动", cls: "tag-muted" },
@@ -161,6 +177,9 @@
   const isCancellingRequest = (m) => m.phase === "releasing" && m.started_at == null;
   const CANCEL_REQUEST_TEXT = "正在取消申请…";
   const isRouteAvailable = (r) => r.state === "available" || r.state === "available_unknown";
+  const isSwitchFailure = (m) => m.phase === "failed" && Boolean(m.failure) && m.failure.kind === "switch";
+  const machinePhaseMeta = (m) =>
+    m.switching ? SWITCHING_META : isSwitchFailure(m) ? SWITCH_FAILED_META : enumMeta(MACHINE_PHASE_META, m.phase);
 
   function fmtNum(val) {
     if (val == null || Number.isNaN(Number(val))) return "—";
@@ -263,7 +282,9 @@
       if (endTs == null) return null;
       return { prefix: "运行 ", text: fmtDuration(endTs - m.started_at) };
     }
-    const prefix = m.phase === "deploying" || m.phase === "failed" ? "已用 " : "已运行 ";
+    // a switch runs on a machine that has been running all along
+    const firstDeploy = (m.phase === "deploying" && !m.switching) || (m.phase === "failed" && !isSwitchFailure(m));
+    const prefix = firstDeploy ? "已用 " : "已运行 ";
     return { prefix, text: fmtDuration(now - m.started_at) };
   }
 
@@ -284,6 +305,7 @@
 
   const { apiFetch } = window.ColabApi;
   const { reasonList } = window.ColabUI.catalogCommon;
+  const { switchParts } = window.ColabUI;
 
   async function copyString(text, btn) {
     try {
@@ -355,9 +377,10 @@
     gateway: { revealedKey: null, busy: false, testingModel: null },
     modal: {
       open: false,
-      mode: "deploy", // "deploy" | "edit" | "takeover"
+      mode: "deploy", // "deploy" | "edit" | "takeover" | "switch"
       presetId: null,
       inspection: null, // takeover mode: the InspectionView the dialog was opened from
+      machine: null, // switch mode: the MachineView being switched, as the latest state shows it
       name: "",
       idleMinutes: BLANK_IDLE_MINUTES,
       machines: [],
@@ -402,12 +425,30 @@
     for (const view of document.querySelectorAll("section.view[data-view]")) {
       view.hidden = view.dataset.view !== next;
     }
+    syncNavRail();
 
     if (!o.skipHash) {
       const targetHash = `#tab=${next}`;
       if (location.hash !== targetHash) history.replaceState(null, "", targetHash);
     }
     if (o.scrollId) scrollToAnchor(o.scrollId);
+  }
+
+  /** While 生成 is open the nav is a 64 px icon rail: each item's name and badge go into its tooltip. */
+  function syncNavRail() {
+    const rail = ui.activeTab === "generate";
+    document.getElementById("app").classList.toggle("is-rail", rail);
+    for (const btn of document.querySelectorAll(".nav-item[data-tab]")) {
+      const badge = btn.querySelector(".nav-badge");
+      const name = btn.querySelector(".nav-text").textContent;
+      if (rail) {
+        btn.dataset.tip = badge && !badge.hidden ? `${name} · ${badge.textContent}` : name;
+        btn.dataset.tipPos = "right";
+      } else {
+        delete btn.dataset.tip;
+        delete btn.dataset.tipPos;
+      }
+    }
   }
 
   function focusMachineById(mid) {
@@ -530,7 +571,9 @@
       availRoutes > 0 ? "tag-ok" : ""
     );
 
-    const offered = activeMachines.reduce((n, m) => n + (m.instances || []).filter((i) => i.generate && i.generate.allowed).length, 0);
+    const offered =
+      activeMachines.reduce((n, m) => n + (m.instances || []).filter((i) => i.generate && i.generate.allowed).length, 0) +
+      state.local_comfy.models.filter((m) => m.generate.allowed).length;
     setNavBadge("nav-badge-generate", offered > 0 ? String(offered) : null, offered > 0 ? "tag-ok" : "");
 
     const models = (state.catalog && state.catalog.models) || [];
@@ -540,6 +583,7 @@
 
     const gwAddr = (state.gateway && (state.gateway.lan_url || state.gateway.local_url)) || "—";
     slot(document, "nav-gateway-addr").textContent = gwAddr.replace(/^https?:\/\//, "");
+    syncNavRail();
   }
 
   /* ---------- 1. Running TAB (table + active/history + right log drawer) ---------- */
@@ -547,17 +591,21 @@
   function renderRunningSummary(state) {
     const machines = state.machines || [];
     const running = machines.filter((m) => m.phase === "running").length;
-    const deploying = machines.filter((m) => m.phase === "deploying").length;
+    const deploying = machines.filter((m) => m.phase === "deploying" && !m.switching).length;
+    const switching = machines.filter((m) => m.switching).length;
     const allocating = machines.filter((m) => m.phase === "allocating").length;
-    const failed = machines.filter((m) => m.phase === "failed").length;
+    const failed = machines.filter((m) => m.phase === "failed" && !isSwitchFailure(m)).length;
+    const switchFailed = machines.filter(isSwitchFailure).length;
     const releasing = machines.filter((m) => m.phase === "releasing").length;
     const relFail = machines.filter((m) => m.phase === "release_failed").length;
 
     slot(document, "sum-running").textContent = String(running);
     const extraParts = [];
     if (deploying) extraParts.push(`${deploying} 台部署中`);
+    if (switching) extraParts.push(`${switching} 台更换中`);
     if (allocating) extraParts.push(`${allocating} 台申请中`);
     if (failed) extraParts.push(`${failed} 台部署失败`);
+    if (switchFailed) extraParts.push(`${switchFailed} 台更换失败`);
     if (releasing) extraParts.push(`${releasing} 台释放中`);
     if (relFail) extraParts.push(`${relFail} 台释放失败`);
     const extraEl = slot(document, "sum-running-extra");
@@ -756,6 +804,30 @@
     return gpuInfo ? gpuInfo.vram_gib : null;
   }
 
+  // 更换模型 is offered on a machine that has not ended; MachineView.switch says whether it may run now and, if not,
+  // why (shown next to the button as reasonText(reason) and named as the button's description).
+  function patchSwitchAction(btn, reasonEl, m, reasonText) {
+    const shown = !TERMINAL_PHASES.has(m.phase);
+    const blocked = shown && !m.switch.allowed;
+    const reason = blocked ? m.switch.reason : null;
+    setVis(btn, shown);
+    btn.disabled = blocked;
+    if (reason) btn.setAttribute("aria-describedby", reasonEl.id);
+    else btn.removeAttribute("aria-describedby");
+    reasonEl.textContent = reason ? reasonText(reason) : "";
+    setVis(reasonEl, Boolean(reason));
+  }
+
+  // The idle choice of a machine (row and drawer). During a switch it cannot change (the manager refuses) and shows the
+  // minutes the switch applies once the new models are ready (SwitchView.idle_minutes).
+  function patchIdleSelect(sel, m) {
+    const sw = m.switching;
+    const after = slot(sel, "idle-after-switch");
+    after.textContent = !sw ? "" : sw.idle_minutes === 0 ? "就绪后不自动释放" : `就绪后为 ${sw.idle_minutes} 分钟`;
+    sel.value = sw ? after.value : String(m.idle.minutes);
+    sel.disabled = Boolean(sw) || ui.idleBusy.has(m.id);
+  }
+
   function patchMachineRow(row, m, accountMap, gpuMap, now) {
     row.id = `m-${m.id}`;
     row.dataset.machineId = m.id;
@@ -830,7 +902,7 @@
     slot(row, "mr-compact-acct").textContent = compactSub;
 
     // Status column
-    const pMeta = enumMeta(MACHINE_PHASE_META, m.phase);
+    const pMeta = machinePhaseMeta(m);
     const phaseTag = slot(row, "mr-phase");
     phaseTag.className = pMeta.cls ? `tag ${pMeta.cls}` : "tag";
     slot(row, "mr-phase-text").textContent = pMeta.text;
@@ -869,9 +941,14 @@
     } else if (m.phase === "deploying") {
       const steps = m.steps || [];
       const curIdx = steps.findIndex((s) => s.state === "current");
-      if (curIdx >= 0) {
+      const sw = m.switching;
+      if (sw && sw.step === "stopping") {
+        subEl.textContent = enumLabel(SWITCH_STEP_LABELS, sw.step);
+      } else if (curIdx >= 0) {
         const cs = steps[curIdx];
         subEl.textContent = `步骤 ${curIdx + 1}/${steps.length} · ${cs.label}${cs.progress ? ` · ${cs.progress}` : ""}`;
+      } else if (sw) {
+        subEl.textContent = enumLabel(SWITCH_STEP_LABELS, sw.step);
       } else {
         subEl.textContent = elapsed ? `${elapsed.prefix}${elapsed.text}` : "正在部署…";
       }
@@ -928,8 +1005,7 @@
     const showIdle = !isTerm && m.phase !== "allocating" && m.phase !== "releasing" && m.idle != null;
     setVis(idleSel, showIdle);
     if (showIdle) {
-      idleSel.value = String(m.idle.minutes);
-      idleSel.disabled = ui.idleBusy.has(m.id);
+      patchIdleSelect(idleSel, m);
     }
 
     const stopBtn = slot(row, "mr-btn-stop");
@@ -943,6 +1019,10 @@
         stopBusy ? "提交中…" : m.phase === "allocating" ? "取消" : m.phase === "release_failed" ? "重试" : "停止";
       stopBtn.disabled = stopBusy;
     }
+
+    const switchReason = slot(row, "mr-switch-reason");
+    switchReason.id = `mr-switch-reason-${m.id}`;
+    patchSwitchAction(slot(row, "mr-btn-switch"), switchReason, m, (reason) => reason);
   }
 
   function patchMachineRowResources(row, m) {
@@ -1043,7 +1123,7 @@
     const vramGib = machineVramGib(m, gpuMap);
     slot(drawer, "dr-title").textContent = `${m.preset_name} · ${m.gpu}${vramGib !== null ? ` ${fmtNum(vramGib)}G` : ""}`;
 
-    const pMeta = enumMeta(MACHINE_PHASE_META, m.phase);
+    const pMeta = machinePhaseMeta(m);
     setTag(slot(drawer, "dr-phase"), pMeta.text, pMeta.cls);
 
     const alertTag = slot(drawer, "dr-alert-tag");
@@ -1100,6 +1180,15 @@
       slot(drawer, "dr-alloc-failed-text").textContent = `申请失败：${(m.failure && m.failure.message) || "未能分配到 GPU"}`;
     }
 
+    // Switch in progress: what it replaces, where it is, and that the machine stays (and bills)
+    const sw = m.switching;
+    setVis(slot(drawer, "dr-switch-note"), Boolean(sw));
+    if (sw) {
+      slot(drawer, "dr-switch-note").textContent =
+        `更换为 ${sw.to_models.join("、")}（原为 ${sw.from_models.join("、")}）· ${enumLabel(SWITCH_STEP_LABELS, sw.step)} · ` +
+        "机器保留，照常计费；想中止可「停止并释放」";
+    }
+
     // Steps
     const stepsEl = slot(drawer, "dr-steps");
     const showSteps = Boolean(m.steps && m.steps.length > 0 && m.phase !== "allocating" && m.phase !== "alloc_failed" && m.phase !== "ended");
@@ -1149,11 +1238,17 @@
       slot(drawer, "dr-failure-text").textContent = m.failure.message;
       setVis(slot(drawer, "dr-failure-policy"), false);
     }
+    const switchFailed = isSwitchFailure(m);
+    setVis(slot(drawer, "dr-switch-fail-actions"), switchFailed);
     if (m.phase === "failed") {
       const f = m.failure;
-      slot(drawer, "dr-failure-text").textContent = `部署失败：${(f && f.message) || "部署未完成"}`;
+      slot(drawer, "dr-failure-text").textContent = switchFailed
+        ? `更换失败：${f.message}`
+        : `部署失败：${(f && f.message) || "部署未完成"}`;
       const policyEl = slot(drawer, "dr-failure-policy");
-      if (f && f.deterministic && f.auto_release_at != null) {
+      if (switchFailed && f.kept_billing) {
+        policyEl.textContent = ""; // the message ends with what happens to the machine now
+      } else if (f && f.deterministic && f.auto_release_at != null) {
         const rem = f.auto_release_at - now;
         policyEl.textContent =
           rem > 0
@@ -1168,7 +1263,7 @@
       } else {
         policyEl.textContent = "空闲自动释放已设为关闭：部署失败后也不会自动释放，机器可能仍在计费，请手动停止并释放。";
       }
-      setVis(policyEl, true);
+      setVis(policyEl, Boolean(policyEl.textContent));
     }
 
     setVis(slot(drawer, "dr-release-error-box"), m.phase === "release_failed");
@@ -1231,10 +1326,13 @@
     const idlePolicyNote = slot(drawer, "dr-idle-policy-note");
     const showIdle = !isTerm && m.phase !== "allocating" && m.phase !== "releasing" && m.idle != null;
     setVis(idleSel, showIdle);
-    setVis(idlePolicyNote, showIdle);
+    setVis(idlePolicyNote, showIdle && !m.switching && !switchFailed); // a deployment's rule; a switch's is in its note
+    const keptAfterSwitch = switchFailed && m.failure.kept_billing;
     if (showIdle) {
       const idl = m.idle;
-      if (idl.minutes === 0) idleNote.textContent = "空闲自动释放：已关闭";
+      if (keptAfterSwitch) idleNote.textContent = SWITCH_KEPT_TEXT;
+      else if (m.switching) idleNote.textContent = SWITCHING_IDLE_TEXT;
+      else if (idl.minutes === 0) idleNote.textContent = "空闲自动释放：已关闭";
       else if (idl.busy) idleNote.textContent = `有请求处理中（空闲 ${idl.minutes} 分钟释放）`;
       else if (idl.idle_seconds != null && idl.release_at != null) {
         const idleMin = Math.floor(idl.idle_seconds / 60);
@@ -1244,15 +1342,20 @@
       } else {
         idleNote.textContent = `空闲 ${idl.minutes} 分钟自动释放`;
       }
-      idleSel.value = String(idl.minutes);
-      idleSel.disabled = ui.idleBusy.has(m.id);
+      patchIdleSelect(idleSel, m);
     } else {
       if (isTerm) idleNote.textContent = "会话已终态，停止计费";
       else if (m.phase === "allocating") idleNote.textContent = "申请中尚未计费";
       else if (m.phase === "releasing") idleNote.textContent = isCancellingRequest(m) ? CANCEL_REQUEST_TEXT : "正在释放会话";
       else if (m.phase === "release_failed") idleNote.textContent = "释放失败，请重试释放或手动断开";
-      else if (m.phase === "deploying") idleNote.textContent = "部署完成后启用空闲自动释放";
-      else if (m.phase === "failed") idleNote.textContent = "部署失败，可停止并释放会话";
+      else if (m.phase === "deploying") idleNote.textContent = m.switching ? SWITCHING_IDLE_TEXT : "部署完成后启用空闲自动释放";
+      else if (m.phase === "failed") {
+        idleNote.textContent = keptAfterSwitch
+          ? SWITCH_KEPT_TEXT
+          : switchFailed
+          ? "更换失败，可重新选择模型或停止并释放"
+          : "部署失败，可停止并释放会话";
+      }
       else idleNote.textContent = "";
     }
 
@@ -1269,6 +1372,8 @@
         stopBusy ? "提交中…" : m.phase === "allocating" ? "取消申请" : m.phase === "release_failed" ? "重试释放" : "停止并释放";
       stopBtn.disabled = stopBusy;
     }
+    patchSwitchAction(slot(drawer, "dr-switch-btn"), slot(drawer, "dr-switch-reason"), m, (reason) => `更换模型：${reason}`);
+    slot(drawer, "dr-reselect-btn").disabled = !m.switch.allowed; // its reason is the one shown under the controls
 
     showError(slot(drawer, "dr-idle-error"), ui.idleErrors.get(m.id));
     showError(slot(drawer, "dr-action-error"), ui.machineActionErrors.get(m.id));
@@ -1616,6 +1721,35 @@
     scheduleModalCheck(true);
   }
 
+  // Switch mode: new models on one machine the manager keeps (MachineView.switch allowed it). The card is that
+  // machine, fixed: no preset, account, GPU, or added machine; the checked models are all it will run afterwards.
+  // It opens on the machine's current models, name and idle; after a failed switch, on the choice that switch was
+  // made with (MachineView.switch_defaults).
+  function openSwitchModal(mid) {
+    const m = ui.state && ui.state.machines.find((x) => x.id === mid);
+    if (!m) return;
+    const retry = m.switch_defaults;
+    clearTimeout(ui.modal.checkTimer);
+    Object.assign(ui.modal, {
+      open: true,
+      mode: "switch",
+      saving: false,
+      checking: false,
+      error: null,
+      presetId: null,
+      updatePreset: false,
+      machine: m,
+      name: retry ? retry.name : m.preset_name,
+      idleMinutes: retry ? retry.idle_minutes : m.idle ? m.idle.minutes : BLANK_IDLE_MINUTES,
+      machines: [
+        { account: m.account, gpu: m.gpu, models: retry ? [...retry.models] : m.instances.map((i) => i.entry_id), sourceMachineId: null },
+      ],
+      fit: null,
+    });
+    renderModal(true);
+    scheduleModalCheck(true);
+  }
+
   // A take-over answered `inspection_required`: the dialog closes and the row shows the manager's message, so
   // the user starts a new inspection; nothing is retried here.
   function returnTakeoverToInspection(message) {
@@ -1632,6 +1766,7 @@
     ui.modal.error = null;
     ui.modal.fit = null;
     ui.modal.inspection = null;
+    ui.modal.machine = null;
     setVis(slot(document, "deploy-modal"), false);
   }
 
@@ -1652,8 +1787,16 @@
     };
   }
 
+  // MachineSwitchRequest: the body of both the switch check and the switch itself.
+  function buildSwitchPayload(name) {
+    return { name, idle_minutes: Number(ui.modal.idleMinutes), models: [...ui.modal.machines[0].models] };
+  }
+
+  const switchPath = (suffix) => `/api/machines/${encodeURIComponent(ui.modal.machine.id)}/switch${suffix}`;
+
   function modalCheckRequest() {
     if (ui.modal.mode === "takeover") return ["/api/unmanaged/takeover/check", buildTakeoverPayload(checkName())];
+    if (ui.modal.mode === "switch") return [switchPath("/check"), buildSwitchPayload(checkName())];
     return ["/api/presets/check", buildModalCheckPayload()];
   }
 
@@ -1724,19 +1867,29 @@
 
     const isDeploy = ui.modal.mode === "deploy";
     const isTakeover = ui.modal.mode === "takeover";
+    const isSwitch = ui.modal.mode === "switch";
+    if (isSwitch) {
+      // the machine as the latest state shows it (its jobs, its reason); the last one seen if it has left the state
+      ui.modal.machine = ui.state.machines.find((x) => x.id === ui.modal.machine.id) || ui.modal.machine;
+    }
     slot(backdrop, "dm-title").textContent = isDeploy
       ? "部署设备"
       : isTakeover
       ? "接管网页启动的机器"
+      : isSwitch
+      ? `更换模型 · ${ui.modal.machine.preset_name}`
       : ui.modal.presetId
       ? "编辑预设"
       : "新建预设";
     setVis(slot(backdrop, "dm-preset-wrap"), isDeploy);
     slot(backdrop, "dm-top-row").classList.toggle("is-single", !isDeploy);
     setVis(slot(backdrop, "dm-update-wrap"), isDeploy);
-    setVis(slot(backdrop, "dm-add-machine"), !isTakeover);
-    setVis(slot(backdrop, "dm-idle-note"), !isTakeover);
+    setVis(slot(backdrop, "dm-add-machine"), !isTakeover && !isSwitch);
+    setVis(slot(backdrop, "dm-idle-note"), !isTakeover && !isSwitch);
     setVis(slot(backdrop, "dm-idle-note-takeover"), isTakeover);
+    setVis(slot(backdrop, "dm-idle-note-switch"), isSwitch);
+    setVis(slot(backdrop, "dm-idle-hint"), !isSwitch);
+    setVis(slot(backdrop, "dm-idle-hint-switch"), isSwitch);
 
     if (isDeploy) {
       const sel = slot(backdrop, "dm-preset-sel");
@@ -1760,13 +1913,37 @@
     const nameInput = slot(backdrop, "dm-name");
     if (document.activeElement !== nameInput) nameInput.value = ui.modal.name;
 
+    const currentIdle = isSwitch && ui.modal.machine.idle ? ui.modal.machine.idle.minutes : null;
     for (const r of backdrop.querySelectorAll('input[name="dm-idle"]')) {
       r.checked = Number(r.value) === Number(ui.modal.idleMinutes);
+      setVis(slot(r.closest(".choice"), "dm-idle-current"), Number(r.value) === currentIdle);
     }
 
     if (rebuildMachines) renderModalMachines();
+    if (isSwitch) renderSwitchCurrent();
     renderModalFooterAndUpdateOption();
     renderModalFit();
+  }
+
+  // Switch mode: the gateway route of one of the machine's instances, as the gateway publishes it.
+  function switchRouteOf(inst) {
+    const routes = ui.state.gateway.routes;
+    return routes.find((r) => r.machine_id === ui.modal.machine.id && r.served_name === inst.served_name) || null;
+  }
+
+  // Switch mode: the machine's current models with their jobs (refreshed with every state).
+  function renderSwitchCurrent() {
+    const card = qs(slot(document, "deploy-modal"), ".machine-edit");
+    const insts = ui.modal.machine.instances;
+    slot(card, "dmm-current-count").textContent = `（${insts.length} 个，更换时全部停止）`;
+    slot(card, "dmm-current").replaceChildren(
+      ...switchParts.currentItems(insts, {
+        routeOf: switchRouteOf,
+        kindLabel: (kind) => enumLabel(MODEL_KIND_LABELS, kind),
+        stateMeta: (state) => enumMeta(INSTANCE_STATE_META, state),
+        mediaDone: formatMediaDone,
+      })
+    );
   }
 
   function fillDmAccountSelect(acctSel, md, accounts) {
@@ -1845,24 +2022,38 @@
     const groupedModels = groupModelsByKind(ui.state.catalog.models || []);
 
     const isTakeover = ui.modal.mode === "takeover";
+    const isSwitch = ui.modal.mode === "switch";
+    const fixedMachine = isTakeover || isSwitch; // the card is one given machine: no account, GPU, or removal
+    const current = new Set(isSwitch ? ui.modal.machine.instances.map((i) => i.entry_id) : []);
     ui.modal.machines.forEach((md, idx) => {
       const card = cloneTemplate("tpl-dm-machine");
       card.dataset.dmMachineIndex = String(idx);
-      slot(card, "dmm-title").textContent = `机器 ${idx + 1}`;
+      slot(card, "dmm-title").textContent = isSwitch ? ui.modal.machine.label : `机器 ${idx + 1}`;
       slot(card, "dmm-remove").disabled = ui.modal.machines.length <= 1;
-      setVis(slot(card, "dmm-remove"), !isTakeover);
+      setVis(slot(card, "dmm-remove"), !fixedMachine);
 
       // B-5: Running machine slot hint when prefilled from partial/running preset in deploy mode without updatePreset
       const showRunHint = ui.modal.mode === "deploy" && Boolean(md.sourceMachineId) && !ui.modal.updatePreset;
       setVis(slot(card, "dmm-running-hint"), showRunHint);
 
-      setVis(slot(card, "dmm-account"), !isTakeover);
-      setVis(slot(card, "dmm-account-text"), isTakeover);
-      setVis(slot(card, "dmm-gpu-wrap"), !isTakeover);
-      setVis(slot(card, "dmm-measured-wrap"), isTakeover);
+      setVis(slot(card, "dmm-account"), !fixedMachine);
+      setVis(slot(card, "dmm-account-text"), fixedMachine);
+      setVis(slot(card, "dmm-gpu-wrap"), !fixedMachine);
+      setVis(slot(card, "dmm-measured-wrap"), fixedMachine);
+      setVis(slot(card, "dmm-current-wrap"), isSwitch);
+      setVis(slot(card, "dmm-replace-all"), isSwitch);
       if (isTakeover) {
         slot(card, "dmm-account-text").textContent = maskedAccount(md.account, accountMap);
         slot(card, "dmm-measured").textContent = measuredHardwareLine(ui.modal.inspection);
+      } else if (isSwitch) {
+        const m = ui.modal.machine;
+        const acct = accountMap.get(m.account);
+        const balance = acct && acct.balance != null ? ` · 余 ${acct.balance.toFixed(2)}` : "";
+        slot(card, "dmm-account-text").textContent = `${maskedAccount(m.account, accountMap)}${balance}`;
+        setVis(slot(card, "dmm-takeover-tag"), Boolean(m.takeover));
+        setVis(slot(card, "dmm-notebook-note"), Boolean(m.takeover));
+        slot(card, "dmm-models-title").textContent = "更换为";
+        slot(card, "dmm-models-hint").textContent = "（勾选的就是更换后这台机器上的全部模型；目录来自 models.json）";
       } else {
         fillDmAccountSelect(slot(card, "dmm-account"), md, accounts);
         fillDmGpuChoices(slot(card, "dmm-gpus"), md, idx, accountMap.get(md.account), catalogGpus, catGpuMap);
@@ -1888,6 +2079,12 @@
             setVis(noteEl, true);
           }
           slot(row, "model-need").textContent = `显存 ${fmtNum(cm.vram_gib)} · 磁盘 ${fmtNum(cm.disk_gib)} GB`;
+          if (isSwitch) {
+            setVis(slot(row, "model-current"), current.has(cm.id));
+            const route = { prefix: cm.route_prefix, served_name: cm.served_name, kind: cm.kind };
+            slot(row, "model-route").replaceChildren("走 ", ...switchParts.routeNodes(route));
+            setVis(slot(row, "model-route"), true);
+          }
           itemsEl.appendChild(row);
         }
         modelsBox.appendChild(gNode);
@@ -1968,6 +2165,7 @@
     const cards = backdrop.querySelectorAll(".machine-edit");
     cards.forEach((card, idx) => {
       const mf = fit && fit.machines && fit.machines[idx];
+      if (ui.modal.mode === "switch") slot(card, "dmm-measured").textContent = switchParts.hardwareLine(ui.modal.machine, mf, fmtNum);
       const vramText = slot(card, "dmm-vram-text");
       const vramBar = slot(card, "dmm-vram-bar");
       const vramFill = slot(card, "dmm-vram-fill");
@@ -2056,14 +2254,41 @@
       setVis(fitReasonsEl, false);
     }
 
+    const isSwitch = ui.modal.mode === "switch";
+    const fitOk = !incomplete && Boolean(fit && fit.ok);
+    setVis(slot(backdrop, "dm-impact"), isSwitch && fitOk);
+    const interrupted = isSwitch && fitOk ? renderSwitchImpact(backdrop) : 0;
     const submitBtn = slot(backdrop, "dm-submit");
-    submitBtn.textContent = ui.modal.saving ? texts.saving : texts.submit;
+    submitBtn.textContent = ui.modal.saving
+      ? texts.saving
+      : interrupted > 0
+      ? `${texts.submit}（中断 ${interrupted} 个任务）`
+      : texts.submit;
     // Saving a preset may proceed with placement problems; starting machines needs a passing check.
     submitBtn.disabled =
       ui.modal.mode === "edit"
         ? ui.modal.saving || incomplete
         : ui.modal.saving || ui.modal.checking || incomplete || !fit || !fit.ok;
     slot(backdrop, "dm-cancel").disabled = ui.modal.saving;
+  }
+
+  // Switch mode, once the check passed: fills 更换影响 and returns the jobs the switch interrupts, which the submit
+  // button then names.
+  function renderSwitchImpact(backdrop) {
+    const box = slot(backdrop, "dm-impact");
+    const m = ui.modal.machine;
+    const interrupted = switchParts.interruptedJobs(m.instances);
+    const chosen = new Set(ui.modal.machines[0].models);
+    box.classList.toggle("is-loss", interrupted > 0);
+    slot(box, "dm-impact-list").replaceChildren(
+      ...switchParts.impactItems({
+        instances: m.instances,
+        selected: ui.state.catalog.models.filter((cm) => chosen.has(cm.id)),
+        routeOf: switchRouteOf,
+        presetName: m.preset_id != null ? m.preset_name : null,
+      })
+    );
+    return interrupted;
   }
 
   // A deployment or a take-over was accepted: close the dialog and show its first machine on the running page.
@@ -2116,6 +2341,8 @@
         await pollState(true);
       } else if (ui.modal.mode === "takeover") {
         await showStartedMachines(await apiFetch("POST", "/api/unmanaged/takeover", buildTakeoverPayload(name)));
+      } else if (ui.modal.mode === "switch") {
+        await showStartedMachines(await apiFetch("POST", switchPath(""), buildSwitchPayload(name)));
       } else {
         const res = await apiFetch("POST", "/api/deploy", {
           draft: buildPresetDraft(name),
@@ -2777,6 +3004,22 @@
     "stop-drawer-machine": () => {
       if (ui.drawerMachineId) handleMachineStop(ui.drawerMachineId);
     },
+    "switch-machine": (btn, ev) => {
+      ev.stopPropagation();
+      const row = btn.closest(".machine-row");
+      if (row) openSwitchModal(row.dataset.machineId);
+    },
+    "switch-drawer-machine": () => {
+      if (ui.drawerMachineId) openSwitchModal(ui.drawerMachineId);
+    },
+    // 全部替换: uncheck every model the machine runs now, keeping the other choices
+    "switch-replace-all": () => {
+      if (!ui.modal.open || ui.modal.mode !== "switch") return;
+      const current = new Set(ui.modal.machine.instances.map((i) => i.entry_id));
+      ui.modal.machines[0].models = ui.modal.machines[0].models.filter((id) => !current.has(id));
+      renderModal(true);
+      scheduleModalCheck(false);
+    },
     "reauth-drawer-account": () => {
       if (!ui.state || !ui.drawerMachineId) return;
       const m = ui.state.machines.find((x) => x.id === ui.drawerMachineId);
@@ -2980,11 +3223,12 @@
     switchTab(initial.tab, { skipHash: !location.hash || location.hash === `#tab=${initial.tab}` });
     bindEvents();
     window.ColabGenerate.mount(document.getElementById("generate"), {
-      labels: { instanceState: INSTANCE_STATE_META, mediaDone: formatMediaDone, jobStatus: JOB_STATUS_META, mediaKind: MEDIA_KIND_LABELS },
+      labels: { instanceState: INSTANCE_STATE_META, mediaDone: formatMediaDone, jobStatus: JOB_STATUS_META, mediaKind: MEDIA_KIND_LABELS, modelKind: MODEL_KIND_LABELS },
       fmt: { clock: fmtClock, duration: fmtDuration },
       terminalPhases: TERMINAL_PHASES,
       gotoTab: (tab) => switchTab(tab),
       openDeploy: () => openDeployModal(),
+      refresh: () => pollState(true),
     });
     window.ColabPageAccess.mount(slot(document, "pa-row"), { slot, setVis, showError, refresh: () => pollState(true) });
     window.ColabCatalogEdit.mount(document.getElementById("catalog"), document.getElementById("catalog-modal"), {

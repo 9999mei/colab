@@ -28,7 +28,7 @@
 ## 2. 快速开始
 
 ```bash
-cd ~/桌面/colab
+cd colab
 ./qwen.sh                                # 启动后台管理器与网关（已在运行时直接复用）并打开管理页
 ./qwen.sh claude                         # 仅 1 个 LLM 运行时自动选定并带 Key 启动 Claude Code
 ./qwen.sh claude --model qwen3.8-27b -p "你好"  # 多个 LLM 同时运行时用 --model 指定
@@ -283,7 +283,7 @@ res = client.generate(
 print(res["files"], res["route"])
 ```
 
-- **原 `~/桌面/h3_colab` 退役说明**：路由节点（现为 `colab_routers` 包）、升级版统一工作流与 `H3Client` 已全部迁入本仓库（`comfy_assets/` 与 `clients/`）作为唯一权威来源；原 `~/桌面/h3_colab` 已退役（本仓库不会自动删除该目录，确认无需保留后可自行归档清理）。
+- **内置源码说明**：路由节点（`colab_routers` 包）、升级版统一工作流与 `H3Client` 均内置于本仓库（`comfy_assets/` 与 `clients/`）作为唯一权威来源。
 
 ---
 
